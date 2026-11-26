@@ -52,7 +52,7 @@ def test_dotenv_in_the_working_directory_is_loaded_and_the_shell_wins(tmp_path, 
 
 
 @pytest.mark.parametrize("name, says", [("claude", "claude /optimize-kernel k"),
-                                        ("codex", 'codex "Follow .claude/commands')])  # fmt: skip
+                                        ("codex", "codex 'Follow .claude/commands")])  # fmt: skip
 def test_each_agent_names_its_own_launch_command(name, says):
     from x_forge import agent_cli
 
@@ -69,7 +69,23 @@ def test_the_printed_codex_command_names_the_workspaces_agents(tmp_path):
     (agents / "tool-runner.toml").write_text('name = "tool-runner"\n')
     cmd = codex.interactive("k", tmp_path)
     assert "agents.tool-runner.config_file=" in cmd and str(agents / "tool-runner.toml") in cmd
-    assert cmd.index("-c") < cmd.index('"Follow')  # options before the prompt
+    assert cmd.index("-c") < cmd.index("'Follow")  # options before the prompt
+
+
+@pytest.mark.parametrize("kernel", ["k", "it's"])
+@pytest.mark.parametrize("cli, prefix", [("codex", "codex "), ("copilot", "copilot -i ")])
+def test_the_launch_command_reaches_the_cli_as_printed(kernel, cli, prefix):
+    """Pasted into a shell, the command hands the CLI the placeholder, not its expansion."""
+    import subprocess
+
+    from x_forge import agent_cli
+
+    command = agent_cli.get(cli).interactive(kernel)
+    assert command.startswith(prefix)
+    env = {k: v for k, v in os.environ.items() if k != "ARGUMENTS"}
+    got = subprocess.run(["sh", "-c", "printf %s " + command.removeprefix(prefix)], env=env,
+                         capture_output=True, text=True, check=True).stdout  # fmt: skip
+    assert got == f"Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = {kernel}"
 
 
 @pytest.mark.parametrize("unitrace, vtune, kind", [(True, True, "UnitraceXPUProfiler"),

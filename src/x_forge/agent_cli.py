@@ -227,10 +227,11 @@ class Codex(Claude):
     def interactive(self, kernel_name: str, workspace: Path | None = None) -> str:
         """The command a person runs in the workspace to start the loop, with its agents named
         as the auto-launched session names them (codex reads no config from an untrusted
-        directory)."""
+        directory). The task is quoted for the shell, which would otherwise expand
+        ``$ARGUMENTS``, the command file's placeholder, to nothing."""
         agents = shlex.join(self.agent_args(workspace)) + " " if workspace else ""
-        return (f'codex {agents}"Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = '
-                f'{kernel_name}"')  # fmt: skip
+        task = f"Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = {kernel_name}"
+        return f"codex {agents}{shlex.quote(task)}"
 
     def task(self, workspace: Path, kernel_name: str) -> str:
         text = (workspace / ".claude" / "commands" / "optimize-kernel.md").read_text()
@@ -389,8 +390,8 @@ class Copilot(Codex):
         return self._session(prompt, max_turns, f"--resume={session}")
 
     def interactive(self, kernel_name: str, workspace: Path | None = None) -> str:
-        return (f'copilot -i "Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = '
-                f'{kernel_name}"')  # fmt: skip
+        task = f"Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = {kernel_name}"
+        return f"copilot -i {shlex.quote(task)}"
 
     def oneshot(self, prompt: str, schema: Path, answer: Path, profile: dict, config=None):
         # Copilot has no schema-constrained output: the schema rides in the prompt and the

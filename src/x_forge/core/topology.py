@@ -69,6 +69,33 @@ def cpu_flags(root: Path = Path("/")) -> list[str]:
     return []
 
 
+def resident_bytes(root: Path = Path("/")) -> int | None:
+    """This process's resident memory in bytes (``/proc/self/statm``'s resident pages), or
+    None where it cannot be read."""
+    text = _read(root / "proc" / "self" / "statm")
+    try:
+        return int(text.split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, IndexError, ValueError, OSError):
+        return None
+
+
+def release_freed() -> bool:
+    """Hand memory this process freed back to the system (glibc's ``malloc_trim``), so its
+    resident size grows again with what is allocated next. False where libc has no such call."""
+    import ctypes
+    import ctypes.util
+
+    name = ctypes.util.find_library("c")
+    try:
+        trim = ctypes.CDLL(name).malloc_trim if name else None
+    except (OSError, AttributeError):
+        trim = None
+    if trim is None:
+        return False
+    trim(0)
+    return True
+
+
 def placement(root: Path = Path("/"), cpus=None, env=None) -> dict:
     """The placement this process inherited. ``cpus`` defaults to its affinity mask."""
     cpus = sorted(os.sched_getaffinity(0) if cpus is None else cpus)

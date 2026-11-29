@@ -96,6 +96,7 @@ def _run_external(args, template: str) -> int:
             f"Performance: baseline_us={result.baseline_us:.2f}, "
             f"kernel_us={result.trial_us:.2f}, speedup={result.speedup:.2f}x"
         )
+        _say_no_external_floor(args, result.baseline_us)
     elif result.correctness:
         # No ratio came back. Say what is known without implying a comparison.
         parts = []
@@ -104,6 +105,7 @@ def _run_external(args, template: str) -> int:
         if result.trial_us is not None:
             parts.append(f"kernel_us={result.trial_us:.2f}")
         print(f"Performance: {', '.join(parts) if parts else 'not measured'}, speedup=none")
+        _say_no_external_floor(args, result.baseline_us)
     else:
         # A failed trial is the one case where the host's own words are worth
         # more than the parsed fields: the reason it failed -- a compiler
@@ -315,6 +317,26 @@ def _say_timer(kind: str) -> None:
         print(f"PLACEMENT: {json.dumps(host_placement())}")
 
 
+def _say_no_external_floor(args, baseline_us) -> None:
+    """An external benchmark reports its times without the timer's own cost: where the gate
+    would need it, say so, and the gate compares the baseline as reported."""
+    if _floor_needed(args, baseline_us):
+        print("Timer floor: not measured (the external benchmark reported its times without "
+              "a timer floor)")  # fmt: skip
+
+
+def _floor_needed(args, baseline_us) -> bool:
+    """Whether the gate needs the timer's own cost for this shape: it is held to a captured
+    time, and the baseline, as read, is slower than the gate allows."""
+    from x_forge.core.spec_loader import load_spec
+
+    if baseline_us is None or not (args.spec and Path(args.spec).is_file()):
+        return False
+    spec = load_spec(args.spec)
+    captured = spec.captured_us.get(args.variant or spec.default_variant)
+    return bool(captured) and baseline_us > BASELINE_SLACK * captured
+
+
 def _say_floor(executor, args, baseline_us, cached: bool = False) -> None:
     """The ``Timer floor:`` line (:meth:`~x_forge.core.executor.KernelBenchExecutor.
     timer_floor_us`), when the gate needs it: the shape is held to a captured time and the
@@ -322,13 +344,7 @@ def _say_floor(executor, args, baseline_us, cached: bool = False) -> None:
     is said, and the gate then compares without one. A ``cached`` baseline was measured
     in an earlier run: it is held to the floor recorded with it, never to one measured
     now."""
-    from x_forge.core.spec_loader import load_spec
-
-    if baseline_us is None or not (args.spec and Path(args.spec).is_file()):
-        return
-    spec = load_spec(args.spec)
-    captured = spec.captured_us.get(args.variant or spec.default_variant)
-    if not captured or baseline_us <= BASELINE_SLACK * captured:
+    if not _floor_needed(args, baseline_us):
         return
     if cached:
         from x_forge.core.trial_manager import TrialManager

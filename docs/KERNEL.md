@@ -178,7 +178,9 @@ the tree. `trial finalize --require-measured` keeps only results the tool record
   reading less what each further one adds; on the host, a call that runs nothing) and takes
   it off before comparing. A floor it cannot measure is said, and none is taken off. A
   cached baseline (`--baseline-us`) is compared with the floor recorded with it in its trial
-  tree, never with one measured later; without one, it is compared as read.
+  tree, never with one measured later; without one, it is compared as read. An external
+  benchmark reports its times without a floor: its baseline is compared as reported, and a
+  refusal says the floor was not measured.
 
 The dspy engine has no trial session: each stage's optimizer retries on compile, run and
 compare feedback, the kernel is re-analyzed after each stage, and the final kernel is

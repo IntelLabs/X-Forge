@@ -3,7 +3,11 @@
 A generated engine's check module (patch.json ``kernel_check``) offers ``check`` and
 ``prepare`` (the engine contract). Each build's package is imported here under an alias of its
 own, so two builds' libraries load side by side in one process, and X-Forge's host timer
-times them in alternating rounds on inputs each build's module made the same way.
+times them in alternating rounds on inputs each build's module made the same way. On the host
+each build's kernel is prepared as many times as it takes for the copies after the first to
+hold twice the last-level cache, the builds a copy each in turn, and timed over them in turn
+(``Rotation``): every call finds its data out of
+cache, as in the model's loop, with no flush between calls to let its threads go to sleep.
 
     check    one build's kernel against its reference at every shape
     time     two builds' kernels at every shape, in alternating rounds (the caller swaps
@@ -26,6 +30,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -145,11 +150,15 @@ def _executor():
     from x_forge.frontend.profile import device
 
     counts = {}
-    for env, name in (("X_FORGE_KERNEL_WARMUP", "warmup_iters"),
-                      ("X_FORGE_KERNEL_ITERS", "benchmark_iters"),
-                      ("X_FORGE_KERNEL_ROUNDS", "rounds")):  # fmt: skip
+    for env, name, least in (("X_FORGE_KERNEL_WARMUP", "warmup_iters", 0),
+                             ("X_FORGE_KERNEL_ITERS", "benchmark_iters", 1),
+                             ("X_FORGE_KERNEL_ROUNDS", "rounds", 1)):  # fmt: skip
         if os.environ.get(env):
-            counts[name] = int(os.environ[env])
+            text = os.environ[env].strip()
+            if not (re.fullmatch(r"[0-9]{1,9}", text) and int(text) >= least):
+                raise SystemExit(f"standalone: {env}={os.environ[env]!r} must be a whole number "
+                                 f"of at least {least}")  # fmt: skip
+            counts[name] = int(text)
     dev = device()
     warmup = counts.get("warmup_iters", DEVICE_MIN_WARMUP)
     if dev.split(":")[0] != "cpu" and warmup < DEVICE_MIN_WARMUP:
@@ -174,16 +183,30 @@ def _check(mod, kernel: str, shapes: list[dict], threads: int) -> dict:
 
 
 def _time(mods: list, kernel: str, shapes: list[dict], threads: int) -> dict:
-    ex = _executor()
-    out = []
+    """Each shape timed by an executor of its own: how its calls were kept out of cache (a
+    rotation over copies, or a flush) is the shape's, and so is its note."""
+    from x_forge.core.executor import Rotation
+
+    out, ex = [], _executor()
     for s in shapes:
-        calls = [_Call(m.prepare(kernel, s["dims"], s["dtype"], threads=threads)) for m in mods]
+        if out:  # each shape its own executor: its method and its note are its own
+            ex = _executor()
+        makes = [lambda m=m, s=s: _Call(m.prepare(kernel, s["dims"], s["dtype"], threads=threads))
+                 for m in mods]  # fmt: skip
+        calls = ex.host_rotations(makes)
         first, second, ratios = ex.time_interleaved(calls[0], (), calls[1], ())
+        copies = [len(c.copies) for c in calls if isinstance(c, Rotation)]
         out.append({"variant": s["variant"], "first_us": first, "second_us": second,
-                    "ratios": ratios})  # fmt: skip
+                    "ratios": ratios, "flush_note": ex.flush_note, "copies": copies})  # fmt: skip
         del calls
-    return {"shapes": out, "flush_note": ex.flush_note, "rounds": ex.rounds,
-            "warmup_iters": ex.warmup_iters, "benchmark_iters": ex.benchmark_iters}  # fmt: skip
+        # The next shape's copies are measured by the memory they add: none of this one's
+        # may stay with the allocator for them to reuse unseen.
+        from x_forge.core.topology import release_freed
+
+        release_freed()
+    return {"shapes": out, "flush_note": "".join(dict.fromkeys(o["flush_note"] for o in out)),
+            "rounds": ex.rounds, "warmup_iters": ex.warmup_iters,
+            "benchmark_iters": ex.benchmark_iters}  # fmt: skip
 
 
 def _profile(mod, kernel: str, shapes: list[dict], threads: int, seconds: float) -> dict:

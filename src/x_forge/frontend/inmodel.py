@@ -265,10 +265,16 @@ def _timed(facts: dict, pkgs: dict, kernel: str, shapes: list[dict], where: Path
         raise RuntimeError(f"timing the baseline's kernel on its own failed:\n{said}")
     out = {}
     for x, y in zip(ab["shapes"], ba["shapes"], strict=True):
+        # The slot swap cancels a slot's bias only when both processes timed the same way.
+        if bool(x.get("copies")) != bool(y.get("copies")):
+            raise RuntimeError(f"{x['variant']} was timed over rotated copies in one slot order "
+                               f"and after a flush in the other:{x.get('flush_note', '')}"
+                               f"{y.get('flush_note', '')}")  # fmt: skip
         a_us, b_us, ratios = combine_swapped((x["first_us"], x["second_us"], x["ratios"]),
                                              (y["first_us"], y["second_us"], y["ratios"]))  # fmt: skip
         out[x["variant"]] = {"baseline_us": round(a_us, 3), "trial_us": round(b_us, 3),
-                             "ratios": [round(r, 4) for r in ratios]}  # fmt: skip
+                             "ratios": [round(r, 4) for r in ratios],
+                             "flush_note": x.get("flush_note", "")}  # fmt: skip
     return {"variants": out, "flush_note": ab.get("flush_note", ""), "rounds": ab.get("rounds"),
             "iters": ab.get("benchmark_iters"), "warmup": ab.get("warmup_iters")}  # fmt: skip
 
@@ -451,6 +457,12 @@ def profile(facts: dict, repo: Path, trial: Path, where: Path, kernel: str, spec
     return text
 
 
+def _one_line_note(note) -> str:
+    """A timing note on the TIMER line, as one line: a line of its own could read as a field."""
+    text = " ".join(str(note or "").split())
+    return f" {text}" if text else ""
+
+
 def answer(result: dict, variant: str) -> str:
     """One variant's answer in the external benchmark's contract."""
     if not result["correctness"]:
@@ -469,7 +481,8 @@ def answer(result: dict, variant: str) -> str:
     timer = (f"TIMER: the kernel on its own, the baseline's and the trial's builds in one process, "
              f"{result.get('rounds')} alternating rounds of {result.get('iters')} calls after "
              f"{result.get('warmup')} warm-up calls each, twice with the slots swapped; per-round "
-             f"speedup {min(ratios):.3f}-{max(ratios):.3f}x.{result.get('flush_note', '')}")  # fmt: skip
+             f"speedup {min(ratios):.3f}-{max(ratios):.3f}x."
+             f"{_one_line_note(v.get('flush_note', result.get('flush_note', '')))}")  # fmt: skip
     lines = ["CORRECTNESS: pass", f"BASELINE_US: {v['baseline_us']}", f"TRIAL_US: {v['trial_us']}"]
     agree = min(ratios) > 1 or max(ratios) < 1
     if result.get("same"):
@@ -503,6 +516,9 @@ def _threads(run_dir: Path) -> int:
 TRANSIENT = {"TIMING_FAILED"}
 # What the timer's counts are: a measurement under other counts is another measurement.
 COUNTS = ("X_FORGE_KERNEL_WARMUP", "X_FORGE_KERNEL_ITERS", "X_FORGE_KERNEL_ROUNDS")
+# How the kernel is timed on its own, part of a result's cache key: a result timed another
+# way is not this one's answer.
+TIMING_METHOD = "standalone-rotation"
 
 
 def run(args) -> int:
@@ -583,7 +599,7 @@ def run(args) -> int:
                    _digest(facts["patch"] / "check-args.json"), str(facts["meta"]["package"]),
                    str(facts["meta"]["kernel_check"]), str(facts["threads"]),
                    os.environ.get("OMP_NUM_THREADS", ""), os.environ.get("X_FORGE_DEVICE", ""),
-                   *(os.environ.get(k, "") for k in COUNTS), "standalone"]  # fmt: skip
+                   *(os.environ.get(k, "") for k in COUNTS), TIMING_METHOD]  # fmt: skip
         where = store / hashlib.sha256("\0".join(sources).encode()).hexdigest()[:16]
         done = where / "result.json"
         if not done.is_file():

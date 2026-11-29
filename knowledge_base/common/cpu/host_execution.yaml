@@ -131,7 +131,8 @@ patterns:
       (`Collection window:`). Whatever else ran in that window is in the totals too: a
       thread pool spinning idle between calls, and other processes for a system-wide
       analysis such as memory-access. No cache flush runs between profiled calls, while
-      `benchmark` flushes before each: a working set smaller than the placement's
+      a timing keeps each call's data out of cache (a flush, or a rotation over copies, as
+      its TIMER line says): a working set smaller than the placement's
       `llc_bytes` is read from cache in the profile and from memory in the benchmark, so
       the profile's DRAM figures do not describe the benchmarked condition. VTune's
       "Platform Maximum" bandwidth is its own figure; the calibration's `bandwidth_gbs`

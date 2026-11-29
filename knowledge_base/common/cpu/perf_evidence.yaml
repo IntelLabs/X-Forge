@@ -90,8 +90,16 @@ patterns:
     description: |
       After a parallel region, an OpenMP runtime's threads spin for a while before they
       sleep: GOMP_SPINCOUNT and OMP_WAIT_POLICY for GNU OpenMP, KMP_BLOCKTIME for Intel's.
-      The benchmark's cache flush runs on torch's pool right before each timed call, so
-      that pool may still be spinning when the call starts. An arm on the same pool reuses
+      The builtin benchmark's cache flush runs on torch's pool right before each timed
+      call, so that pool may still be spinning when the call starts -- or, when the flush
+      outlasts the spin, a call that runs its own team finds it asleep and is timed waking
+      it. A native engine's kernel timed on its own (the in-model harness) is timed over
+      independently prepared copies in turn instead, with no flush: its threads stay busy
+      and each copy's data is out of cache because the others ran since. Its TIMER line
+      says which ran, how many copies and how many resident bytes their preparation added
+      (the process's resident size, after freed memory is handed back); resident bytes are
+      not bytes read, so a kernel that reads part of its data (a gather, a cache
+      position) finds more of it in cache than under a flush. An arm on the same pool reuses
       those threads; an arm on another runtime (a second OpenMP copy, TBB under SYCL, its
       own threads) shares the CPUs with them. In a profile, spinning shows as time in the
       runtime's library (libgomp, libiomp5) between calls.

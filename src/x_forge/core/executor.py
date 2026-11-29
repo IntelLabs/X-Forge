@@ -112,8 +112,42 @@ def no_change_message(speedup: float, band: float, original_us: float, optimized
             "regression and not a win: try a change that moves the bottleneck.")  # fmt: skip
 
 
-# The host flush reads this many times the last-level cache of the CPUs a run may use.
+# The host flush reads this many times the last-level cache of the CPUs a run may use; a
+# rotation puts as many bytes of other copies between two uses of one.
 HOST_FLUSH_LLC_MULTIPLE = 2
+
+
+class Rotation:
+    """Independently prepared copies of one call, timed in turn: each finds its data as a
+    model's loop finds it, out of cache because the others ran since, while the threads that
+    run them stay busy -- a flush between calls would let them sleep. A copy is restored
+    untimed after its call, so the next use starts from the initial state too."""
+
+    def __init__(self, copies):
+        self.copies = list(copies)
+        self._next = 0
+
+    def turn(self):
+        one = self.copies[self._next]
+        self._next = (self._next + 1) % len(self.copies)
+        return one
+
+    def __call__(self, *args):
+        one = self.turn()
+        one.forward(*args)
+        _restore(one)
+
+
+def _one_line(exc: BaseException) -> str:
+    """An exception as one bounded line: its text goes into notes that a reader parses by
+    line, where a line of its own could read as a field."""
+    return " ".join(f"{type(exc).__name__}: {exc}".split())[:300]
+
+
+def _restore(call) -> None:
+    reset = getattr(call, "reset", None)
+    if reset is not None:
+        reset()
 
 
 class KernelBenchExecutor:
@@ -159,6 +193,8 @@ class KernelBenchExecutor:
         self._temp_dir = None
         self._module_counter = 0
         self.flush_note = ""
+        # Whether the host's calls are timed over a rotation (host_rotations), and why not.
+        self._rotating, self._no_rotation = False, ""
 
     def time(
         self,
@@ -275,6 +311,79 @@ class KernelBenchExecutor:
         torch.accelerator.synchronize()
         return [start.elapsed_time(end) * 1e3 for start, end in events]
 
+    def host_rotations(self, makes, args: tuple = ()) -> list:
+        """One call per arm from ``makes`` (each prepares a fresh, independent copy). On the
+        host, each arm is a :class:`Rotation` over as many copies as it takes for the ones
+        after the first to hold :data:`HOST_FLUSH_LLC_MULTIPLE` times the last-level cache
+        in resident memory -- what a flush puts between two calls. The arms are prepared in
+        turn, a copy each per pass, so no arm's memory is all older than another's, and what
+        a copy holds is the resident growth its own preparation caused, after freed memory
+        is handed back. When that cannot be measured or reached (memory not readable, freed
+        memory that cannot be handed back, a copy that will not prepare, as many copies as
+        timed samples), every arm is one plain call timed after a flush, and
+        :attr:`flush_note` says why. Off the host, one plain call per arm."""
+        self._rotating, self._no_rotation = False, ""
+        makes = list(makes)
+        first = [make() for make in makes]
+        if not first or torch.device(self.device).type != "cpu":
+            return first
+        from x_forge.core.topology import placement, release_freed, resident_bytes
+
+        llc = placement().get("llc_bytes")
+        if llc is None:
+            return first  # no flush either: the unknown-cache note says so when timed
+        target = HOST_FLUSH_LLC_MULTIPLE * llc
+        for one in first:
+            one(*args)
+            _restore(one)
+        copies = [[one] for one in first]
+        held = [0] * len(first)
+        why = None
+        if not release_freed():
+            # Freed scratch would stay resident and count as a copy's: growth would not be
+            # what the copies hold.
+            why = "this process cannot hand freed memory back, so its growth is not the copies'"
+        # A copy beyond one per timed sample (time_interleaved's rounds of equal size) is
+        # never timed; at least the first is.
+        rounds = max(self.rounds, 1)
+        cap = max(rounds * max(1, self.benchmark_iters // rounds), 1)
+        while why is None and min(held) < target:
+            for arm, make in enumerate(makes):
+                if held[arm] >= target:
+                    continue
+                n = len(copies[arm])
+                if n >= cap:
+                    why = (f"{n} copies, one per timed sample, held {held[arm]} resident bytes, "
+                           f"short of {target}")  # fmt: skip
+                    break
+                before = resident_bytes()
+                try:
+                    copy = make()
+                    copy(*args)
+                    _restore(copy)
+                except Exception as exc:  # a build whose prepare runs only once falls back too
+                    why = f"preparing copy {n + 1} failed ({_one_line(exc)})"
+                    break
+                release_freed()  # what the preparation freed is not the copy's
+                after = resident_bytes()
+                if before is None or after is None:
+                    why = "this process's resident memory could not be read"
+                    break
+                copies[arm].append(copy)
+                held[arm] += max(after - before, 0)
+        if why is not None:
+            self._no_rotation = f" Rotation over copies was not used: {why}."
+            return first
+        self._rotating = True
+        self.flush_note = (
+            f" Each arm was timed in turn over independently prepared copies "
+            f"({', '.join(str(len(c)) for c in copies)}), prepared alternately; the copies "
+            f"after each arm's first added {', '.join(str(h) for h in held)} resident bytes, "
+            f"at least {HOST_FLUSH_LLC_MULTIPLE}x the {llc}-byte last-level cache. Each was "
+            "restored untimed after its call, and no cache flush ran."
+        )
+        return [Rotation(c) for c in copies]
+
     def _host_samples(self, call, args: tuple, iters: int) -> list[float]:
         """*iters* host timings of ``call.forward`` in microseconds, each after an untimed
         restore and a read over twice the last-level cache of the CPUs this run may use
@@ -283,12 +392,21 @@ class KernelBenchExecutor:
         find either: a write would make every miss of the timed call write one back too."""
         import time
 
+        if isinstance(call, Rotation):
+            out = []
+            for _ in range(iters):
+                one = call.turn()
+                t = time.perf_counter_ns()
+                one.forward(*args)
+                out.append((time.perf_counter_ns() - t) / 1e3)
+                _restore(one)
+            return out
         if not hasattr(self, "_host_flush"):
             from x_forge.core.topology import placement
 
             llc = placement().get("llc_bytes")
             if llc is None:
-                self.flush_note = (
+                self._flush_desc = (
                     " The last-level cache size of these CPUs is unknown (not every cache "
                     "slice's size is in sysfs): "
                     "no cache flush ran before the timed calls, so inputs may be timed from cache."
@@ -298,12 +416,20 @@ class KernelBenchExecutor:
                 # Written once here, so its pages exist; each flush then only reads it.
                 self._host_flush = torch.zeros(HOST_FLUSH_LLC_MULTIPLE * llc, dtype=torch.int8)
                 # A fact for the reader, not a correction: the flush is a parallel read on
-                # torch's pool, whose threads may still be awake when the timed call starts.
-                self.flush_note = (
+                # torch's pool. A call that runs its own team may find it asleep after the
+                # flush; a Rotation (host_rotations) keeps it busy instead.
+                self._flush_desc = (
                     f" Before each timed call a {self._host_flush.numel()}-byte read flush ran on "
                     f"torch's thread pool ({torch.get_num_threads()} threads), right before "
                     "the call."
                 )
+        # Said for every timing this way, with the reason rotation was not used this time; a
+        # rotation's note stands (a flush then times only what was not rotated, a floor).
+        # A rotation's note stands for the timer's own floor (a call that runs nothing); any
+        # other call timed here was timed after a flush, and the note says so.
+        if not (self._rotating and call is _NOTHING):
+            self._rotating = False
+            self.flush_note = self._flush_desc + self._no_rotation
         out = []
         for _ in range(iters):
             call.reset()

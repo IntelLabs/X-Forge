@@ -113,7 +113,14 @@ timing it; the PyTorch op is also the reference the agent optimizing that kernel
   seeded the same way so two builds get the same values, converted once into what the library
   takes, the outputs allocated once; `call.forward()` is the library's kernel call alone, on
   its own team, and `call.reset()` (optional when the kernel writes no input) restores what
-  the kernel writes in place, so every forward does the same work. The library binds no
+  the kernel writes in place, so every forward does the same work. `prepare` may be called
+  many times for one shape: each call it returns owns its inputs, weights and outputs, with
+  nothing shared or cached between calls in the module or the library, and stays valid while
+  others are prepared and run. On the host the run prepares as many as it takes for the ones
+  after the first to hold twice the last-level cache, the builds in turn, and times them in
+  turn (up to one copy per timed call; a working set too small for that is timed after a
+  flush instead), so every forward finds its
+  data out of cache as in the model; `reset()` then runs after a forward. The library binds no
   symbol once per process (no `STB_GNU_UNIQUE`; GCC: `-fno-gnu-unique`): two builds of it in
   one process would share it, and the run refuses such a build. The run checks every shape of a trial with `check`, in one process, and times
   `forward` with its own timer, the baseline's and the trial's builds in one process, in

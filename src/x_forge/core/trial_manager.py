@@ -318,6 +318,7 @@ class TrialManager:
         verdict: str | None = None,
         source: str = "reported",
         measured_against: dict | None = None,
+        timer_floor_us: float | None = None,
     ) -> dict:
         """Record benchmark results for a trial. Returns the trial dict.
 
@@ -332,7 +333,9 @@ class TrialManager:
         measurement was taken against (baseline, spec, reference digests and variant);
         the first passing one is pinned for the tree, and a measurement against
         anything else is refused -- a speedup over a different baseline does not rank
-        against these.
+        against these. *timer_floor_us* is the timer's own cost the benchmark's gate took
+        off that baseline, kept beside the cached baseline so a later run reusing it is
+        held to the same comparison.
         """
         if source not in ("measured", "reported"):
             raise ValueError(f"source must be 'measured' or 'reported', not {source!r}")
@@ -379,6 +382,7 @@ class TrialManager:
 
         if baseline_us is not None and state.get("baseline_us") is None:
             state["baseline_us"] = [baseline_us]
+            state["baseline_floor_us"] = timer_floor_us
 
         if verdict is not None:
             trial["verdict"] = verdict
@@ -524,6 +528,13 @@ class TrialManager:
         """Return cached baseline time(s) or None."""
         state = self._load_state(kernel_name)
         return state.get("baseline_us")
+
+    def get_baseline_floor_us(self, kernel_name: str) -> float | None:
+        """The timer floor the gate took off the cached baseline, or None (none was needed,
+        or the baseline was recorded without one)."""
+        if not self.exists(kernel_name):
+            return None
+        return self._load_state(kernel_name).get("baseline_floor_us")
 
     def finalize(
         self,

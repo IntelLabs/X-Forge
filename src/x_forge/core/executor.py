@@ -29,6 +29,42 @@ from x_forge.models import ExecutionResult
 logger = logging.getLogger(__name__)
 
 
+class _Nothing:
+    """A prepared call with nothing to restore and nothing to run: what the timer measures
+    of itself."""
+
+    def reset(self) -> None:
+        pass
+
+    def forward(self, *args) -> None:
+        pass
+
+
+_NOTHING = _Nothing()
+
+# Kernels run in a row for the per-kernel increment: the lever arm that keeps one
+# sample's noise out of the difference.
+LAUNCH_PROBE = 8
+# Elements between two probe kernels' memory (float32: 4 MiB, past a huge page), so no
+# launch finds the cache line or page translation of an earlier one warm.
+PROBE_STRIDE = 1 << 20
+
+
+class _Kernels(_Nothing):
+    """One 1-element kernel per tensor of ``ones``, launched as torch launches a kernel."""
+
+    def __init__(self, ones):
+        self.ones = list(ones)
+
+    @property
+    def n(self) -> int:
+        return len(self.ones)
+
+    def forward(self, *args) -> None:
+        for one in self.ones:
+            one.add_(1)
+
+
 def _has_callable_attr(obj, attr_name):
     """Check if object has a callable attribute with the given name."""
     return hasattr(obj, attr_name) and callable(getattr(obj, attr_name))
@@ -167,6 +203,46 @@ class KernelBenchExecutor:
         if len(times) >= 10:
             times = times[1:-1]
         return sum(times) / len(times)
+
+    def timer_floor_us(self) -> float | None:
+        """The timer's own cost per sample, in microseconds, measured as a timing is taken
+        (reset, flush, queue fill, then the timed call; the median of as many samples).
+
+        On a device: one 1-element kernel's reading, less what each further one adds when
+        :data:`LAUNCH_PROBE` run in a row, each on its own cold memory -- the first
+        kernel's launch and the timer's events, without a kernel's work (a cold one's). On the host: a call that runs nothing. Both
+        readings it rests on are kept in :attr:`timer_floor_detail`. Raises ``ValueError``
+        when the readings contradict each other (a further kernel adding nothing, or more
+        than the first one's whole reading). None where :meth:`time_forward` falls back to :meth:`time`."""
+        kind = torch.device(self.device).type
+        if kind not in ("xpu", "cuda", "cpu"):
+            return None
+        if getattr(self, "_floor_us", None) is None:
+            from statistics import median
+
+            empty = median(self._forward_samples(_NOTHING, (), self.benchmark_iters))
+            if kind == "cpu":
+                self.timer_floor_detail = {"empty_us": empty}
+                self._floor_us = empty
+                return self._floor_us
+            # Each launch updates its own element, a stride apart, so after the window's
+            # flush every one finds its memory as cold as the first does.
+            buf = torch.zeros(LAUNCH_PROBE * PROBE_STRIDE, device=self.device)
+            ones = [buf[i * PROBE_STRIDE : i * PROBE_STRIDE + 1] for i in range(LAUNCH_PROBE)]
+            calls = {1: _Kernels(ones[:1]), LAUNCH_PROBE: _Kernels(ones)}
+            for call in calls.values():
+                for _ in range(self.warmup_iters):
+                    call.forward()
+            t = {n: median(self._forward_samples(c, (), self.benchmark_iters))
+                 for n, c in calls.items()}  # fmt: skip
+            each = (t[LAUNCH_PROBE] - t[1]) / (LAUNCH_PROBE - 1)
+            if not 0 < each <= t[1]:
+                raise ValueError(f"the launch probe is inconsistent: one kernel read {t[1]:.2f} "
+                                 f"us, each further one {each:.2f} us")  # fmt: skip
+            self.timer_floor_detail = {"empty_us": empty, "one_kernel_us": t[1],
+                                       "each_further_us": each}  # fmt: skip
+            self._floor_us = t[1] - each
+        return self._floor_us
 
     def _forward_samples(self, call, args: tuple, iters: int) -> list[float]:
         """*iters* device timings of ``call.forward`` in microseconds.

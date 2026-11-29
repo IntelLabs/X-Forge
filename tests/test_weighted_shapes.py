@@ -198,6 +198,46 @@ def test_a_baseline_far_slower_than_the_captured_kernel_is_refused(tmp_path, cap
         assert code == 0 and out["correctness"] == "pass" and "verdict" not in out
 
 
+def test_the_timers_own_cost_is_taken_off_the_baseline_before_the_gate(tmp_path, capsys,
+                                                                       monkeypatch):  # fmt: skip
+    """A baseline read slower than the captured kernel by no more than the timer's own cost
+    is that kernel; one slower by more than that is not."""
+    monkeypatch.setitem(SPEC, "captured_us", {"dec": 2.0, "pre": 100.0})
+
+    def with_floor(floor):
+        inner = _shape({"dec": (True, 9.0, 8.0, None), "pre": (True, 100, 50, None)})
+
+        def single(args):
+            code = inner(args)
+            print(f"Timer floor: {floor:.2f} us (the timer's own cost per call)")
+            return code
+
+        return single
+
+    for floor, refused in ((7.0, False), (0.5, True)):
+        args = _args(tmp_path)
+        code = benchmark._weighted(args, lambda f=floor, a=args: with_floor(f)(a))
+        text = capsys.readouterr().out
+        out = benchmark.parse_outcome(text)
+        if refused:  # 8.5 us of kernel against 2 us captured: not that kernel
+            assert out["verdict"] == "BASELINE_NOT_CAPTURED_KERNEL"
+            assert "without the timer's own 0.50 us" in text and "4.2x slower" in text
+        else:
+            assert code == 0 and out["correctness"] == "pass" and "verdict" not in out
+
+
+def test_the_host_timer_floor_is_what_it_reports_for_a_call_that_runs_nothing():
+    from x_forge.core.executor import KernelBenchExecutor
+
+    ex = KernelBenchExecutor(device="cpu", benchmark_iters=5)
+    floor = ex.timer_floor_us()
+    assert floor is not None and 0 <= floor < 1000 and ex.timer_floor_us() == floor
+    assert KernelBenchExecutor(device="meta").timer_floor_us() is None
+    text = "Correctness: PASSED\nPerformance: baseline_us=9.00, kernel_us=8.00, speedup=1.12x\n"
+    assert "timer_floor_us" not in benchmark.parse_outcome(text)
+    assert benchmark.parse_outcome(text + "Timer floor: 7.25 us (x)\n")["timer_floor_us"] == 7.25
+
+
 def test_one_variant_asked_for_is_one_shape(tmp_path, capsys):
     args = _args(tmp_path)
     args.variant = "pre"
@@ -395,3 +435,97 @@ def test_a_host_verdict_beside_its_ratio_still_counts(tmp_path, capsys, factor, 
     assert out["speedup"] == pytest.approx(speedup)
     # what the host measured, weighted: 0.75 x dec + 0.25 x pre
     assert out["triton_us"] == pytest.approx((0.75 * 10 + 0.25 * 100) * factor)
+
+
+def test_the_floor_is_measured_only_where_the_gate_needs_it(tmp_path, capsys, monkeypatch):
+    """A shape held to a captured time whose baseline, as read, is over the allowance."""
+    from types import SimpleNamespace
+
+    calls = []
+    ex = SimpleNamespace(timer_floor_us=lambda: calls.append(1) or 7.0, timer_floor_detail={})
+    monkeypatch.setitem(SPEC, "captured_us", {"dec": 2.0})
+    args = _args(tmp_path)
+    for variant, baseline, measured in (("dec", 9.0, True), ("dec", 2.5, False),
+                                        ("pre", 9.0, False)):  # fmt: skip
+        args.variant = variant
+        benchmark._say_floor(ex, args, baseline)
+        assert ("Timer floor: 7.00 us" in capsys.readouterr().out) is measured
+    assert len(calls) == 1
+    args.spec, args.variant = None, "dec"
+    benchmark._say_floor(ex, args, 9.0)
+    assert len(calls) == 1
+
+
+def test_a_floor_at_or_above_the_baseline_is_said(tmp_path, capsys, monkeypatch):
+    from types import SimpleNamespace
+
+    ex = SimpleNamespace(timer_floor_us=lambda: 9.5, timer_floor_detail={})
+    monkeypatch.setitem(SPEC, "captured_us", {"dec": 2.0})
+    args = _args(tmp_path)
+    args.variant = "dec"
+    benchmark._say_floor(ex, args, 9.0)
+    assert "below what the timer resolves" in capsys.readouterr().out
+
+
+def _device_executor(monkeypatch, cost):
+    """An executor whose timed windows cost ``cost(call)``; the probe's kernels run, on a
+    host buffer of the size asked for."""
+    from x_forge.core import executor as ex_mod
+
+    ex = ex_mod.KernelBenchExecutor(device="cpu", benchmark_iters=3, warmup_iters=2)
+    ex.device = "xpu"
+    made = []
+    real_zeros = ex_mod.torch.zeros
+    monkeypatch.setattr(ex_mod.torch, "zeros",
+                        lambda n, **k: made.append(real_zeros(n)) or made[-1])  # fmt: skip
+
+    def samples(call, args, iters):
+        out = []
+        for _ in range(iters):
+            call.forward()
+            out.append(cost(call))
+        return out
+
+    monkeypatch.setattr(ex, "_forward_samples", samples)
+    return ex, ex_mod, made
+
+
+def _linear(one_us, each_us):
+    return lambda call: 1.5 if not getattr(call, "n", 0) else one_us + (call.n - 1) * each_us
+
+
+def test_a_device_timer_floor_is_the_first_launch_without_a_kernels_work(monkeypatch):
+    """One kernel read at 5, each further one adding 1: the window costs 4 without the work."""
+    ex, ex_mod, made = _device_executor(monkeypatch, _linear(5.0, 1.0))
+    assert ex.timer_floor_us() == 4.0
+    assert ex.timer_floor_detail == {"empty_us": 1.5, "one_kernel_us": 5.0, "each_further_us": 1.0}
+    (buf,) = made  # every probe kernel warmed and timed on its own element
+    touched = buf[:: ex_mod.PROBE_STRIDE]
+    runs = ex.warmup_iters + ex.benchmark_iters
+    assert touched[0].item() == 2 * runs and (touched[1:] == runs).all()
+    assert buf.sum().item() == runs * (1 + ex_mod.LAUNCH_PROBE)
+
+
+def test_a_cold_first_kernel_is_not_counted_as_the_timers_cost(monkeypatch):
+    """No timer cost at all; a kernel on memory not touched since the window's flush costs
+    5, one on memory touched in it costs 1. Every probe kernel has its own memory, so each
+    pays the cold cost and none of it is left in the floor."""
+
+    def cost(call):
+        if not getattr(call, "n", 0):
+            return 0.0
+        seen, total = set(), 0.0
+        for one in call.ones:
+            total += 1.0 if one.data_ptr() in seen else 5.0
+            seen.add(one.data_ptr())
+        return total
+
+    ex, _, _ = _device_executor(monkeypatch, cost)
+    assert ex.timer_floor_us() == 0.0
+
+
+@pytest.mark.parametrize("each_us", [0.0, -0.5, 5.5])
+def test_a_launch_probe_that_contradicts_itself_gives_no_floor(monkeypatch, each_us):
+    ex, _, _ = _device_executor(monkeypatch, _linear(5.0, each_us))
+    with pytest.raises(ValueError, match="launch probe is inconsistent"):
+        ex.timer_floor_us()

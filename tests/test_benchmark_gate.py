@@ -617,6 +617,119 @@ def test_cached_baseline_requires_reference_correctness(
         assert "Performance:" not in output
 
 
+def _cached_run(tmp_path, monkeypatch):
+    """A run of the cached-baseline path against a 2 us capture, the baseline cached at 9."""
+    from x_forge.core import spec_loader
+
+    baseline, optimized, spec_file = (tmp_path / n for n in ("b.py", "t.py", "s.yaml"))
+    for f in (baseline, optimized, spec_file):
+        f.write_text("x")
+    spec = Mock(captured_us={"bench-gpu": 2.0}, default_variant="bench-gpu")
+    spec.resolve_variant.return_value = "bench-gpu"
+    spec.get_input_shapes.return_value = [(8,)]
+    monkeypatch.setattr(spec_loader, "load_spec", Mock(return_value=spec))
+    executor = Mock(min_effect=0.02, timer_floor_detail={})
+    executor._check_correctness.return_value = True
+    executor.execute.return_value = SimpleNamespace(success=True, execution_time_ms=0.008)
+    executor.timer_floor_us.return_value = 0.5  # a floor measured now: never used
+    module = ModuleType("x_forge.core.executor")
+    module.KernelBenchExecutor = Mock(return_value=executor)
+    monkeypatch.setitem(sys.modules, "x_forge.core.executor", module)
+    args = _args(baseline=str(baseline), optimized=str(optimized), spec=str(spec_file),
+                 baseline_us="9", kernel_name="k", trials_dir=str(tmp_path / "trials"))  # fmt: skip
+    return args, executor
+
+
+@pytest.mark.parametrize("stored, refused", [(7.0, False), (None, True)])
+def test_a_cached_baseline_is_held_to_the_floor_recorded_with_it(tmp_path, monkeypatch, capsys,
+                                                                  stored, refused):  # fmt: skip
+    from x_forge.core.trial_manager import TrialManager
+
+    args, executor = _cached_run(tmp_path, monkeypatch)
+    monkeypatch.setattr(TrialManager, "get_baseline_floor_us", lambda self, name: stored)
+    code = benchmark._one_shape(args, lambda: benchmark._run_builtin(args))
+    text = capsys.readouterr().out
+    executor.timer_floor_us.assert_not_called()
+    assert ("BASELINE_NOT_CAPTURED_KERNEL" in text) is refused and code == int(refused)
+    if refused:
+        assert "omit --baseline-us" in text
+
+
+def test_a_fresh_reference_baseline_gets_a_floor_measured_now(tmp_path, monkeypatch):
+    """The reference path times its baseline afresh even when one is cached, so the floor is
+    this run's."""
+    from x_forge.core import spec_loader
+
+    spec_file = tmp_path / "s.yaml"
+    spec_file.write_text("x")
+    monkeypatch.setattr(spec_loader, "load_spec",
+                        Mock(return_value=Mock(captured_us={"v": 2.0}, default_variant="v")))  # fmt: skip
+    executor = Mock(timer_floor_detail={})
+    executor.timer_floor_us.return_value = 7.0
+    args = SimpleNamespace(spec=str(spec_file), variant="v", baseline_us="9")
+    benchmark._say_floor(executor, args, 9.0)
+    executor.timer_floor_us.assert_called_once()
+
+
+def test_the_first_measured_baseline_keeps_the_floor_it_was_gated_with(tmp_path):
+    from x_forge.core.trial_manager import TrialManager
+
+    mgr = TrialManager(str(tmp_path / "trials"))
+    for name, floor in (("k", 7.0), ("old", None)):
+        src = tmp_path / f"{name}.py"
+        src.write_text("x")
+        mgr.init(name, src)
+        trial = mgr.save_trial(name, src)
+        mgr.record_result(name, trial, correctness="pass", baseline_us=9.0, timer_floor_us=floor)
+    second = mgr.save_trial("k", tmp_path / "k.py")
+    mgr.record_result("k", second, correctness="pass", baseline_us=12.0, timer_floor_us=0.5)
+    assert mgr.get_baseline_us("k") == [9.0] and mgr.get_baseline_floor_us("k") == 7.0
+    assert mgr.get_baseline_floor_us("old") is None
+    assert mgr.get_baseline_floor_us("never-made") is None
+
+
+def test_a_recorded_run_records_the_floor_its_gate_took_off(tmp_path, capsys):
+    recorded = {}
+
+    class Manager:
+        def record_result(self, kernel_name, trial_id, *, source, measured_against,
+                          correctness, baseline_us=None, triton_us=None, speedup=None,
+                          verdict=None, timer_floor_us=None):  # fmt: skip
+            recorded.update(correctness=correctness, baseline_us=baseline_us,
+                            timer_floor_us=timer_floor_us)  # fmt: skip
+
+    def produce():
+        print("Correctness: PASSED\nPerformance: baseline_us=9.00, kernel_us=8.00, "
+              "speedup=1.12x\nTimer floor: 7.00 us (x)")  # fmt: skip
+        return 0
+
+    args = SimpleNamespace(spec=None, variant=None, baseline=None, reference=None)
+    code = benchmark._recording((Manager(), "k", "t1"), args, produce)
+    assert code == 0
+    assert recorded == {"correctness": "pass", "baseline_us": 9.0, "timer_floor_us": 7.0}
+    assert "Recorded t1" in capsys.readouterr().out
+
+
+def test_a_floor_that_cannot_be_measured_is_said_on_the_refusal(tmp_path, capsys,
+                                                                monkeypatch):  # fmt: skip
+    from x_forge.core import spec_loader
+
+    spec_file = tmp_path / "s.yaml"
+    spec_file.write_text("x")
+    monkeypatch.setattr(spec_loader, "load_spec",
+                        Mock(return_value=Mock(captured_us={"v": 2.0}, default_variant="v")))  # fmt: skip
+    executor = Mock()
+    executor.timer_floor_us.side_effect = RuntimeError("out of device memory")
+    args = SimpleNamespace(spec=str(spec_file), variant="v")
+    benchmark._say_floor(executor, args, 9.0)
+    text = "Correctness: PASSED\nPerformance: baseline_us=9.00, kernel_us=9.00, speedup=1.00x\n"
+    out = benchmark.parse_outcome(text + capsys.readouterr().out)
+    assert "timer_floor_us" not in out and "out of device memory" in out["timer_floor_note"]
+    why = benchmark._not_the_captured_kernel(args, "v", 9.0, out.get("timer_floor_us"),
+                                             out["timer_floor_note"])  # fmt: skip
+    assert "4.5x slower" in why and "was not measured (RuntimeError: out of device memory)" in why
+
+
 @pytest.mark.parametrize("with_spec", [False, True])
 def test_generated_commands_share_semantic_reference(tmp_path, with_spec):
     from x_forge.claude.generator import generate_workspace

@@ -169,14 +169,16 @@ the tree. `trial finalize --require-measured` keeps only results the tool record
 - **Baseline against captured time.** For every shape run, weighted or one `--variant`,
   when `captured_us` names it and the baseline runs there more than `X_FORGE_BASELINE_SLACK` times
   slower than the captured time, `benchmark` fails with
-  `VERDICT: BASELINE_NOT_CAPTURED_KERNEL` and prints both times. The capture timed the
-  kernel alone, while the built-in timer's time also holds the timer's own cost: `benchmark`
-  measures that cost (`Timer floor:`: on a device, one kernel's launch and the timing
-  events, as a 1-element kernel shows them)
-  and takes it off the baseline before comparing. The baseline is then not
+  `VERDICT: BASELINE_NOT_CAPTURED_KERNEL` and prints both times. The baseline is then not
   the kernel the model ran, and every trial would be scored against the wrong thing; make
   the baseline run that kernel, through the library's own call where part of it cannot be
-  built from source.
+  built from source. The capture timed the kernel alone, while the built-in timer's time
+  also holds the timer's own cost: when the baseline as read is over the allowance,
+  `benchmark` measures that cost (`Timer floor:`: on a device, one 1-element kernel's
+  reading less what each further one adds; on the host, a call that runs nothing) and takes
+  it off before comparing. A floor it cannot measure is said, and none is taken off. A
+  cached baseline (`--baseline-us`) is compared with the floor recorded with it in its trial
+  tree, never with one measured later; without one, it is compared as read.
 
 The dspy engine has no trial session: each stage's optimizer retries on compile, run and
 compare feedback, the kernel is re-analyzed after each stage, and the final kernel is

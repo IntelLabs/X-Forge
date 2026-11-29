@@ -183,7 +183,7 @@ def _run_builtin(args) -> int:
             f"Performance: baseline_us={result.original_time_us:.2f}, "
             f"kernel_us={result.optimized_time_us:.2f}, speedup={ratio}"
         )
-        _say_floor(executor, args)
+        _say_floor(executor, args, result.original_time_us)
         if result.verdict:
             print(f"VERDICT: {result.verdict}")
         rates = []
@@ -262,7 +262,7 @@ def _run_builtin(args) -> int:
                 f"Performance: baseline_us={baseline_ms * 1000:.2f}, kernel_us={opt_ms * 1000:.2f}, "
                 f"speedup={'none' if within_noise else f'{speedup:.2f}x'}"
             )
-            _say_floor(executor, args)  # the cached baseline was timed by this same timer
+            _say_floor(executor, args, baseline_ms * 1000, cached=True)
             if within_noise:
                 print("VERDICT: INDISTINGUISHABLE")
         else:
@@ -291,7 +291,7 @@ def _run_builtin(args) -> int:
                 f"Performance: baseline_us={result.original_time_us:.2f}, "
                 f"kernel_us={result.optimized_time_us:.2f}, speedup={ratio}"
             )
-            _say_floor(executor, args)
+            _say_floor(executor, args, result.original_time_us)
             if result.verdict:
                 print(f"VERDICT: {result.verdict}")
         if result.feedback_message:
@@ -315,25 +315,53 @@ def _say_timer(kind: str) -> None:
         print(f"PLACEMENT: {json.dumps(host_placement())}")
 
 
-def _say_floor(executor, args) -> None:
-    """The ``Timer floor:`` line, the timer's own cost per call
-    (:meth:`~x_forge.core.executor.KernelBenchExecutor.timer_floor_us`), for a shape whose
-    captured time the baseline is held to (the gate takes it off)."""
+def _say_floor(executor, args, baseline_us, cached: bool = False) -> None:
+    """The ``Timer floor:`` line (:meth:`~x_forge.core.executor.KernelBenchExecutor.
+    timer_floor_us`), when the gate needs it: the shape is held to a captured time and the
+    baseline, as read, is slower than the gate allows. A floor that could not be measured
+    is said, and the gate then compares without one. A ``cached`` baseline was measured
+    in an earlier run: it is held to the floor recorded with it, never to one measured
+    now."""
     from x_forge.core.spec_loader import load_spec
 
-    if not (args.spec and Path(args.spec).is_file()):
+    if baseline_us is None or not (args.spec and Path(args.spec).is_file()):
         return
     spec = load_spec(args.spec)
-    if not spec.captured_us.get(args.variant or spec.default_variant):
+    captured = spec.captured_us.get(args.variant or spec.default_variant)
+    if not captured or baseline_us <= BASELINE_SLACK * captured:
+        return
+    if cached:
+        from x_forge.core.trial_manager import TrialManager
+
+        name = getattr(args, "kernel_name", None)
+        floor = (TrialManager(getattr(args, "trials_dir", "./trials")).get_baseline_floor_us(name)
+                 if name else None)  # fmt: skip
+        if floor is None:
+            print("Timer floor: not measured (the cached baseline was recorded without one; "
+                  "omit --baseline-us to time it afresh)")  # fmt: skip
+        else:
+            print(f"Timer floor: {floor:.2f} us (recorded with the cached baseline)")
         return
     try:
         floor = executor.timer_floor_us()
     except Exception as exc:  # the gate then compares without it, as before the floor
         print(f"Timer floor: not measured ({type(exc).__name__}: {exc})")
         return
-    if floor is not None:
-        print(f"Timer floor: {floor:.2f} us (the timer's own cost per call: one kernel's "
-              "launch and the timing events; part of every time above)")  # fmt: skip
+    if floor is None:
+        return
+    d = getattr(executor, "timer_floor_detail", None) or {}
+    how = (
+        f"one 1-element kernel read {d['one_kernel_us']:.2f} us, each further one "
+        f"{d['each_further_us']:.2f} us"
+        if "one_kernel_us" in d
+        else "a call that runs nothing"
+    )
+    empty = (
+        f"; a call that runs nothing reads {d['empty_us']:.2f} us" if "one_kernel_us" in d else ""
+    )
+    above = ("; at or above the baseline's own time: this shape is below what the timer "
+             "resolves" if floor >= baseline_us else "")  # fmt: skip
+    print(f"Timer floor: {floor:.2f} us ({how}{empty}{above})")
 
 
 def _builtin_opted_in(args) -> bool:
@@ -382,6 +410,9 @@ def parse_outcome(text: str) -> dict | None:
     floor = re.search(rf"^Timer floor: {_NUMBER} us", text, re.M)
     if floor is not None:
         outcome["timer_floor_us"] = float(floor.group(1))
+    unmeasured = re.search(r"^Timer floor: not measured \((.*)\)\s*$", text, re.M)
+    if unmeasured is not None:
+        outcome["timer_floor_note"] = unmeasured.group(1)
     verdict = re.search(r"^VERDICT: (\S+)\s*$", text, re.M)
     if verdict is not None and verdict.group(1) != "UNSPECIFIED":
         outcome["verdict"] = verdict.group(1)
@@ -437,7 +468,7 @@ def _recording(target, args, produce) -> int:
         code = produce()
     outcome = parse_outcome(captured.getvalue())
     if outcome is not None:
-        outcome.pop("timer_floor_us", None)  # the gate's, read before recording
+        outcome.pop("timer_floor_note", None)  # the gate's; the floor itself is recorded
         manager, kernel_name, trial_id = target
         try:
             manager.record_result(
@@ -483,7 +514,8 @@ def _weights(args) -> dict[str, float]:
 BASELINE_SLACK = float(os.environ.get("X_FORGE_BASELINE_SLACK", "1.5"))
 
 
-def _not_the_captured_kernel(args, name: str, baseline_us, floor_us=None) -> str | None:
+def _not_the_captured_kernel(args, name: str, baseline_us, floor_us=None,
+                             floor_note=None) -> str | None:  # fmt: skip
     """Why the baseline measured at ``name`` is not the kernel the capture timed, or None.
     The capture timed the kernel alone; the benchmark's time also holds its timer's own
     cost (``floor_us``, its ``Timer floor:``), which is taken off before they are compared."""
@@ -502,7 +534,9 @@ def _not_the_captured_kernel(args, name: str, baseline_us, floor_us=None) -> str
             f"{kernel_us / captured:.1f}x slower, over the {BASELINE_SLACK}x allowed. A trial "
             "would be scored against this copy, not the kernel: make the baseline run the "
             "kernel the model ran -- where part of it cannot be built from source, through "
-            "the library's own call")  # fmt: skip
+            "the library's own call"
+            + (f". The timer's own cost was not measured ({floor_note}), so it was not "
+               "taken off" if floor_note else ""))  # fmt: skip
 
 
 def _one_shape(args, single) -> int:
@@ -519,7 +553,8 @@ def _one_shape(args, single) -> int:
         code = single()
     out = parse_outcome(buf.getvalue()) or {}
     why = out.get("correctness") == "pass" and _not_the_captured_kernel(
-        args, name, out.get("baseline_us"), out.get("timer_floor_us"))  # fmt: skip
+        args, name, out.get("baseline_us"), out.get("timer_floor_us"),
+        out.get("timer_floor_note"))  # fmt: skip
     if why:
         print(f"Correctness: FAILED\nVERDICT: BASELINE_NOT_CAPTURED_KERNEL\nError: {why}")
         return 1
@@ -559,7 +594,8 @@ def _weighted(args, single) -> int:
                 print(f"Variant: {name}\n{text.rstrip()}")
                 return code or 1
             why = _not_the_captured_kernel(args, name, out.get("baseline_us"),
-                                           out.get("timer_floor_us"))  # fmt: skip
+                                           out.get("timer_floor_us"),
+                                           out.get("timer_floor_note"))  # fmt: skip
             if why:
                 print(f"Correctness: FAILED\nVERDICT: BASELINE_NOT_CAPTURED_KERNEL\nError: {why}")
                 return 1

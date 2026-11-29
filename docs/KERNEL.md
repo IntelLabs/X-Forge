@@ -171,7 +171,8 @@ the tree. `trial finalize --require-measured` keeps only results the tool record
   slower than the captured time, `benchmark` fails with
   `VERDICT: BASELINE_NOT_CAPTURED_KERNEL` and prints both times. The capture timed the
   kernel alone, while the built-in timer's time also holds the timer's own cost: `benchmark`
-  measures that cost (`Timer floor:`, what the timer reports for a call that runs nothing)
+  measures that cost (`Timer floor:`: on a device, one kernel's launch and the timing
+  events, as a 1-element kernel shows them)
   and takes it off the baseline before comparing. The baseline is then not
   the kernel the model ran, and every trial would be scored against the wrong thing; make
   the baseline run that kernel, through the library's own call where part of it cannot be

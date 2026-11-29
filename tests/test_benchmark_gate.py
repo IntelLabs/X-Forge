@@ -617,6 +617,72 @@ def test_cached_baseline_requires_reference_correctness(
         assert "Performance:" not in output
 
 
+def test_a_cached_baseline_is_held_to_the_captured_kernel_with_the_same_timer_floor(
+    tmp_path, monkeypatch, capsys
+):
+    from x_forge.core import spec_loader
+
+    baseline, optimized, spec_file = (tmp_path / n for n in ("b.py", "t.py", "s.yaml"))
+    for f in (baseline, optimized, spec_file):
+        f.write_text("x")
+    spec = Mock(captured_us={"bench-gpu": 2.0}, default_variant="bench-gpu")
+    spec.resolve_variant.return_value = "bench-gpu"
+    spec.get_input_shapes.return_value = [(8,)]
+    monkeypatch.setattr(spec_loader, "load_spec", Mock(return_value=spec))
+    executor = Mock(min_effect=0.02)
+    executor._check_correctness.return_value = True
+    executor.execute.return_value = SimpleNamespace(success=True, execution_time_ms=0.008)
+    executor.timer_floor_us.return_value = 7.0
+    module = ModuleType("x_forge.core.executor")
+    module.KernelBenchExecutor = Mock(return_value=executor)
+    monkeypatch.setitem(sys.modules, "x_forge.core.executor", module)
+
+    args = _args(baseline=str(baseline), optimized=str(optimized), spec=str(spec_file),
+                 baseline_us="9")  # fmt: skip
+    assert benchmark._run_builtin(args) == 0
+    out = benchmark.parse_outcome(capsys.readouterr().out)
+    assert out["timer_floor_us"] == 7.0
+    # 9 us read with 7 of them the timer's: within the allowance, as when timed afresh
+    assert benchmark._not_the_captured_kernel(args, "bench-gpu", 9.0, out["timer_floor_us"]) is None
+    assert benchmark._not_the_captured_kernel(args, "bench-gpu", 9.0, None) is not None
+
+
+def test_a_recorded_run_records_without_the_gates_timer_floor(tmp_path, capsys):
+    recorded = {}
+
+    class Manager:
+        def record_result(self, kernel_name, trial_id, *, source, measured_against,
+                          correctness, baseline_us=None, triton_us=None, speedup=None,
+                          verdict=None):  # fmt: skip
+            recorded.update(correctness=correctness, baseline_us=baseline_us)
+
+    def produce():
+        print("Correctness: PASSED\nPerformance: baseline_us=9.00, kernel_us=8.00, "
+              "speedup=1.12x\nTimer floor: 7.00 us (x)")  # fmt: skip
+        return 0
+
+    args = SimpleNamespace(spec=None, variant=None, baseline=None, reference=None)
+    code = benchmark._recording((Manager(), "k", "t1"), args, produce)
+    assert code == 0 and recorded == {"correctness": "pass", "baseline_us": 9.0}
+    assert "Recorded t1" in capsys.readouterr().out
+
+
+def test_a_floor_that_cannot_be_measured_leaves_the_gate_as_it_was(tmp_path, capsys,
+                                                                   monkeypatch):  # fmt: skip
+    from x_forge.core import spec_loader
+
+    spec_file = tmp_path / "s.yaml"
+    spec_file.write_text("x")
+    monkeypatch.setattr(spec_loader, "load_spec",
+                        Mock(return_value=Mock(captured_us={"v": 2.0}, default_variant="v")))  # fmt: skip
+    executor = Mock()
+    executor.timer_floor_us.side_effect = RuntimeError("out of device memory")
+    benchmark._say_floor(executor, SimpleNamespace(spec=str(spec_file), variant="v"))
+    text = capsys.readouterr().out
+    assert "Timer floor: not measured (RuntimeError" in text
+    assert "timer_floor_us" not in (benchmark.parse_outcome("Correctness: PASSED\n" + text) or {})
+
+
 @pytest.mark.parametrize("with_spec", [False, True])
 def test_generated_commands_share_semantic_reference(tmp_path, with_spec):
     from x_forge.claude.generator import generate_workspace

@@ -42,6 +42,21 @@ class _Nothing:
 
 _NOTHING = _Nothing()
 
+# Kernels run in a row to tell what one more kernel adds to a timed window from what the
+# window costs with one: enough that the difference is not one sample's noise.
+LAUNCH_PROBE = 8
+
+
+class _Kernels(_Nothing):
+    """``n`` 1-element kernels on ``one``'s device: the launch path of a real call."""
+
+    def __init__(self, one, n: int):
+        self.one, self.n = one, n
+
+    def forward(self, *args) -> None:
+        for _ in range(self.n):
+            self.one.add_(1)
+
 
 def _has_callable_attr(obj, attr_name):
     """Check if object has a callable attribute with the given name."""
@@ -183,17 +198,32 @@ class KernelBenchExecutor:
         return sum(times) / len(times)
 
     def timer_floor_us(self) -> float | None:
-        """What :meth:`time_forward` reports for a call that runs nothing: the timer's own
-        cost per sample, in microseconds (the median of as many samples as a timing takes).
-        A call measured near it is measured mostly as the timer; None where
-        :meth:`time_forward` falls back to :meth:`time`."""
-        if torch.device(self.device).type not in ("xpu", "cuda", "cpu"):
+        """The timer's own cost per sample, in microseconds, measured as a timing is taken
+        (reset, flush, queue fill, then the timed call; the median of as many samples).
+
+        On a device it is what launching one kernel costs the timed window: one 1-element
+        kernel timed, less what each further one adds when :data:`LAUNCH_PROBE` run in a
+        row. That is the launch and the timer's own events, without the kernel's work. On
+        the host it is a call that runs nothing. None where :meth:`time_forward` falls back
+        to :meth:`time`."""
+        kind = torch.device(self.device).type
+        if kind not in ("xpu", "cuda", "cpu"):
             return None
         if getattr(self, "_floor_us", None) is None:
             from statistics import median
 
-            samples = self._forward_samples(_NOTHING, (), self.benchmark_iters)
-            self._floor_us = median(samples)
+            if kind == "cpu":
+                self._floor_us = median(self._forward_samples(_NOTHING, (), self.benchmark_iters))
+            else:
+                one = torch.zeros(1, device=self.device)
+                calls = {n: _Kernels(one, n) for n in (1, LAUNCH_PROBE)}
+                for call in calls.values():
+                    for _ in range(self.warmup_iters):
+                        call.forward()
+                t = {n: median(self._forward_samples(c, (), self.benchmark_iters))
+                     for n, c in calls.items()}  # fmt: skip
+                each = (t[LAUNCH_PROBE] - t[1]) / (LAUNCH_PROBE - 1)
+                self._floor_us = max(t[1] - each, 0.0)
         return self._floor_us
 
     def _forward_samples(self, call, args: tuple, iters: int) -> list[float]:

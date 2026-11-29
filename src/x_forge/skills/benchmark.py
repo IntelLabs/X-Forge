@@ -262,6 +262,7 @@ def _run_builtin(args) -> int:
                 f"Performance: baseline_us={baseline_ms * 1000:.2f}, kernel_us={opt_ms * 1000:.2f}, "
                 f"speedup={'none' if within_noise else f'{speedup:.2f}x'}"
             )
+            _say_floor(executor, args)  # the cached baseline was timed by this same timer
             if within_noise:
                 print("VERDICT: INDISTINGUISHABLE")
         else:
@@ -315,8 +316,9 @@ def _say_timer(kind: str) -> None:
 
 
 def _say_floor(executor, args) -> None:
-    """The ``Timer floor:`` line, what this timer reports for a call that runs nothing, for
-    a shape whose captured time the baseline is held to (the gate takes it off)."""
+    """The ``Timer floor:`` line, the timer's own cost per call
+    (:meth:`~x_forge.core.executor.KernelBenchExecutor.timer_floor_us`), for a shape whose
+    captured time the baseline is held to (the gate takes it off)."""
     from x_forge.core.spec_loader import load_spec
 
     if not (args.spec and Path(args.spec).is_file()):
@@ -324,10 +326,14 @@ def _say_floor(executor, args) -> None:
     spec = load_spec(args.spec)
     if not spec.captured_us.get(args.variant or spec.default_variant):
         return
-    floor = executor.timer_floor_us()
+    try:
+        floor = executor.timer_floor_us()
+    except Exception as exc:  # the gate then compares without it, as before the floor
+        print(f"Timer floor: not measured ({type(exc).__name__}: {exc})")
+        return
     if floor is not None:
-        print(f"Timer floor: {floor:.2f} us (what this timer reports for a call that runs "
-              "nothing; part of every time above)")  # fmt: skip
+        print(f"Timer floor: {floor:.2f} us (the timer's own cost per call: one kernel's "
+              "launch and the timing events; part of every time above)")  # fmt: skip
 
 
 def _builtin_opted_in(args) -> bool:
@@ -431,6 +437,7 @@ def _recording(target, args, produce) -> int:
         code = produce()
     outcome = parse_outcome(captured.getvalue())
     if outcome is not None:
+        outcome.pop("timer_floor_us", None)  # the gate's, read before recording
         manager, kernel_name, trial_id = target
         try:
             manager.record_result(
@@ -564,8 +571,10 @@ def _weighted(args, single) -> int:
             rows.append((name, w, 1.0 if gated else out["speedup"], gated, out))
             shown = f"none {out.get('verdict')}" if gated else f"{out['speedup']:.2f}x"
             # Indented: these are not the lines the trial loop reads.
+            floor = (f", timer_floor_us={out['timer_floor_us']}"
+                     if out.get("timer_floor_us") is not None else "")  # fmt: skip
             print(f"  {name} (w={w:.3f}): baseline_us={out.get('baseline_us')}, "
-                  f"kernel_us={out.get('triton_us')}, speedup={shown}")  # fmt: skip
+                  f"kernel_us={out.get('triton_us')}, speedup={shown}{floor}")  # fmt: skip
     finally:
         args.variant = None  # what the tree is pinned to: the weighted set
     from x_forge.config import noise_band

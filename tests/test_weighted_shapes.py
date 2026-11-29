@@ -200,7 +200,8 @@ def test_a_baseline_far_slower_than_the_captured_kernel_is_refused(tmp_path, cap
 
 def test_the_timers_own_cost_is_taken_off_the_baseline_before_the_gate(tmp_path, capsys,
                                                                        monkeypatch):  # fmt: skip
-    """A 2 us kernel the timer reads as 9 us, 7 of them the timer's: the kernel the model ran."""
+    """A baseline read slower than the captured kernel by no more than the timer's own cost
+    is that kernel; one slower by more than that is not."""
     monkeypatch.setitem(SPEC, "captured_us", {"dec": 2.0, "pre": 100.0})
 
     def with_floor(floor):
@@ -208,8 +209,7 @@ def test_the_timers_own_cost_is_taken_off_the_baseline_before_the_gate(tmp_path,
 
         def single(args):
             code = inner(args)
-            print(f"Timer floor: {floor:.2f} us (what this timer reports for a call that "
-                  "runs nothing; part of every time above)")  # fmt: skip
+            print(f"Timer floor: {floor:.2f} us (the timer's own cost per call)")
             return code
 
         return single
@@ -226,7 +226,7 @@ def test_the_timers_own_cost_is_taken_off_the_baseline_before_the_gate(tmp_path,
             assert code == 0 and out["correctness"] == "pass" and "verdict" not in out
 
 
-def test_the_timer_floor_is_what_it_reports_for_a_call_that_runs_nothing():
+def test_the_host_timer_floor_is_what_it_reports_for_a_call_that_runs_nothing():
     from x_forge.core.executor import KernelBenchExecutor
 
     ex = KernelBenchExecutor(device="cpu", benchmark_iters=5)
@@ -453,3 +453,15 @@ def test_the_floor_is_measured_only_for_a_shape_held_to_a_captured_time(tmp_path
     args.spec = None
     benchmark._say_floor(ex, args)
     assert len(calls) == 1
+
+
+def test_a_device_timer_floor_is_one_launch_without_the_kernels_work(monkeypatch):
+    """One kernel timed at 5, eight at 12: each further one adds 1, so the window costs 4."""
+    from x_forge.core import executor as ex_mod
+
+    ex = ex_mod.KernelBenchExecutor(device="cpu", benchmark_iters=3, warmup_iters=0)
+    ex.device = "xpu"
+    monkeypatch.setattr(ex_mod.torch, "zeros", lambda *a, **k: ex_mod.torch.tensor([0.0]))
+    times = {1: 5.0, ex_mod.LAUNCH_PROBE: 5.0 + (ex_mod.LAUNCH_PROBE - 1) * 1.0}
+    monkeypatch.setattr(ex, "_forward_samples", lambda call, args, iters: [times[call.n]] * iters)
+    assert ex.timer_floor_us() == 4.0

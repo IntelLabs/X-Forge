@@ -30,6 +30,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -149,11 +150,15 @@ def _executor():
     from x_forge.frontend.profile import device
 
     counts = {}
-    for env, name in (("X_FORGE_KERNEL_WARMUP", "warmup_iters"),
-                      ("X_FORGE_KERNEL_ITERS", "benchmark_iters"),
-                      ("X_FORGE_KERNEL_ROUNDS", "rounds")):  # fmt: skip
+    for env, name, least in (("X_FORGE_KERNEL_WARMUP", "warmup_iters", 0),
+                             ("X_FORGE_KERNEL_ITERS", "benchmark_iters", 1),
+                             ("X_FORGE_KERNEL_ROUNDS", "rounds", 1)):  # fmt: skip
         if os.environ.get(env):
-            counts[name] = int(os.environ[env])
+            text = os.environ[env].strip()
+            if not (re.fullmatch(r"[0-9]{1,9}", text) and int(text) >= least):
+                raise SystemExit(f"standalone: {env}={os.environ[env]!r} must be a whole number "
+                                 f"of at least {least}")  # fmt: skip
+            counts[name] = int(text)
     dev = device()
     warmup = counts.get("warmup_iters", DEVICE_MIN_WARMUP)
     if dev.split(":")[0] != "cpu" and warmup < DEVICE_MIN_WARMUP:
@@ -182,9 +187,10 @@ def _time(mods: list, kernel: str, shapes: list[dict], threads: int) -> dict:
     rotation over copies, or a flush) is the shape's, and so is its note."""
     from x_forge.core.executor import Rotation
 
-    out = []
+    out, ex = [], _executor()
     for s in shapes:
-        ex = _executor()
+        if out:  # each shape its own executor: its method and its note are its own
+            ex = _executor()
         makes = [lambda m=m, s=s: _Call(m.prepare(kernel, s["dims"], s["dtype"], threads=threads))
                  for m in mods]  # fmt: skip
         calls = ex.host_rotations(makes)

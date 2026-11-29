@@ -79,20 +79,26 @@ def resident_bytes(root: Path = Path("/")) -> int | None:
         return None
 
 
-def release_freed() -> bool:
-    """Hand memory this process freed back to the system (glibc's ``malloc_trim``), so its
-    resident size grows again with what is allocated next. False where libc has no such call."""
-    import ctypes
-    import ctypes.util
+_trim = None
 
-    name = ctypes.util.find_library("c")
-    try:
-        trim = ctypes.CDLL(name).malloc_trim if name else None
-    except (OSError, AttributeError):
-        trim = None
-    if trim is None:
+
+def release_freed() -> bool:
+    """Hand memory this process freed back to the system (glibc's ``malloc_trim``, after
+    collecting unreachable Python objects), so its resident size grows again with what is
+    allocated next. False where libc has no such call."""
+    import ctypes
+    import gc
+
+    global _trim
+    if _trim is None:
+        try:
+            _trim = ctypes.CDLL(None).malloc_trim
+        except (OSError, AttributeError):
+            _trim = False
+    if not _trim:
         return False
-    trim(0)
+    gc.collect()
+    _trim(0)
     return True
 
 

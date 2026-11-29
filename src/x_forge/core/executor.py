@@ -138,6 +138,12 @@ class Rotation:
         _restore(one)
 
 
+def _one_line(exc: BaseException) -> str:
+    """An exception as one bounded line: its text goes into notes that a reader parses by
+    line, where a line of its own could read as a field."""
+    return " ".join(f"{type(exc).__name__}: {exc}".split())[:300]
+
+
 def _restore(call) -> None:
     reset = getattr(call, "reset", None)
     if reset is not None:
@@ -187,6 +193,8 @@ class KernelBenchExecutor:
         self._temp_dir = None
         self._module_counter = 0
         self.flush_note = ""
+        # Whether the host's calls are timed over a rotation (host_rotations), and why not.
+        self._rotating, self._no_rotation = False, ""
 
     def time(
         self,
@@ -310,13 +318,14 @@ class KernelBenchExecutor:
         in resident memory -- what a flush puts between two calls. The arms are prepared in
         turn, a copy each per pass, so no arm's memory is all older than another's, and what
         a copy holds is the resident growth its own preparation caused, after freed memory
-        is handed back. When that cannot be measured or reached (memory not readable, a copy
-        that will not prepare, as many copies as timed samples), every arm is one plain call
-        timed after a flush, and :attr:`flush_note` says why. Off the host, one plain call
-        per arm."""
+        is handed back. When that cannot be measured or reached (memory not readable, freed
+        memory that cannot be handed back, a copy that will not prepare, as many copies as
+        timed samples), every arm is one plain call timed after a flush, and
+        :attr:`flush_note` says why. Off the host, one plain call per arm."""
         self._rotating, self._no_rotation = False, ""
+        makes = list(makes)
         first = [make() for make in makes]
-        if torch.device(self.device).type != "cpu":
+        if not first or torch.device(self.device).type != "cpu":
             return first
         from x_forge.core.topology import placement, release_freed, resident_bytes
 
@@ -327,27 +336,35 @@ class KernelBenchExecutor:
         for one in first:
             one(*args)
             _restore(one)
-        release_freed()
         copies = [[one] for one in first]
         held = [0] * len(first)
         why = None
+        if not release_freed():
+            # Freed scratch would stay resident and count as a copy's: growth would not be
+            # what the copies hold.
+            why = "this process cannot hand freed memory back, so its growth is not the copies'"
+        # A copy beyond one per timed sample (time_interleaved's rounds of equal size) is
+        # never timed; at least the first is.
+        rounds = max(self.rounds, 1)
+        cap = max(rounds * max(1, self.benchmark_iters // rounds), 1)
         while why is None and min(held) < target:
             for arm, make in enumerate(makes):
                 if held[arm] >= target:
                     continue
-                if len(copies[arm]) == self.benchmark_iters:
-                    why = (f"{len(copies[arm])} copies, one per timed sample, held {held[arm]} "
-                           f"resident bytes, short of {target}")  # fmt: skip
+                n = len(copies[arm])
+                if n >= cap:
+                    why = (f"{n} copies, one per timed sample, held {held[arm]} resident bytes, "
+                           f"short of {target}")  # fmt: skip
                     break
                 before = resident_bytes()
                 try:
                     copy = make()
                     copy(*args)
                     _restore(copy)
-                except (MemoryError, RuntimeError) as exc:
-                    why = (f"preparing copy {len(copies[arm]) + 1} failed "
-                           f"({type(exc).__name__}: {exc})")  # fmt: skip
+                except Exception as exc:  # a build whose prepare runs only once falls back too
+                    why = f"preparing copy {n + 1} failed ({_one_line(exc)})"
                     break
+                release_freed()  # what the preparation freed is not the copy's
                 after = resident_bytes()
                 if before is None or after is None:
                     why = "this process's resident memory could not be read"
@@ -389,7 +406,7 @@ class KernelBenchExecutor:
 
             llc = placement().get("llc_bytes")
             if llc is None:
-                note = (
+                self._flush_desc = (
                     " The last-level cache size of these CPUs is unknown (not every cache "
                     "slice's size is in sysfs): "
                     "no cache flush ran before the timed calls, so inputs may be timed from cache."
@@ -401,14 +418,18 @@ class KernelBenchExecutor:
                 # A fact for the reader, not a correction: the flush is a parallel read on
                 # torch's pool. A call that runs its own team may find it asleep after the
                 # flush; a Rotation (host_rotations) keeps it busy instead.
-                note = (
+                self._flush_desc = (
                     f" Before each timed call a {self._host_flush.numel()}-byte read flush ran on "
                     f"torch's thread pool ({torch.get_num_threads()} threads), right before "
                     "the call."
                 )
-            # A rotation's note stands: this flush times only what was not rotated (a floor).
-            if not getattr(self, "_rotating", False):
-                self.flush_note = note + getattr(self, "_no_rotation", "")
+        # Said for every timing this way, with the reason rotation was not used this time; a
+        # rotation's note stands (a flush then times only what was not rotated, a floor).
+        # A rotation's note stands for the timer's own floor (a call that runs nothing); any
+        # other call timed here was timed after a flush, and the note says so.
+        if not (self._rotating and call is _NOTHING):
+            self._rotating = False
+            self.flush_note = self._flush_desc + self._no_rotation
         out = []
         for _ in range(iters):
             call.reset()

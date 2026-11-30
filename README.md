@@ -115,6 +115,7 @@ The per-framework pages are in [docs/frameworks/](docs/frameworks/README.md).
 | [KERNEL.md](docs/KERNEL.md) | optimizing one kernel: inputs, spec, engines, correctness, port-back |
 | [FRAMEWORK.md](docs/FRAMEWORK.md) | `x-forge run`: steps, workloads, the launcher contract, resuming |
 | [frameworks/](docs/frameworks/README.md) | the command and notes for each framework |
+| [MCP.md](docs/MCP.md) | `x-forge-mcp`: use X-Forge from VS Code Copilot and other MCP clients |
 | [REFERENCE.md](docs/REFERENCE.md) | every flag and environment variable |
 | [PROFILING.md](docs/PROFILING.md) | unitrace, counters, VTune |
 | [DSL.md](docs/DSL.md) | adding a DSL |

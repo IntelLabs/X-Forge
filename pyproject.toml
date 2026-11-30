@@ -27,10 +27,12 @@ nvidia = [
   "pytorch-triton",
 ]
 wandb = ["weave>=0.52.24"]
+mcp = ["mcp>=1.2.0"]
 
 [project.scripts]
 x-forge = "x_forge.cli:main"
 x-forge-skill = "x_forge.skills:main"
+x-forge-mcp = "x_forge.mcp_server:main"
 
 [dependency-groups]
 dev = [

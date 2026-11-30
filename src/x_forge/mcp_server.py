@@ -1,0 +1,406 @@
+"""X-Forge as a Model Context Protocol server (``x-forge-mcp``).
+
+Lets VS Code's GitHub Copilot, and any other MCP client, call X-Forge's tools. The
+server runs the same ``x-forge-skill`` and ``x-forge`` programs a person would, as child
+processes, so the acceptance gates (correctness, benchmarking, trial finalize) are the
+ones the CLI applies and nothing here re-implements them.
+
+Short tools (analyze, validate, benchmark, query) run to completion and return a
+structured result. Optimization takes minutes to hours, so ``optimize_kernel`` and
+``optimize_model`` start a job and return its id; ``job_status`` reports it and
+``cancel_job`` stops it (the whole process group, so builds and benchmarks die too).
+
+GPU work can run on another machine: set ``X_FORGE_MCP_REMOTE`` to a command prefix such
+as ``ssh gpu-box``. Every child process is then started as ``<prefix> '<command>'``;
+paths must name the same files there (a shared filesystem).
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+SKILL = [sys.executable, "-m", "x_forge.skills"]
+CLI = [sys.executable, "-m", "x_forge.cli"]
+TAIL_CHARS = 4000
+SHORT_TIMEOUT = float(os.environ.get("X_FORGE_MCP_TIMEOUT", "1800"))
+
+
+def _remote_prefix() -> list[str]:
+    return shlex.split(os.environ.get("X_FORGE_MCP_REMOTE", ""))
+
+
+def _wrap(cmd: list[str], cwd: str | None) -> list[str]:
+    """``cmd`` as the host runs it: locally, or through the remote prefix."""
+    prefix = _remote_prefix()
+    if not prefix:
+        return cmd
+    line = shlex.join(["x-forge-skill" if cmd[:3] == SKILL else "x-forge", *cmd[3:]])
+    return [*prefix, f"cd {shlex.quote(cwd)} && {line}" if cwd else line]
+
+
+def _args(**flags: Any) -> list[str]:
+    """``--flag value`` pairs for each flag that is set; a True flag stands alone."""
+    out: list[str] = []
+    for key, value in flags.items():
+        if value is None or value is False:
+            continue
+        out.append("--" + key.replace("_", "-"))
+        if value is not True:
+            out.append(str(value))
+    return out
+
+
+def _tail(text: str) -> str:
+    return text if len(text) <= TAIL_CHARS else "...\n" + text[-TAIL_CHARS:]
+
+
+def _json_in(text: str) -> Any:
+    """The JSON a tool printed, if it printed one object or array."""
+    for start in (text.find("{"), text.find("[")):
+        if start < 0:
+            continue
+        try:
+            return json.JSONDecoder().raw_decode(text[start:])[0]
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def run_short(cmd: list[str], cwd: str | None = None, timeout: float | None = None) -> dict:
+    """Run a tool to completion: ``{ok, exit_code, output, data}``; never raises."""
+    timeout = timeout or SHORT_TIMEOUT
+    try:
+        proc = subprocess.run(
+            _wrap(cmd, cwd), cwd=None if _remote_prefix() else cwd, capture_output=True,
+            text=True, timeout=timeout, env=os.environ.copy(), start_new_session=True,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "exit_code": None, "output": f"timed out after {timeout:.0f}s",
+                "data": None}  # fmt: skip
+    except OSError as exc:
+        return {"ok": False, "exit_code": None, "output": str(exc), "data": None}
+    text = proc.stdout + (("\n" + proc.stderr) if proc.stderr.strip() else "")
+    return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "output": _tail(text),
+            "data": _json_in(proc.stdout)}  # fmt: skip
+
+
+# ── jobs ───────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class Job:
+    id: str
+    kind: str
+    cmd: list[str]
+    log: Path
+    cwd: str | None = None
+    started: float = field(default_factory=time.time)
+    ended: float | None = None
+    state: str = "running"  # running, succeeded, failed, cancelled
+    exit_code: int | None = None
+    proc: subprocess.Popen | None = None
+    on_done: Any = None
+    result: dict = field(default_factory=dict)
+
+
+class Jobs:
+    """Long-running optimizations: started, polled, cancelled."""
+
+    def __init__(self, log_dir: Path | None = None) -> None:
+        self.log_dir = log_dir or Path(
+            os.environ.get("X_FORGE_MCP_LOGS", Path.home() / ".cache" / "x-forge" / "mcp")
+        )
+        self._jobs: dict[str, Job] = {}
+        self._lock = threading.Lock()
+
+    def start(self, kind: str, cmd: list[str], cwd: str | None = None, on_done=None) -> Job:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        job = Job(uuid.uuid4().hex[:12], kind, cmd, Path(), cwd, on_done=on_done)
+        job.log = self.log_dir / f"{kind}-{job.id}.log"
+        try:
+            logf = open(job.log, "w", buffering=1)
+            # A new session so cancel can signal the agent, its builds and benchmarks together.
+            job.proc = subprocess.Popen(
+                _wrap(cmd, cwd), cwd=None if _remote_prefix() else cwd, stdout=logf,
+                stderr=subprocess.STDOUT, text=True, env=os.environ.copy(),
+                start_new_session=True,
+            )  # fmt: skip
+        except OSError as exc:
+            job.state, job.ended = "failed", time.time()
+            job.result = {"error": str(exc)}
+            self._jobs[job.id] = job
+            return job
+        with self._lock:
+            self._jobs[job.id] = job
+        threading.Thread(target=self._watch, args=(job, logf), daemon=True).start()
+        return job
+
+    def _watch(self, job: Job, logf) -> None:
+        code = job.proc.wait()
+        logf.close()
+        with self._lock:
+            job.exit_code, job.ended = code, time.time()
+            if job.state != "cancelled":
+                job.state = "succeeded" if code == 0 else "failed"
+        if job.on_done:
+            try:
+                job.result = job.on_done(job) or {}
+            except Exception as exc:  # a broken collector must not hide the job's own state
+                job.result = {"error": f"could not collect results: {exc}"}
+
+    def get(self, job_id: str) -> Job | None:
+        return self._jobs.get(job_id)
+
+    def cancel(self, job_id: str) -> str:
+        job = self.get(job_id)
+        if job is None:
+            return "unknown"
+        with self._lock:
+            if job.state != "running" or job.proc is None:
+                return job.state
+            job.state = "cancelled"
+        try:
+            os.killpg(job.proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return "cancelled"
+        try:
+            job.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(job.proc.pid, signal.SIGKILL)
+        return "cancelled"
+
+    def describe(self, job: Job) -> dict:
+        end = job.ended or time.time()
+        try:
+            text = job.log.read_text(errors="replace")
+        except OSError:
+            text = ""
+        return {
+            "job_id": job.id, "kind": job.kind, "state": job.state, "exit_code": job.exit_code,
+            "elapsed_s": round(end - job.started, 1), "log_file": str(job.log),
+            "log_tail": _tail(text), "result": job.result or None,
+        }  # fmt: skip
+
+
+JOBS = Jobs()
+
+
+# ── tools ──────────────────────────────────────────────────────────────────
+
+
+def analyze_kernel(pytorch_file: str) -> dict:
+    """AST analysis of a PyTorch reference: operations, fusion candidates, shapes."""
+    return run_short([*SKILL, "analyze", pytorch_file])
+
+
+def validate_kernel(kernel_file: str, dsl: str = "triton", stage: str | None = None) -> dict:
+    """Static validation of a kernel file or directory against the DSL's rules."""
+    return run_short([*SKILL, "validate", kernel_file, *_args(dsl=dsl, stage=stage)])
+
+
+def benchmark_kernel(
+    baseline: str,
+    optimized: str,
+    spec: str | None = None,
+    reference: str | None = None,
+    variant: str | None = None,
+    dsl: str = "triton",
+    device: str | None = None,
+    baseline_us: float | None = None,
+) -> dict:
+    """Correctness and speedup of ``optimized`` against ``baseline``, on the device."""
+    cmd = [*SKILL, "benchmark", baseline, optimized, "--builtin-benchmark",
+           *_args(spec=spec, reference=reference, variant=variant, dsl=dsl, device=device,
+                  baseline_us=baseline_us)]  # fmt: skip
+    result = run_short(cmd)
+    speedup = re.findall(r"speedup\D{0,20}?([0-9]+(?:\.[0-9]+)?)\s*x", result["output"], re.I)
+    result["speedup"] = float(speedup[-1]) if speedup else None
+    return result
+
+
+def profile_model(model: str, framework: str, output: str, options: dict | None = None) -> dict:
+    """Start the analysis half of ``x-forge run`` (``--analyze-only``): captures the model's
+    run on the device and writes a manifest of its hottest kernels. A job, since it loads
+    the model; poll with ``job_status``."""
+    cmd = [*CLI, "run", "--analyze-only", "-o", output, "--framework", framework,
+           "--model", model, *_args(**(options or {}))]  # fmt: skip
+    return _start_model_job("profile_model", cmd, output)
+
+
+def optimize_model(model: str, framework: str, output: str, options: dict | None = None) -> dict:
+    """Start the end-to-end pipeline (``x-forge run``): capture, name, analyze, optimize
+    each hot kernel, collect the winning patches. ``options`` maps ``x-forge run`` flags, with
+    underscores, to values (``{"batch": 4, "input_len": 512, "engine": "copilot"}``)."""
+    cmd = [*CLI, "run", "-o", output, "--framework", framework, "--model", model,
+           *_args(**(options or {}))]  # fmt: skip
+    return _start_model_job("optimize_model", cmd, output)
+
+
+def _start_model_job(kind: str, cmd: list[str], output: str) -> dict:
+    def done(job: Job) -> dict:
+        out = Path(output)
+        found = sorted(
+            str(p) for pat in ("*.patch", "*.diff", "manifest*.json", "summary*.md")
+            for p in out.rglob(pat))  # fmt: skip
+        return {"run_dir": str(out), "artifacts": found[:50]}
+
+    return _started(JOBS.start(kind, cmd, on_done=done))
+
+
+def optimize_kernel(
+    input_file: str,
+    name: str = "kernel",
+    engine: str = "copilot",
+    dsl: str = "triton",
+    device: str | None = None,
+    spec: str | None = None,
+    reference: str | None = None,
+    workspace: str | None = None,
+    max_turns: int | None = None,
+    max_trials: int | None = None,
+    stages: str | None = None,
+    target_dtype: str | None = None,
+) -> dict:
+    """Start optimizing a kernel. Returns a job id at once. ``engine`` is copilot, claude,
+    codex, dspy or dspy-agent; with a workspace engine the agent runs headless
+    (``--auto-launch``). On success the job's result holds the speedup, the optimized
+    file and a unified diff against the input."""
+    src = Path(input_file).resolve()
+    ws = Path(workspace).resolve() if workspace else Path(
+        JOBS.log_dir, f"ws-{uuid.uuid4().hex[:8]}")  # fmt: skip
+    out = ws.with_name(ws.name + "-optimized" + src.suffix) if not workspace else (
+        ws / f"{name}_optimized{src.suffix}")  # fmt: skip
+    workspace_engine = engine in ("claude", "codex", "copilot", "dspy-agent")
+    cmd = [*CLI, "--engine", engine, "--input", str(src), "--name", name, "--output", str(out),
+           *_args(dsl=dsl, device=device, spec=spec, reference=reference,
+                  max_turns=max_turns, max_trials=max_trials, stages=stages,
+                  target_dtype=target_dtype, workspace=str(ws) if workspace_engine else None,
+                  auto_launch=workspace_engine and engine != "dspy-agent")]  # fmt: skip
+
+    def done(job: Job) -> dict:
+        return kernel_result(job, src, out)
+
+    return _started(JOBS.start("optimize_kernel", cmd, on_done=done))
+
+
+def kernel_result(job: Job, src: Path, out: Path) -> dict:
+    """What an optimization job produced: the file, the diff and the speedup its log reports."""
+    text = job.log.read_text(errors="replace") if job.log.is_file() else ""
+    speedup = re.findall(r"Total Speedup:\s*([0-9.]+)x", text)
+    result: dict[str, Any] = {
+        "success": job.exit_code == 0,
+        "speedup": float(speedup[-1]) if speedup else None,
+    }
+    if out.is_file() and src.is_file():
+        result["optimized_file"] = str(out)
+        result["patch"] = "".join(difflib.unified_diff(
+            src.read_text().splitlines(True), out.read_text().splitlines(True),
+            fromfile=f"a/{src.name}", tofile=f"b/{src.name}"))  # fmt: skip
+    return result
+
+
+def _started(job: Job) -> dict:
+    return {"job_id": job.id, "state": job.state, "log_file": str(job.log)}
+
+
+def job_status(job_id: str) -> dict:
+    """State, elapsed time, log tail and (when done) the structured result of a job."""
+    job = JOBS.get(job_id)
+    return JOBS.describe(job) if job else {"error": f"unknown job {job_id!r}"}
+
+
+def list_jobs() -> list[dict]:
+    return [{"job_id": j.id, "kind": j.kind, "state": j.state}
+            for j in list(JOBS._jobs.values())]  # fmt: skip
+
+
+def cancel_job(job_id: str) -> dict:
+    """Stop a running job and everything it started."""
+    return {"job_id": job_id, "state": JOBS.cancel(job_id)}
+
+
+def query_knowledge_base(
+    query: str = "", dsl: str = "triton", device: str = "xpu", stage: str | None = None,
+    limit: int = 10,
+) -> dict:
+    """Optimization patterns, constraints and examples from the hardware knowledge base
+    whose text matches every word of ``query`` (empty: all), optionally for one stage."""
+    from x_forge.config import get_config
+    from x_forge.knowledge.loader import load_knowledge_base
+    from x_forge.models import OptimizationStage
+
+    cfg = get_config()
+    kdir = Path(cfg.knowledge.knowledge_dir)
+    if not kdir.is_dir():  # the default is relative to the client's working directory
+        kdir = Path(__file__).resolve().parents[2] / "knowledge_base"
+    kb = load_knowledge_base(kdir, dsl, device)
+    words = query.lower().split()
+    entries = []
+    for entry in kb._entries.values():
+        if stage and entry.stage.value != stage:
+            continue
+        hay = " ".join([entry.id, entry.name, entry.description, entry.rationale,
+                        entry.pattern_before, entry.pattern_after, entry.notes,
+                        " ".join(entry.applies_to)]).lower()  # fmt: skip
+        if all(w in hay for w in words):
+            entries.append({
+                "id": entry.id, "name": entry.name, "stage": entry.stage.value,
+                "description": entry.description, "rationale": entry.rationale,
+                "expected_speedup": entry.expected_speedup,
+                "before": entry.pattern_before, "after": entry.pattern_after,
+            })  # fmt: skip
+    stages = [stage] if stage else [s.value for s in OptimizationStage]
+    constraints = [
+        {"id": c.id, "name": c.name, "severity": c.severity, "description": c.description}
+        for s in stages for c in kb.constraints_for_stage(OptimizationStage(s))
+        if all(w in (c.name + " " + c.description).lower() for w in words)
+    ]  # fmt: skip
+    return {"total_matches": len(entries), "patterns": entries[:limit],
+            "constraints": constraints[:limit]}  # fmt: skip
+
+
+TOOLS = (analyze_kernel, optimize_kernel, validate_kernel, benchmark_kernel, profile_model,
+         optimize_model, query_knowledge_base, job_status, list_jobs, cancel_job)  # fmt: skip
+
+
+def build_server():
+    """The FastMCP server with every tool registered (needs the ``mcp`` extra)."""
+    try:
+        from mcp.server.mcpserver import MCPServer as Server  # mcp 2.x
+    except ImportError:
+        try:
+            from mcp.server.fastmcp import FastMCP as Server  # mcp 1.x
+        except ImportError as exc:
+            raise SystemExit(
+                "x-forge-mcp needs the MCP SDK: pip install 'x-forge[mcp]' (or pip install mcp)"
+            ) from exc
+    server = Server("x-forge")
+    for tool in TOOLS:
+        server.tool()(tool)
+    return server
+
+
+def main() -> int:
+    from x_forge import load_env
+
+    load_env()
+    # stdout is the protocol; child tools' output never reaches it (captured or logged).
+    build_server().run(transport=os.environ.get("X_FORGE_MCP_TRANSPORT", "stdio"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

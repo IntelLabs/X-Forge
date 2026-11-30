@@ -144,9 +144,9 @@ Examples:
     parser.add_argument(
         "--engine",
         type=str,
-        choices=["dspy", "claude", "codex", "dspy-agent"],
+        choices=["dspy", "claude", "codex", "copilot", "dspy-agent"],
         default=None,
-        help="Optimization engine (default: dspy). claude and codex drive the agent "
+        help="Optimization engine (default: dspy). claude, codex and copilot drive the agent "
         "workspace with that CLI; dspy-agent runs a DSPy tool-calling agent in it",
     )
     parser.add_argument(
@@ -175,12 +175,12 @@ Examples:
 
     # Claude Code specific
     parser.add_argument(
-        "--workspace", type=str, help="Workspace dir of the claude, codex and dspy-agent engines"
+        "--workspace", type=str, help="Workspace dir of the claude, codex, copilot and dspy-agent engines"
     )
     parser.add_argument(
         "--auto-launch",
         action="store_true",
-        help="Run the agent in the workspace headless (claude, codex; dspy-agent always does)",
+        help="Run the agent in the workspace headless (claude, codex, copilot; dspy-agent always does)",
     )
     parser.add_argument(
         "--max-turns", type=int, help="Turn limit for one headless claude session (default: 80)"
@@ -401,10 +401,10 @@ def _run_optimize(parser, args, config: Config) -> int:
     """Run the optimization pipeline (original path)."""
     # Validate input. Only the workspace engines can locate a kernel in --kernel-repo
     # at runtime; the pipeline would be handed an empty kernel.
-    workspace_engine = config.engine.engine in ("claude", "codex", "dspy-agent")
+    workspace_engine = config.engine.engine in ("claude", "codex", "copilot", "dspy-agent")
     if not args.input and not (args.kernel_repo and workspace_engine):
         parser.error(
-            "--input is required (or use --kernel-repo with --engine claude|codex|dspy-agent)"
+            "--input is required (or use --kernel-repo with --engine claude|codex|copilot|dspy-agent)"
         )
     if args.input and not Path(args.input).exists():
         print(f"Error: Input file '{args.input}' not found", file=sys.stderr)

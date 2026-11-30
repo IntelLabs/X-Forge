@@ -103,11 +103,19 @@ The variant run is `--variant`, else the spec's `default_variant`, else `bench-g
 | `dspy` (default) | A DSPy pipeline: analysis, a stage plan, one optimizer agent per stage with compile, run and compare feedback (`AGENT_STRATEGY`, `AGENT_MAX_ITERATIONS`) | The only engine that reads `--stages` and `--no-correctness` and loads the knowledge base |
 | `claude` | Generates an agent workspace and, with `--auto-launch`, runs `claude -p "/optimize-kernel <name>"` in it | Without `--auto-launch` it prints the command to run yourself |
 | `codex` | The same workspace, with `AGENTS.md` and `.codex/agents/` made from it, run by `codex exec` | `--auto-launch` as for `claude` |
+| `copilot` | The same workspace with `AGENTS.md`, run by the GitHub Copilot CLI (`copilot -p --autopilot`) | `--auto-launch` as for `claude` |
 | `dspy-agent` | The same workspace, driven by a DSPy tool-calling agent | Always runs |
 
-`claude`, `codex` and `dspy-agent` are the workspace engines. The LLM settings
+`claude`, `codex`, `copilot` and `dspy-agent` are the workspace engines. The LLM settings
 (`LLM_MODEL`, `OPENAI_API_BASE`, `OPENAI_API_KEY`) reach the agent CLIs as their own
 variables ([REFERENCE.md](REFERENCE.md#set-by-x-forge-for-the-programs-it-starts)).
+
+`copilot` needs the [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli)
+on `PATH` and an account with Copilot access: run `copilot login` once, or set
+`COPILOT_GITHUB_TOKEN`. No OpenAI or Anthropic key is used and `LLM_MODEL` is ignored; choose the
+model with `X_FORGE_COPILOT_MODEL` (default: the account's). Organization policy
+(model availability, MCP, data handling) applies as it does to `copilot` itself.
+Example: `x-forge --engine copilot --auto-launch --input k.py --workspace ws`.
 
 A workspace holds:
 

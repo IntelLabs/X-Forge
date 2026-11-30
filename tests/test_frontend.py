@@ -3859,3 +3859,33 @@ def test_prove_blames_the_patches_at_a_row_only_once_the_base_ran_it(tmp_path, m
     got, order, _, other = _prove_rows(tmp_path, monkeypatch, crash=True)
     assert order[-3:] == [("B", "B-r1/row02", (other,))] * 2 + [("A", "A-r1/row02", (other,))]
     assert "FAIL: with the patches the model does not run where the base does" in got, got
+
+
+def test_copilot_backend_argv_and_answers(tmp_path):
+    from x_forge import agent_cli as agents
+
+    cp = agents.get("copilot")
+    assert "copilot" in agents.BACKENDS
+    stub = tmp_path / "copilot"
+    stub.write_text("")
+    stub.chmod(0o755)
+    os.environ["PATH"] = f"{tmp_path}{os.pathsep}{os.environ['PATH']}"
+    start = cp.start("go", 7)
+    assert start[1:3] == ["-p", "go"] and "--allow-all" in start
+    assert start[start.index("--max-autopilot-continues") + 1] == "7"
+    assert "--resume=s-1" in cp.resume("s-1", "more", 7)
+
+    log = ('{"type":"session.start","data":{"sessionId":"s-1"}}\n'
+           '{"type":"result","sessionId":"s-1","exitCode":0}\n')  # fmt: skip
+    assert cp.parse(log, 0) == ("s-1", False, "exit 0")
+    assert cp.parse(log.replace('"exitCode":0', '"exitCode":1'), 0)[1]
+    assert cp.auth_failed("Error: not logged in, run copilot login")
+
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}")
+    argv = cp.oneshot("q", schema, tmp_path / "a.json", agents.READ_ONLY)
+    assert "--allow-tool=read" in argv and "--allow-tool=shell" not in argv
+    out = '{"type":"assistant.message","data":{"content":"```json\\n{\\"ok\\": true}\\n```"}}'
+    assert cp.oneshot_answer(out, tmp_path / "a.json") == {"ok": True}
+    with pytest.raises(agents.AgentError):
+        cp.oneshot_answer("", tmp_path / "a.json")

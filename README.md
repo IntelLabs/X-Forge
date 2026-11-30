@@ -58,7 +58,7 @@ and optionally a PyTorch reference that defines what correct means.
 | Engine | What runs |
 |---|---|
 | `dspy` (default) | a staged pipeline of LLM calls, one stage per kind of optimization |
-| `claude`, `codex` | an agent CLI in a generated workspace, trial by trial |
+| `claude`, `codex`, `copilot` | an agent CLI in a generated workspace, trial by trial |
 | `dspy-agent` | the same workspace, driven by a DSPy agent |
 
 DSLs: `triton`, `gluon`, `sycl`, `cuda`, `opencl`. Every trial must pass the correctness check
@@ -104,8 +104,8 @@ The per-framework pages are in [docs/frameworks/](docs/frameworks/README.md).
 
 - Python 3.11 or newer.
 - A GPU with its driver and the matching PyTorch build.
-- An LLM endpoint (`dspy`, `dspy-agent`), or the `claude` or `codex` CLI (those engines).
-- For `x-forge run`: the `claude` or `codex` CLI, unitrace, and for counters the metrics library
+- An LLM endpoint (`dspy`, `dspy-agent`), or the `claude`, `codex` or `copilot` CLI (those engines).
+- For `x-forge run`: the `claude`, `codex` or `copilot` CLI, unitrace, and for counters the metrics library
   ([docs/PROFILING.md](docs/PROFILING.md)).
 
 ## Documentation

@@ -65,4 +65,3 @@ def test_run_short_returns_json_data():
     got = m.run_short([sys.executable, "-c", "print('x {\"a\": 1}')"])
     assert got["ok"] and got["data"] == {"a": 1}
     assert not m.run_short([sys.executable, "-c", "raise SystemExit(2)"])["ok"]
-

@@ -121,6 +121,11 @@ resumed up to `X_FORGE_COPILOT_RETRIES` times (default 2); a refused login is no
 premium requests and durations it used are printed and kept in `<workspace>/usage.json`.
 `tests/test_copilot_integration.py` runs the whole path on a GPU host (`X_FORGE_COPILOT_INTEGRATION=1`).
 
+Why the CLI and not the [Copilot SDK](https://github.com/github/copilot-sdk): the SDK drives that
+same CLI over JSON-RPC, so it would add a dependency to the core and a second process protocol
+for what `copilot -p --output-format json` already gives every workspace engine here: headless
+runs, session ids to resume, a JSONL event log and the user's own sign-in and policy.
+
 A workspace holds:
 
 ```

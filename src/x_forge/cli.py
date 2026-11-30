@@ -175,7 +175,9 @@ Examples:
 
     # Claude Code specific
     parser.add_argument(
-        "--workspace", type=str, help="Workspace dir of the claude, codex, copilot and dspy-agent engines"
+        "--workspace",
+        type=str,
+        help="Workspace dir of the claude, codex, copilot and dspy-agent engines",
     )
     parser.add_argument(
         "--auto-launch",

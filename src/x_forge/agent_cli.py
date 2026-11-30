@@ -261,8 +261,10 @@ class Copilot(Codex):
         # Copilot has no schema-constrained output: the schema rides in the prompt and the
         # last message is read back. Tools are granted by permission rule, nothing else.
         rules = {"read": "read", "write": "write", "shell": "shell", "network": "url"}
-        full = (f"{prompt}\n\nReply with only one JSON object matching this JSON schema, "
-                f"no prose and no code fence:\n{schema.read_text()}")
+        full = (
+            f"{prompt}\n\nReply with only one JSON object matching this JSON schema, "
+            f"no prose and no code fence:\n{schema.read_text()}"
+        )
         argv = [self.path(), "-p", full, *self._STREAM, "--no-custom-instructions",
                 "--disable-builtin-mcps", *self._model()]  # fmt: skip
         for key, rule in rules.items():

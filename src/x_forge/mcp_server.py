@@ -333,7 +333,10 @@ def cancel_job(job_id: str) -> dict:
 
 
 def query_knowledge_base(
-    query: str = "", dsl: str = "triton", device: str = "xpu", stage: str | None = None,
+    query: str = "",
+    dsl: str = "triton",
+    device: str = "xpu",
+    stage: str | None = None,
     limit: int = 10,
 ) -> dict:
     """Optimization patterns, constraints and examples from the hardware knowledge base

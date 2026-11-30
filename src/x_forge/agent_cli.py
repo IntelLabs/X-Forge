@@ -28,6 +28,9 @@ class Claude:
     name, binary, instructions = "claude", "claude", "CLAUDE.md"
     # How many times a kernel session that failed (not one that stopped) is resumed.
     retries = 0
+    # Whether a kernel session is stopped at X_FORGE_AGENT_TIMEOUT; claude and codex are not,
+    # unless that variable is set, as before.
+    bounded = False
 
     def usage(self, text: str) -> dict:
         """What a session's log says it consumed; empty when this CLI does not say."""
@@ -217,6 +220,7 @@ class Copilot(Codex):
     name, binary = "copilot", "copilot"
     _STREAM = ("--output-format", "json", "--no-ask-user", "--no-auto-update")
     retries = int(os.environ.get("X_FORGE_COPILOT_RETRIES", 2))
+    bounded = True
 
     def usage(self, text: str) -> dict:
         """Premium requests and durations, summed over the ``result`` event of each session

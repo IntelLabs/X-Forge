@@ -116,7 +116,7 @@ on `PATH` and an account with Copilot access: run `copilot login` once, or set
 model with `X_FORGE_COPILOT_MODEL` (default: the account's). Organization policy
 (model availability, MCP, data handling) applies as it does to `copilot` itself.
 Example: `x-forge --engine copilot --auto-launch --input k.py --workspace ws`.
-A session is bounded by `X_FORGE_AGENT_TIMEOUT` (default 6 h) and, if it fails rather than stops,
+A session is bounded by `X_FORGE_AGENT_TIMEOUT` (default 6 h; `claude` and `codex` kernel sessions are bounded only when it is set) and, if it fails rather than stops,
 resumed up to `X_FORGE_COPILOT_RETRIES` times (default 2); a refused login is not retried. The
 premium requests and durations it used are printed and kept in `<workspace>/usage.json`.
 `tests/test_copilot_integration.py` runs the whole path on a GPU host (`X_FORGE_COPILOT_INTEGRATION=1`).

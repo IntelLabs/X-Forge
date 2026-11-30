@@ -256,7 +256,8 @@ class ClaudeEngine(BaseEngine):
 
         from x_forge.frontend.agent import TIMEOUT
 
-        deadline = time.monotonic() + TIMEOUT
+        limited = backend.bounded or "X_FORGE_AGENT_TIMEOUT" in os.environ
+        deadline = time.monotonic() + (TIMEOUT if limited else 10**9)
         returncode, attempt = 0, 0
         try:
             with open(log_path, "w", buffering=1) as log:

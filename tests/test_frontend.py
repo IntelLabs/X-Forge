@@ -3889,3 +3889,34 @@ def test_copilot_backend_argv_and_answers(tmp_path):
     assert cp.oneshot_answer(out, tmp_path / "a.json") == {"ok": True}
     with pytest.raises(agents.AgentError):
         cp.oneshot_answer("", tmp_path / "a.json")
+
+
+def test_copilot_session_is_resumed_after_a_failure_and_usage_is_kept(tmp_path, monkeypatch):
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from x_forge.engines.claude_engine import ClaudeEngine
+
+    stub = tmp_path / "bin" / "copilot"
+    stub.parent.mkdir()
+    stub.write_text(f"""#!{sys.executable}
+import json, sys
+a = sys.argv
+if not any(x.startswith("--resume=") for x in a):
+    print(json.dumps({{"type": "session.start", "data": {{"sessionId": "s-9"}}}}, separators=(",", ":")))
+    print(json.dumps({{"type": "result", "exitCode": 1, "usage": {{"premiumRequests": 2}}}}, separators=(",", ":")))
+    sys.exit(1)
+assert "--resume=s-9" in a
+print(json.dumps({{"type": "result", "exitCode": 0, "usage": {{"premiumRequests": 3, "totalApiDurationMs": 5}}}}, separators=(",", ":")))
+""")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    cfg = SimpleNamespace(engine=SimpleNamespace(engine="copilot", max_turns=3))
+    ws = tmp_path / "ws"
+    (ws / ".claude" / "commands").mkdir(parents=True)
+    (ws / ".claude" / "commands" / "optimize-kernel.md").write_text("Optimize $ARGUMENTS.")
+    code, err = ClaudeEngine(cfg)._launch_claude(ws, "k")
+    assert (code, err) == (0, None)
+    assert json.loads((ws / "usage.json").read_text())["premium_requests"] == 5

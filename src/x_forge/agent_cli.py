@@ -26,6 +26,12 @@ class AgentError(RuntimeError):
 
 class Claude:
     name, binary, instructions = "claude", "claude", "CLAUDE.md"
+    # How many times a kernel session that failed (not one that stopped) is resumed.
+    retries = 0
+
+    def usage(self, text: str) -> dict:
+        """What a session's log says it consumed; empty when this CLI does not say."""
+        return {}
 
     def env(self, config) -> dict[str, str]:
         from x_forge.engines.claude_engine import claude_env
@@ -210,6 +216,24 @@ class Copilot(Codex):
 
     name, binary = "copilot", "copilot"
     _STREAM = ("--output-format", "json", "--no-ask-user", "--no-auto-update")
+    retries = int(os.environ.get("X_FORGE_COPILOT_RETRIES", 2))
+
+    def usage(self, text: str) -> dict:
+        """Premium requests and durations, summed over the ``result`` event of each session
+        in the log (a resumed run has one per attempt)."""
+        total = {"sessions": 0, "premium_requests": 0, "api_ms": 0, "session_ms": 0}
+        for line in text.splitlines():
+            if not line.startswith('{"type":"result"'):
+                continue
+            try:
+                use = json.loads(line).get("usage") or {}
+            except json.JSONDecodeError:
+                continue
+            total["sessions"] += 1
+            total["premium_requests"] += use.get("premiumRequests", 0)
+            total["api_ms"] += use.get("totalApiDurationMs", 0)
+            total["session_ms"] += use.get("sessionDurationMs", 0)
+        return total if total["sessions"] else {}
 
     def env(self, config) -> dict[str, str]:
         return os.environ.copy()

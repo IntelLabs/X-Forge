@@ -58,7 +58,9 @@ def _args(**flags: Any) -> list[str]:
         if value is None or value is False:
             continue
         out.append("--" + key.replace("_", "-"))
-        if value is not True:
+        if isinstance(value, (list, tuple)):
+            out.extend(str(v) for v in value)
+        elif value is not True:
             out.append(str(value))
     return out
 

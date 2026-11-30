@@ -15,6 +15,10 @@ def test_flags_skip_unset_and_stand_alone_when_true():
         "--dsl", "sycl", "--auto-launch", "--max-turns", "3"]  # fmt: skip
 
 
+def test_list_flags_become_repeated_values():
+    assert m._args(only=["a", "b"], top=1) == ["--only", "a", "b", "--top", "1"]
+
+
 def test_remote_prefix_runs_the_command_there(monkeypatch):
     monkeypatch.setenv("X_FORGE_MCP_REMOTE", "ssh gpu-box")
     cmd = m._wrap([*m.SKILL, "validate", "my kernel.py"], "/work")

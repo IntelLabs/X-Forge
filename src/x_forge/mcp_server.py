@@ -253,7 +253,7 @@ def _start_model_job(kind: str, cmd: list[str], output: str) -> dict:
     def done(job: Job) -> dict:
         out = Path(output)
         found = sorted(
-            str(p) for pat in ("*.patch", "*.diff", "manifest*.json", "summary*.md")
+            str(p) for pat in ("*.patch", "*.diff", "kernels.yaml", "capture.json", "analysis.json", "SUMMARY.md")
             for p in out.rglob(pat))  # fmt: skip
         return {"run_dir": str(out), "artifacts": found[:50]}
 

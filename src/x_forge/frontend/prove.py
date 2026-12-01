@@ -104,6 +104,8 @@ def prove(run_dir: Path, recapture, python: str, repeat: int, max_turns: int) ->
     for i, p in enumerate(patches, 1):
         alone[p] = _prove(run_dir, run_dir / "prove" / f"alone-{i}", [p], recapture, python,
                           repeat, max_turns)  # fmt: skip
+        if alone[p][1] == "timeout":  # says nothing about the patches: no verdict from the rest
+            return alone[p][0]
     bad = [p for p, (_, why) in alone.items() if why == "patched"]
     if not bad:  # each holds alone and together they do not: no one patch is to blame
         return section

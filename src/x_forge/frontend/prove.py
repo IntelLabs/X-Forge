@@ -221,14 +221,17 @@ def _rescore(run_dir: Path, prove_dir: Path, arms: dict) -> tuple[str, str]:
 def _prove(run_dir: Path, prove_dir: Path, patches: list[Path], recapture, python: str,
            repeat: int, max_turns: int, stack: Path | None = None) -> tuple[str, str]:  # fmt: skip
     """(the SUMMARY.md section, "ok", "patched" -- the patched arm could not be built or did not
-    run --, "launcher": it ran but the launcher does not hold on it, or "base": the unpatched
-    arm did not run) for one stack of ``patches``."""
+    run --, "launcher": it ran but the launcher does not hold on it, "base": the unpatched
+    arm did not run, or "timeout": building the arms outlived the agent) for one stack of
+    ``patches``."""
     from x_forge.frontend import compare
 
     prove_dir.mkdir(parents=True, exist_ok=True)
     try:
         arms = _build_arms(prove_dir, patches, python, max_turns, run_dir / "launcher" / "run.sh",
                            stack)  # fmt: skip
+    except agent.AgentTimeout as exc:
+        return f"## In model\n\nnot run: {exc}\n", "timeout"
     except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         return f"## In model\n\nnot run: {exc}\n", "patched"
     got, tokens = _rescore(run_dir, prove_dir, arms)

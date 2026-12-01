@@ -54,7 +54,10 @@ the baseline. A job that finishes with no such kernel is `failed`.
 Run the server where the GPU is, or keep it on the laptop and set
 `X_FORGE_MCP_REMOTE="ssh gpu-box"`. Every child command is then run as
 `ssh gpu-box 'cd <dir> && x-forge-skill ...'`; `x-forge` must be on that host's `PATH`, and the
-paths you give the tools must name the same files there (a shared filesystem).
+paths you give the tools must name the same files there (a shared filesystem). Cancelling a job
+(or a tool timing out) stops the process tree on that host too: the remote shell records its pid
+in the job's log directory and `python3 -m x_forge.procs <pid>` is run there, so `python3` with
+X-Forge installed must be on the remote `PATH`.
 
 ```json
 { "servers": { "x-forge": { "type": "stdio", "command": "x-forge-mcp",

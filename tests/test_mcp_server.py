@@ -2,6 +2,7 @@ import sys
 import time
 
 from x_forge import mcp_server as m
+from x_forge.procs import alive
 
 
 def _wait(jobs, job, state, seconds=10):
@@ -63,9 +64,9 @@ DETACHED = (
 
 def _gone(pid, seconds=10):
     end = time.time() + seconds
-    while time.time() < end and m._alive(pid):
+    while time.time() < end and alive(pid):
         time.sleep(0.1)
-    return not m._alive(pid)
+    return not alive(pid)
 
 
 def test_cancel_reaches_children_in_their_own_sessions(tmp_path):
@@ -75,7 +76,7 @@ def test_cancel_reaches_children_in_their_own_sessions(tmp_path):
     while time.time() < end and not job.log.read_text().strip():
         time.sleep(0.05)
     child = int(job.log.read_text().split()[0])
-    assert m._alive(child)
+    assert alive(child)
     jobs.cancel(job.id)
     assert _gone(child)
 
@@ -127,3 +128,76 @@ def test_run_short_returns_json_data():
     got = m.run_short([sys.executable, "-c", "print('x {\"a\": 1}')"])
     assert got["ok"] and got["data"] == {"a": 1}
     assert not m.run_short([sys.executable, "-c", "raise SystemExit(2)"])["ok"]
+
+
+from x_forge.engines.claude_engine import ClaudeEngine  # noqa: E402
+
+
+class _Session:
+    """What ``ClaudeEngine._run_session`` needs of an engine."""
+
+    def _child_env(self):
+        return None
+
+    _kill = staticmethod(ClaudeEngine._kill)
+
+
+def _session(tmp_path, code, deadline):
+    with open(tmp_path / "log", "w") as log:
+        return ClaudeEngine._run_session(
+            _Session(), [sys.executable, "-c", code], tmp_path, log, deadline
+        )
+
+
+def test_a_session_timeout_kills_workers_in_their_own_sessions(tmp_path):
+    pidfile = tmp_path / "pid"
+    code = DETACHED.replace(
+        "print(c.pid,flush=True)", f"open({str(pidfile)!r},'w').write(str(c.pid))"
+    )
+    _, timed_out = _session(tmp_path, code, time.monotonic() + 2)
+    assert timed_out and _gone(int(pidfile.read_text()))
+
+
+def test_an_interrupted_session_stops_its_agent(tmp_path, monkeypatch):
+    pidfile = tmp_path / "pid"
+    code = DETACHED.replace(
+        "print(c.pid,flush=True)", f"open({str(pidfile)!r},'w').write(str(c.pid))"
+    )
+    real = m.subprocess.Popen
+
+    class Interrupting(real):
+        def wait(self, *a, **k):
+            if not hasattr(self, "xf_seen"):
+                self.xf_seen = True
+                end = time.time() + 10
+                while time.time() < end and not pidfile.exists():
+                    time.sleep(0.05)
+                raise KeyboardInterrupt
+            return super().wait(*a, **k)
+
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "Popen", Interrupting)
+    try:
+        _session(tmp_path, code, time.monotonic() + 600)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError("the interrupt was swallowed")
+    assert _gone(int(pidfile.read_text()))
+
+
+def test_stopping_a_remote_job_stops_the_remote_tree(tmp_path, monkeypatch):
+    stopped = []
+    monkeypatch.setenv("X_FORGE_MCP_REMOTE", "ssh gpu-box")
+    monkeypatch.setattr(m, "_kill_tree", lambda pid, grace=5.0: stopped.append(("local", pid)))
+    monkeypatch.setattr(m.subprocess, "run", lambda cmd, **kw: stopped.append(("remote", cmd)))
+    pidfile = tmp_path / "pid"
+    pidfile.write_text("4242\n")
+    proc = type("P", (), {"pid": 7})()
+    m._stop(proc, pidfile, grace=3)
+    assert stopped[0][0] == "remote" and stopped[0][1][:2] == ["ssh", "gpu-box"]
+    assert "x_forge.procs 4242 3" in stopped[0][1][2]
+    assert stopped[1] == ("local", 7)
+    cmd = m._wrap([*m.SKILL, "validate", "k.py"], "/work", pidfile)
+    assert f"echo $$ > {pidfile}" in cmd[2] and "exec x-forge-skill validate k.py" in cmd[2]

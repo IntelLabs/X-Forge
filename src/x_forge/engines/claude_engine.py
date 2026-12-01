@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import signal
 import subprocess
 import threading
 import time
@@ -13,6 +12,7 @@ from pathlib import Path
 
 from x_forge.engines.base import BaseEngine
 from x_forge.models import OptimizationResult, OptimizationStage
+from x_forge.procs import kill_tree
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +178,8 @@ class ClaudeEngine(BaseEngine):
 
     def _run_session(self, cmd, workspace: Path, log, deadline: float) -> tuple[int, bool]:
         """Run ``cmd`` once, teeing its output to ``log`` and the terminal; ``(returncode,
-        timed out)``. Its own process group, so a timeout takes the builds it started too."""
+        timed out)``. A timeout, or an interrupt, stops the whole tree below the agent: its
+        builds and the benchmark workers that run in sessions of their own."""
         proc = subprocess.Popen(
             cmd, cwd=str(workspace), env=self._child_env(), stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True,
@@ -193,6 +194,10 @@ class ClaudeEngine(BaseEngine):
                 print(line, end="")
                 log.write(line)
             returncode = proc.wait()
+        except BaseException:  # Ctrl+C reaches X-Forge, not the agent in its own session
+            kill_tree(proc.pid)
+            proc.wait()
+            raise
         finally:
             timer.cancel()
         return returncode, getattr(proc, "xf_timed_out", False)
@@ -200,10 +205,7 @@ class ClaudeEngine(BaseEngine):
     @staticmethod
     def _kill(proc) -> None:
         proc.xf_timed_out = True
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_tree(proc.pid)
 
     def _report_usage(self, workspace: Path, log_path: Path) -> None:
         """What the CLI says the session consumed, printed and kept as ``usage.json``."""

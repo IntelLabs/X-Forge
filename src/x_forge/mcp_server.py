@@ -22,7 +22,6 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import threading
@@ -33,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from x_forge.models import DSL
+from x_forge.procs import kill_tree as _kill_tree
 
 SKILL = [sys.executable, "-m", "x_forge.skills"]
 CLI = [sys.executable, "-m", "x_forge.cli"]
@@ -48,12 +48,15 @@ def _remote_prefix() -> list[str]:
     return shlex.split(os.environ.get("X_FORGE_MCP_REMOTE", ""))
 
 
-def _wrap(cmd: list[str], cwd: str | None) -> list[str]:
-    """``cmd`` as the host runs it: locally, or through the remote prefix."""
+def _wrap(cmd: list[str], cwd: str | None, pidfile: Path | None = None) -> list[str]:
+    """``cmd`` as the host runs it: locally, or through the remote prefix. A ``pidfile``
+    (on the shared filesystem) receives the remote process's pid, for ``_stop``."""
     prefix = _remote_prefix()
     if not prefix:
         return cmd
     line = shlex.join(["x-forge-skill" if cmd[:3] == SKILL else "x-forge", *cmd[3:]])
+    if pidfile is not None:
+        line = f"{{ echo $$ > {shlex.quote(str(pidfile))}; exec {line}; }}"
     return [*prefix, f"cd {shlex.quote(cwd)} && {line}" if cwd else line]
 
 
@@ -94,71 +97,43 @@ def _json_in(text: str) -> Any:
     return None
 
 
-def _descendants(pid: int) -> list[int]:
-    """Every process below ``pid``, whatever session it moved to."""
-    try:
-        table = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True).stdout
-    except OSError:
-        return []
-    children: dict[int, list[int]] = {}
-    for line in table.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and all(x.isdigit() for x in parts):
-            children.setdefault(int(parts[1]), []).append(int(parts[0]))
-    found, todo = [], [pid]
-    while todo:
-        for child in children.get(todo.pop(), []):
-            found.append(child)
-            todo.append(child)
-    return found
-
-
-def _kill_tree(pid: int, grace: float = 5.0) -> None:
-    """Stop ``pid``'s group and every descendant, including agents and benchmark workers that
-    started their own sessions; SIGKILL for what outlives ``grace`` seconds."""
-    victims = [pid, *_descendants(pid)]
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+def _stop(proc: subprocess.Popen, pidfile: Path | None, grace: float = 5.0) -> None:
+    """Stop a child and everything under it. Over ``X_FORGE_MCP_REMOTE`` the local process is
+    only the ssh client, so the remote tree, found through the pid its shell recorded, goes
+    first; the connection closing is not enough to stop it."""
+    prefix = _remote_prefix()
+    if prefix and pidfile is not None:
         try:
-            os.killpg(pid, sig)
-        except OSError:
+            remote_pid = int(pidfile.read_text().strip())
+            subprocess.run([*prefix, f"python3 -m x_forge.procs {remote_pid} {grace}"],
+                           capture_output=True, timeout=grace + 60)  # fmt: skip
+        except (OSError, ValueError, subprocess.SubprocessError):
             pass
-        for p in victims:
-            try:
-                os.kill(p, sig)
-            except OSError:
-                pass
-        if sig == signal.SIGTERM:
-            end = time.time() + grace
-            while time.time() < end and any(_alive(p) for p in victims if p != pid):
-                time.sleep(0.1)
-
-
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    try:  # a zombie is gone as far as we care
-        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
-    except (OSError, IndexError):
-        return True
+    _kill_tree(proc.pid, grace)
 
 
 def run_short(cmd: list[str], cwd: str | None = None, timeout: float | None = None) -> dict:
     """Run a tool to completion: ``{ok, exit_code, output, data}``; never raises."""
     timeout = timeout or _short_timeout()
+    pidfile = JOBS.log_dir / f"pid-{uuid.uuid4().hex[:8]}" if _remote_prefix() else None
+    if pidfile:
+        pidfile.parent.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.Popen(
-            _wrap(cmd, cwd), cwd=None if _remote_prefix() else cwd, stdout=subprocess.PIPE,
+            _wrap(cmd, cwd, pidfile), cwd=None if _remote_prefix() else cwd, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, env=os.environ.copy(), start_new_session=True,
         )  # fmt: skip
     except OSError as exc:
         return {"ok": False, "exit_code": None, "output": str(exc), "data": None}
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
+        if pidfile:
+            pidfile.unlink(missing_ok=True)
     except subprocess.TimeoutExpired:
-        _kill_tree(proc.pid)  # the benchmark's measurement worker lives in its own session
+        _stop(proc, pidfile)  # the benchmark's measurement worker lives in its own session
         proc.communicate()
+        if pidfile:
+            pidfile.unlink(missing_ok=True)
         return {"ok": False, "exit_code": None, "output": f"timed out after {timeout:.0f}s",
                 "data": None}  # fmt: skip
     text = stdout + (("\n" + stderr) if stderr.strip() else "")
@@ -182,6 +157,7 @@ class Job:
     exit_code: int | None = None
     proc: subprocess.Popen | None = None
     on_done: Any = None
+    pidfile: Path | None = None
     result: dict = field(default_factory=dict)
 
 
@@ -204,11 +180,14 @@ class Jobs:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         job = Job(uuid.uuid4().hex[:12], kind, cmd, Path(), cwd, on_done=on_done)
         job.log = self.log_dir / f"{kind}-{job.id}.log"
+        if _remote_prefix():
+            job.pidfile = self.log_dir / f"{kind}-{job.id}.pid"
         try:
             logf = open(job.log, "w", buffering=1)
             # A new session so cancel can signal the agent, its builds and benchmarks together.
             job.proc = subprocess.Popen(
-                _wrap(cmd, cwd), cwd=None if _remote_prefix() else cwd, stdout=logf,
+                _wrap(cmd, cwd, job.pidfile), cwd=None if _remote_prefix() else cwd,
+                stdout=logf,
                 stderr=subprocess.STDOUT, text=True, env=os.environ.copy(),
                 start_new_session=True,
             )  # fmt: skip
@@ -248,7 +227,9 @@ class Jobs:
             if job.state != "running" or job.proc is None:
                 return job.state
             job.state = "cancelled"
-        _kill_tree(job.proc.pid, grace=10)  # the agent and its workers run in their own sessions
+        _stop(
+            job.proc, job.pidfile, grace=10
+        )  # the agent and its workers run in their own sessions
         return "cancelled"
 
     def describe(self, job: Job) -> dict:

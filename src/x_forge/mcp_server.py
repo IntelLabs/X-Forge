@@ -57,7 +57,7 @@ def _wrap(cmd: list[str], cwd: str | None, pidfile: Path | None = None) -> list[
     line = shlex.join(["x-forge-skill" if cmd[:3] == SKILL else "x-forge", *cmd[3:]])
     if pidfile is not None:
         line = f"{{ echo $$ > {shlex.quote(str(pidfile))}; exec {line}; }}"
-    return [*prefix, f"cd {shlex.quote(cwd)} && {line}" if cwd else line]
+    return [*prefix, f"cd {shlex.quote(cwd or os.getcwd())} && {line}"]  # shared checkout
 
 
 def _args(**flags: Any) -> list[str]:
@@ -79,6 +79,17 @@ def _args(**flags: Any) -> list[str]:
         if value is not True:
             out.append(str(value))
     return out
+
+
+def _read_suffix(path: Path, size: int = 1 << 20) -> str:
+    """The last ``size`` bytes of a file, so polling a long log stays cheap."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode(errors="replace")
+    except OSError:
+        return ""
 
 
 def _tail(text: str) -> str:
@@ -234,10 +245,7 @@ class Jobs:
 
     def describe(self, job: Job) -> dict:
         end = job.ended or time.time()
-        try:
-            text = job.log.read_text(errors="replace")
-        except OSError:
-            text = ""
+        text = _read_suffix(job.log)
         return {
             "job_id": job.id, "kind": job.kind, "state": job.state, "exit_code": job.exit_code,
             "elapsed_s": round(end - job.started, 1), "log_file": str(job.log),
@@ -365,6 +373,10 @@ def kernel_result(job: Job, src: Path, out: Path) -> dict:
         result["patch"] = "".join(difflib.unified_diff(
             src.read_text().splitlines(True), out.read_text().splitlines(True),
             fromfile=f"a/{src.name}", tofile=f"b/{src.name}"))  # fmt: skip
+        if out.suffix != src.suffix:  # keep the reference; the optimized source is a new file
+            result["patch"] = "".join(difflib.unified_diff(
+                [], out.read_text().splitlines(True),
+                fromfile="/dev/null", tofile=f"b/{out.name}"))  # fmt: skip
     return result
 
 

@@ -61,7 +61,7 @@ def kill_tree(pid: int, grace: float = 5.0) -> None:
                 pass
         if sig == signal.SIGTERM:
             end = time.time() + grace
-            while time.time() < end and any(alive(p) for p in victims if p != pid):
+            while time.time() < end and any(alive(p) for p in victims):
                 time.sleep(0.1)
 
 

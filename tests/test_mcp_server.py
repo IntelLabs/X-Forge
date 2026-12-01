@@ -124,6 +124,35 @@ def test_kernel_result_reports_speedup_and_a_patch(tmp_path):
     assert "-a = 1" in got["patch"] and "+a = 2" in got["patch"]
 
 
+def test_a_patch_to_another_suffix_adds_a_file_and_keeps_the_reference(tmp_path):
+    src, out = tmp_path / "k.py", tmp_path / "k.cpp"
+    src.write_text("a = 1\n")
+    out.write_text("int a;\n")
+    jobs = m.Jobs(tmp_path)
+    job = jobs.start("t", [sys.executable, "-c", "pass"])
+    _wait(jobs, job, "running")
+    patch = m.kernel_result(job, src, out)["patch"]
+    assert "--- /dev/null" in patch and "+++ b/k.cpp" in patch and "k.py" not in patch
+
+
+def test_the_root_process_gets_its_cleanup_grace(tmp_path):
+    import subprocess
+
+    from x_forge.procs import kill_tree
+
+    done = tmp_path / "done"
+    code = (f"import signal,time,pathlib\n"
+            f"signal.signal(signal.SIGTERM, lambda *a: (time.sleep(0.3), pathlib.Path({str(done)!r}).touch(), exit()))\n"
+            f"print('r', flush=True)\ntime.sleep(30)")  # fmt: skip
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, start_new_session=True
+    )
+    proc.stdout.readline()
+    kill_tree(proc.pid, grace=3)
+    proc.wait()
+    assert done.exists()
+
+
 def test_run_short_returns_json_data():
     got = m.run_short([sys.executable, "-c", "print('x {\"a\": 1}')"])
     assert got["ok"] and got["data"] == {"a": 1}

@@ -32,10 +32,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from x_forge.models import DSL
+
 SKILL = [sys.executable, "-m", "x_forge.skills"]
 CLI = [sys.executable, "-m", "x_forge.cli"]
 TAIL_CHARS = 4000
-SHORT_TIMEOUT = float(os.environ.get("X_FORGE_MCP_TIMEOUT", "1800"))
+NARGS_FLAGS = {"only"}  # one flag followed by every value; any other list repeats the flag
+
+
+def _short_timeout() -> float:
+    return float(os.environ.get("X_FORGE_MCP_TIMEOUT", "1800"))
 
 
 def _remote_prefix() -> list[str]:
@@ -52,15 +58,22 @@ def _wrap(cmd: list[str], cwd: str | None) -> list[str]:
 
 
 def _args(**flags: Any) -> list[str]:
-    """``--flag value`` pairs for each flag that is set; a True flag stands alone."""
+    """``--flag value`` pairs for each flag that is set; a True flag stands alone. A list
+    repeats its flag (``action="append"`` options), except the ``nargs`` flags."""
     out: list[str] = []
     for key, value in flags.items():
         if value is None or value is False:
             continue
-        out.append("--" + key.replace("_", "-"))
+        flag = "--" + key.replace("_", "-")
         if isinstance(value, (list, tuple)):
-            out.extend(str(v) for v in value)
-        elif value is not True:
+            if key in NARGS_FLAGS:
+                out.extend([flag, *map(str, value)])
+            else:
+                for v in value:
+                    out.extend([flag, str(v)])
+            continue
+        out.append(flag)
+        if value is not True:
             out.append(str(value))
     return out
 
@@ -81,22 +94,76 @@ def _json_in(text: str) -> Any:
     return None
 
 
+def _descendants(pid: int) -> list[int]:
+    """Every process below ``pid``, whatever session it moved to."""
+    try:
+        table = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True).stdout
+    except OSError:
+        return []
+    children: dict[int, list[int]] = {}
+    for line in table.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and all(x.isdigit() for x in parts):
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found, todo = [], [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            found.append(child)
+            todo.append(child)
+    return found
+
+
+def _kill_tree(pid: int, grace: float = 5.0) -> None:
+    """Stop ``pid``'s group and every descendant, including agents and benchmark workers that
+    started their own sessions; SIGKILL for what outlives ``grace`` seconds."""
+    victims = [pid, *_descendants(pid)]
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            pass
+        for p in victims:
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+        if sig == signal.SIGTERM:
+            end = time.time() + grace
+            while time.time() < end and any(_alive(p) for p in victims if p != pid):
+                time.sleep(0.1)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:  # a zombie is gone as far as we care
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
 def run_short(cmd: list[str], cwd: str | None = None, timeout: float | None = None) -> dict:
     """Run a tool to completion: ``{ok, exit_code, output, data}``; never raises."""
-    timeout = timeout or SHORT_TIMEOUT
+    timeout = timeout or _short_timeout()
     try:
-        proc = subprocess.run(
-            _wrap(cmd, cwd), cwd=None if _remote_prefix() else cwd, capture_output=True,
-            text=True, timeout=timeout, env=os.environ.copy(), start_new_session=True,
+        proc = subprocess.Popen(
+            _wrap(cmd, cwd), cwd=None if _remote_prefix() else cwd, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=os.environ.copy(), start_new_session=True,
         )  # fmt: skip
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "exit_code": None, "output": f"timed out after {timeout:.0f}s",
-                "data": None}  # fmt: skip
     except OSError as exc:
         return {"ok": False, "exit_code": None, "output": str(exc), "data": None}
-    text = proc.stdout + (("\n" + proc.stderr) if proc.stderr.strip() else "")
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc.pid)  # the benchmark's measurement worker lives in its own session
+        proc.communicate()
+        return {"ok": False, "exit_code": None, "output": f"timed out after {timeout:.0f}s",
+                "data": None}  # fmt: skip
+    text = stdout + (("\n" + stderr) if stderr.strip() else "")
     return {"ok": proc.returncode == 0, "exit_code": proc.returncode, "output": _tail(text),
-            "data": _json_in(proc.stdout)}  # fmt: skip
+            "data": _json_in(stdout)}  # fmt: skip
 
 
 # ── jobs ───────────────────────────────────────────────────────────────────
@@ -122,11 +189,16 @@ class Jobs:
     """Long-running optimizations: started, polled, cancelled."""
 
     def __init__(self, log_dir: Path | None = None) -> None:
-        self.log_dir = log_dir or Path(
-            os.environ.get("X_FORGE_MCP_LOGS", Path.home() / ".cache" / "x-forge" / "mcp")
-        )
+        self._log_dir = log_dir
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
+
+    @property
+    def log_dir(self) -> Path:
+        """Read when first needed, so a ``.env`` loaded at startup applies."""
+        return self._log_dir or Path(
+            os.environ.get("X_FORGE_MCP_LOGS", Path.home() / ".cache" / "x-forge" / "mcp")
+        )
 
     def start(self, kind: str, cmd: list[str], cwd: str | None = None, on_done=None) -> Job:
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -153,15 +225,17 @@ class Jobs:
     def _watch(self, job: Job, logf) -> None:
         code = job.proc.wait()
         logf.close()
+        job.exit_code = code
+        result: dict = {}
+        if job.on_done:  # collected before the state turns terminal, so a poller sees both
+            try:
+                result = job.on_done(job) or {}
+            except Exception as exc:  # a broken collector must not hide the job's own state
+                result = {"error": f"could not collect results: {exc}"}
         with self._lock:
-            job.exit_code, job.ended = code, time.time()
+            job.result, job.ended = result, time.time()
             if job.state != "cancelled":
                 job.state = "succeeded" if code == 0 else "failed"
-        if job.on_done:
-            try:
-                job.result = job.on_done(job) or {}
-            except Exception as exc:  # a broken collector must not hide the job's own state
-                job.result = {"error": f"could not collect results: {exc}"}
 
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
@@ -174,14 +248,7 @@ class Jobs:
             if job.state != "running" or job.proc is None:
                 return job.state
             job.state = "cancelled"
-        try:
-            os.killpg(job.proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return "cancelled"
-        try:
-            job.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            os.killpg(job.proc.pid, signal.SIGKILL)
+        _kill_tree(job.proc.pid, grace=10)  # the agent and its workers run in their own sessions
         return "cancelled"
 
     def describe(self, job: Job) -> dict:
@@ -228,8 +295,9 @@ def benchmark_kernel(
            *_args(spec=spec, reference=reference, variant=variant, dsl=dsl, device=device,
                   baseline_us=baseline_us)]  # fmt: skip
     result = run_short(cmd)
-    speedup = re.findall(r"speedup\D{0,20}?([0-9]+(?:\.[0-9]+)?)\s*x", result["output"], re.I)
-    result["speedup"] = float(speedup[-1]) if speedup else None
+    # Only the final ``Performance:`` line: an earlier ``Weighted: speedup=`` line is not the verdict.
+    perf = re.findall(r"^Performance:.*?speedup=(none|[0-9.]+)", result["output"], re.M)
+    result["speedup"] = float(perf[-1]) if perf and perf[-1] != "none" else None
     return result
 
 
@@ -283,8 +351,13 @@ def optimize_kernel(
     src = Path(input_file).resolve()
     ws = Path(workspace).resolve() if workspace else Path(
         JOBS.log_dir, f"ws-{uuid.uuid4().hex[:8]}")  # fmt: skip
-    out = ws.with_name(ws.name + "-optimized" + src.suffix) if not workspace else (
-        ws / f"{name}_optimized{src.suffix}")  # fmt: skip
+    try:  # a SYCL or CUDA kernel is not a .py file, whatever the reference is
+        ext = DSL(dsl).kernel_ext
+    except ValueError:
+        ext = src.suffix
+    out = ws.with_name(ws.name + "-optimized" + ext) if not workspace else (
+        ws / f"{name}_optimized{ext}")  # fmt: skip
+    out.parent.mkdir(parents=True, exist_ok=True)
     workspace_engine = engine in ("claude", "codex", "copilot", "dspy-agent")
     cmd = [*CLI, "--engine", engine, "--input", str(src), "--name", name, "--output", str(out),
            *_args(dsl=dsl, device=device, spec=spec, reference=reference,
@@ -368,11 +441,12 @@ def query_knowledge_base(
                 "before": entry.pattern_before, "after": entry.pattern_after,
             })  # fmt: skip
     stages = [stage] if stage else [s.value for s in OptimizationStage]
-    constraints = [
-        {"id": c.id, "name": c.name, "severity": c.severity, "description": c.description}
+    found = {  # a constraint with no stage list comes back for every stage
+        c.id: {"id": c.id, "name": c.name, "severity": c.severity, "description": c.description}
         for s in stages for c in kb.constraints_for_stage(OptimizationStage(s))
         if all(w in (c.name + " " + c.description).lower() for w in words)
-    ]  # fmt: skip
+    }  # fmt: skip
+    constraints = list(found.values())
     return {"total_matches": len(entries), "patterns": entries[:limit],
             "constraints": constraints[:limit]}  # fmt: skip
 

@@ -3,7 +3,7 @@ Patches, each with the PORT.txt beside it naming its repository and base commit:
 {% for p in patches %}  {{ p }}
 {% endfor %}
 - Arm A is every touched repository at its base commit; arm B is the same with the patches.
-  Clone fresh for each arm; never modify the repository PORT.txt names.
+  Clone fresh; never modify the repository PORT.txt names.
 {%- if stack %}
 - Some patches were made on a stack: a clone that is another repository at its base commit
   with earlier patches of this list committed on top ({{ stack }} names each one's origin,
@@ -11,7 +11,9 @@ Patches, each with the PORT.txt beside it naming its repository and base commit:
   patch to the origin in the order listed.
 {%- endif %}
 - Build both the same way, as the repository builds, into venv-A and venv-B here, each
-  layered over the framework's venv and holding only what you rebuilt.
+  layered over the framework's venv and holding only what you rebuilt. Build arm A first,
+  then apply the patches in the same clone and rebuild it in place, so only what they touch
+  recompiles; install each arm as a copy, not editable, so arm B's rebuild leaves A as it was.
 - Check that each arm imports its rebuilt package from its own venv and that the framework
   still imports.
 {%- if launcher %}

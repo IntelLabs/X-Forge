@@ -83,7 +83,8 @@ detached or modified checkout was put there on purpose: leave it. Then write nam
            written into it -- as the source shows them. The same cache shows in ops.json
            under several ops: the one writing it, each reading it, and any holding it as a
            view or byte container of the same size: find each in the source and name its
-           cache arguments too. A KV PROBLEM `{{ bound_cmd }}`
+           cache arguments too. Recurrent or SSM state is not the KV cache: never name it here.
+           A KV PROBLEM `{{ bound_cmd }}`
            prints is the launcher's, so they stay as the source shows them;
    "gemm": only for a matrix multiply whose weight is one of its arguments, and not where
            ops.json already gives the op's "gemm" -- which argument is what, from the

@@ -1,0 +1,65 @@
+# Running x-forge run: what to set
+
+Practice for `x-forge run` on a real model, beyond the flags themselves
+([REFERENCE.md](REFERENCE.md)). The steps and what each writes are in
+[FRAMEWORK.md](FRAMEWORK.md); the command for each framework in
+[frameworks/](frameworks/README.md).
+
+## Before the run
+
+- **Download the model first** when the run's node has no network (`HF_HUB_OFFLINE=1`): the
+  weights, the tokenizer and any code the model ships (`auto_map`), for example
+  `hf download <id>` on a node that has it.
+- **Calibrate on the node, under the run's placement** (`x-forge calibrate`, then
+  `--calibration`): the bounds and the roofline are put against what that device measured.
+
+## What it optimizes
+
+- **`--top` (default 3)** is how many kernels are optimized. `kernels.yaml` lists every kernel
+  with its share of the time and its efficiency against its bound; one left out says `beyond
+  --top N`. Raise `--top` until the kernels left out hold little time. `--min-gain` and
+  `--at-roofline` still leave out the ones not worth it.
+- **`--fuse`** looks for chains of ops one kernel could replace, after the kernels are
+  optimized and before `--prove`; `--fuse-top` (default 2) is how many it optimizes. Without
+  it, time spent between kernels (a norm before a GEMM, an activation after it) stays.
+- **`--prove --prove-repeat N`**: N captures per arm, at least 5 to report a spread.
+
+## Long runs
+
+- **Agent steps.** One frontend agent session may run for `X_FORGE_AGENT_TIMEOUT` seconds
+  (6 h). The prove step builds the framework's stack twice; a large kernel library built
+  from source takes hours, so set it to fit that build.
+- **Benchmarks.** `X_FORGE_BENCHMARK_TIMEOUT` is the seconds each weighted shape may take
+  before a benchmark is stopped as hung; raise it for a kernel that autotunes many configs.
+- **Resuming.** Run the same command on the same `-o` (FRAMEWORK.md, Resuming): the capture
+  and every finished workspace are reused. Pass the run's own `calibration.json` again
+  rather than calibrating anew: analyze runs again, and other figures can pick another shape
+  as a kernel's representative, so a finished workspace is no longer the one it asks for.
+
+## Prompts
+
+`--prompt-file` prompts are slices of the file's text from its start: row *j* is tokens
+*j x input-len* to *(j+1) x input-len*, the text repeated when it is shorter.
+
+- **A general text model:** a corpus file is fine.
+- **A model with its own input format** (a domain model, an instruction format): put one or
+  more real requests in the file, in the model's own template including its turn markers,
+  and set `--input-len` to a request's exact token count, so every row is a whole request.
+  Prose prompts would measure the model on inputs it never sees.
+
+## On a host (CPU)
+
+- **Placement is the launcher's.** x-forge never binds threads or memory. Place the job
+  yourself (for example `numactl` on one socket, one hardware thread per physical core), set
+  the thread count, and say both in `--framework-note` so the capture agent runs the model
+  the same way.
+- **Keep an OpenMP team awake between calls** (`OMP_WAIT_POLICY=ACTIVE` in the job). Inside
+  the model a kernel's threads go from one call to the next; timed on its own, with other
+  work between samples, a sleeping team is woken on every call. For a decode-size call that
+  wake-up can be many times the kernel, and the baseline check (the copy against the time
+  the model recorded for it) refuses the kernel. The setting holds for the capture and both
+  prove arms alike.
+- **`X_FORGE_BASELINE_SLACK`** (1.5) is how much slower than in the model the baseline may
+  run. Raise it only when the check fails on the smallest shapes while the others match the
+  model: that is per-call cost, not another kernel. A baseline off at every shape is not the
+  kernel the model ran.

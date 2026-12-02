@@ -680,7 +680,7 @@ def test_agent_resumes_after_non_ascii_and_kills_detached_work(tmp_path, monkeyp
     if backend == "claude":
         agents = json.loads((tmp_path / "work/session-agents.json").read_text())
         assert set(agents) == {"code-explorer"} and agents["code-explorer"]["tools"] == [
-            "Glob", "Grep", "Read"]  # fmt: skip
+            "Bash", "Glob", "Grep", "Read"]  # fmt: skip
 
 
 ONESHOT_STUB = """\

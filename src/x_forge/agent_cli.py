@@ -39,8 +39,9 @@ class AgentError(RuntimeError):
 
 
 def bare(model: str | None) -> str | None:
-    """``model`` without the provider litellm prefixes (``openai/gpt-4o``): what a CLI takes."""
-    return model.split("/")[-1] if model else None
+    """``model`` without the provider litellm prefixes (``openai/gpt-4o``): what a CLI takes.
+    Only that one segment goes: the rest is the provider's own id, which may hold a ``/``."""
+    return model.split("/", 1)[-1] if model else None
 
 
 def agent_models(config) -> dict[str, str]:

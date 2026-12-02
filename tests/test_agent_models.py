@@ -20,6 +20,10 @@ def _config(fast=None):
 def test_the_fast_tier_is_the_sessions_model_unless_one_is_named():
     assert agent_cli.agent_models(_config()) == {"fast": "inherit"}
     assert agent_cli.agent_models(_config("openai/small-model")) == {"fast": "small-model"}
+    # Only the provider prefix goes: the endpoint's id keeps its own namespace.
+    assert agent_cli.agent_models(_config("openai/acme/small-model")) == {
+        "fast": "acme/small-model"
+    }
 
 
 def test_a_workspaces_tool_runner_runs_on_the_fast_tier(tmp_path):

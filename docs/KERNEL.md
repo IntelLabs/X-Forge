@@ -109,13 +109,28 @@ The variant run is `--variant`, else the spec's `default_variant`, else `bench-g
 (`LLM_MODEL`, `OPENAI_API_BASE`, `OPENAI_API_KEY`) reach the agent CLIs as their own
 variables ([REFERENCE.md](REFERENCE.md#set-by-x-forge-for-the-programs-it-starts)).
 
+The session hands mechanical work to helper agents: `tool-runner` runs `x-forge-skill`
+and reports its output and profiles. They run on the session's model unless `LLM_FAST_MODEL`
+names a cheaper one, served by the same endpoint and named like `LLM_MODEL`:
+
+```sh
+# .env
+LLM_MODEL=openai/<main model>
+LLM_FAST_MODEL=openai/<a smaller model>
+```
+
+Each CLI gets it in its own form (claude: the agent's `model:`, codex: `model` in
+`.codex/agents/<name>.toml`). A weaker model reads profiles less well, so `tool-runner`'s
+summaries get thinner; the session itself always runs on `LLM_MODEL`.
+
 A workspace holds:
 
 ```
 CLAUDE.md, config.yaml          the workflow and its settings (AGENTS.md for codex)
 .claude/commands/optimize-kernel.md
-.claude/agents/                 tool-runner; kernel-locator and port-back with --kernel-repo;
-                                workload-inspector with --dataset-record
+.claude/agents/                 tool-runner (on LLM_FAST_MODEL when set); kernel-locator and
+                                port-back with --kernel-repo; workload-inspector with
+                                --dataset-record
 test_kernels/<name><ext>        the baseline
 test_kernels/<name>_pytorch.py  the reference, when there is one
 test_kernels/<name>.yaml        the spec

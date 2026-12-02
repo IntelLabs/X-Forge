@@ -607,7 +607,8 @@ if "--resume" not in argv:
     out({{"type": "assistant", "text": "build \\u2014 caf\\u00e9 \\u2014 " * 200}})
     out({{"type": "result", "subtype": "error_max_turns", "session_id": "s-1"}})
     sys.exit(1)
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                         start_new_session={detach})
 open("{pidfile}", "w").write(str(child.pid))
 open("answer.json", "w").write(json.dumps({{"ok": True}}))
 out({{"type": "result", "subtype": "success", "session_id": "s-1"}})
@@ -627,7 +628,8 @@ if "resume" not in argv:
     out({{"type": "turn.completed", "usage": {{}}}})
     sys.exit(0)
 assert argv[argv.index("resume") + 1] == "t-1", argv
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                         start_new_session={detach})
 open("{pidfile}", "w").write(str(child.pid))
 open("answer.json", "w").write(json.dumps({{"ok": True}}))
 out({{"type": "turn.completed", "usage": {{}}}})
@@ -656,13 +658,15 @@ def _alive(pid: int) -> bool:
     return not (status.is_file() and "\nState:\tZ" in status.read_text())
 
 
+@pytest.mark.parametrize("detach", [False, True], ids=["in-group", "setsid"])
 @pytest.mark.parametrize("backend", ["claude", "codex"])
-def test_agent_resumes_after_non_ascii_and_kills_detached_work(tmp_path, monkeypatch, backend):
+def test_agent_resumes_after_non_ascii_and_kills_detached_work(tmp_path, monkeypatch, backend,
+                                                               detach):  # fmt: skip
     from x_forge.frontend import agent
 
     pidfile = tmp_path / "child.pid"
     _stub_cli(tmp_path, monkeypatch, backend,
-              STUBS[backend].format(python=sys.executable, pidfile=pidfile))  # fmt: skip
+              STUBS[backend].format(python=sys.executable, pidfile=pidfile, detach=detach))  # fmt: skip
     monkeypatch.setattr(agent, "RESUMES", 1)
 
     got = agent.run("frontend-resume.md.j2", {}, tmp_path / "work", "answer.json", "python", 5)
@@ -2142,6 +2146,30 @@ def test_a_patch_that_breaks_the_model_is_found_and_the_rest_still_proved(tmp_pa
     md = (tmp_path / "results" / "SUMMARY.md").read_text()
     assert "| `bad` | r | v | optimize | win (not proven in the model" in md and "| no |" in md
     assert "| `good` | r | v | optimize | win | 1.500x" in md
+
+
+def test_a_build_that_outlives_the_agent_does_not_blame_the_patches(tmp_path, monkeypatch):
+    from x_forge.frontend import agent, prove
+
+    rows = []
+    for k in ("one", "two"):
+        res = tmp_path / "results" / f"{k}__v"
+        (res / "output").mkdir(parents=True)
+        (res / "output" / "upstream.patch").write_text("diff\n")
+        rows.append({"kernel": k, "variant": "v", "outcome": "win", "speedup": 1.5,
+                     "result": str(res), "patches": ["output/upstream.patch"]})  # fmt: skip
+    (tmp_path / "results" / "summary.json").write_text(json.dumps(rows))
+    built = []
+
+    def build(template, ctx, cwd, answer, python, turns):
+        built.append(cwd)
+        raise agent.AgentTimeout("agent timed out after 1 s")
+
+    monkeypatch.setattr(agent, "run", build)
+    got = prove.prove(tmp_path, lambda *a: 0, sys.executable, 1, 5)
+    assert len(built) == 1 and "timed out" in got and "alone" not in got  # not each alone
+    after = json.loads((tmp_path / "results" / "summary.json").read_text())
+    assert [r["outcome"] for r in after] == ["win", "win"]
 
 
 def test_patch_score_scores_another_build_and_leaves_the_check_alone(tmp_path):

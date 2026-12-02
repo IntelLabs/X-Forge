@@ -104,6 +104,8 @@ def prove(run_dir: Path, recapture, python: str, repeat: int, max_turns: int) ->
     for i, p in enumerate(patches, 1):
         alone[p] = _prove(run_dir, run_dir / "prove" / f"alone-{i}", [p], recapture, python,
                           repeat, max_turns)  # fmt: skip
+        if alone[p][1] == "timeout":  # says nothing about the patches: no verdict from the rest
+            return alone[p][0]
     bad = [p for p, (_, why) in alone.items() if why == "patched"]
     if not bad:  # each holds alone and together they do not: no one patch is to blame
         return section
@@ -221,14 +223,17 @@ def _rescore(run_dir: Path, prove_dir: Path, arms: dict) -> tuple[str, str]:
 def _prove(run_dir: Path, prove_dir: Path, patches: list[Path], recapture, python: str,
            repeat: int, max_turns: int, stack: Path | None = None) -> tuple[str, str]:  # fmt: skip
     """(the SUMMARY.md section, "ok", "patched" -- the patched arm could not be built or did not
-    run --, "launcher": it ran but the launcher does not hold on it, or "base": the unpatched
-    arm did not run) for one stack of ``patches``."""
+    run --, "launcher": it ran but the launcher does not hold on it, "base": the unpatched
+    arm did not run, or "timeout": building the arms outlived the agent) for one stack of
+    ``patches``."""
     from x_forge.frontend import compare
 
     prove_dir.mkdir(parents=True, exist_ok=True)
     try:
         arms = _build_arms(prove_dir, patches, python, max_turns, run_dir / "launcher" / "run.sh",
                            stack)  # fmt: skip
+    except agent.AgentTimeout as exc:
+        return f"## In model\n\nnot run: {exc}\n", "timeout"
     except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         return f"## In model\n\nnot run: {exc}\n", "patched"
     got, tokens = _rescore(run_dir, prove_dir, arms)

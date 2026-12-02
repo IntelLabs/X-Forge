@@ -43,7 +43,9 @@ because it does not want that path.
 from __future__ import annotations
 
 import logging
+import os
 import shlex
+import signal
 import string
 import subprocess
 from dataclasses import dataclass
@@ -59,6 +61,7 @@ __all__ = [
     "ExternalResult",
     "render_command",
     "run_external",
+    "run_group",
 ]
 
 
@@ -152,6 +155,20 @@ def _parse(output: str) -> dict[str, Any]:
     return parsed
 
 
+def run_group(argv: list[str], timeout: float, **kwargs: Any) -> subprocess.CompletedProcess:
+    """``subprocess.run(argv, capture_output=True, text=True)`` in its own session; on
+    timeout the whole group is killed, not only ``argv``'s own process, then TimeoutExpired."""
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=True, **kwargs) as proc:  # fmt: skip
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
 def run_external(
     template: str,
     *,
@@ -164,7 +181,7 @@ def run_external(
     logger.info("Running external command: %s", " ".join(shlex.quote(a) for a in argv))
 
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+        proc = run_group(argv, timeout, cwd=cwd)
     except FileNotFoundError:
         raise ExternalCommandError(f"external command not found: {argv[0]!r}") from None
     except subprocess.TimeoutExpired:

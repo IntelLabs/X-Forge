@@ -1116,3 +1116,42 @@ def test_a_spec_with_its_own_inputs_is_timed_on_the_host_as_a_reference_is(tmp_p
     assert benchmark.parse_outcome(text)["verdict"] == "INDISTINGUISHABLE"  # equal timings
     rounds = seen[2:]  # after the two execute() runs, which build their own inputs
     assert rounds and all(x is rounds[0] for x in rounds)  # one set of tensors for both arms
+
+
+def test_a_host_benchmark_may_take_its_per_shape_timeout_at_every_shape(monkeypatch):
+    """The host command times every weighted shape in one run: its limit is per shape."""
+    import x_forge.external as external
+
+    got = {}
+    monkeypatch.setenv("X_FORGE_BENCHMARK_TIMEOUT", "7")
+    monkeypatch.setattr(benchmark, "_weights", lambda args: {"a": 0.5, "b": 0.3, "c": 0.2})
+    monkeypatch.setattr(external, "run_external",
+                        lambda template, **kw: got.update(kw) or external.ExternalResult(
+                            correctness=True, speedup=1.0, baseline_us=1.0, trial_us=1.0))  # fmt: skip
+    benchmark._run_external(_args(), "host-bench {trial}")
+    assert got["timeout"] == 21
+
+
+def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path):
+    """A timeout kills the command's whole group: a child it started does not run on."""
+    import os
+    import subprocess
+    import time
+
+    import x_forge.external as external
+
+    pid = tmp_path / "child.pid"
+    script = ("import subprocess, sys, time\n"
+              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+              f"open({str(pid)!r}, 'w').write(str(p.pid))\n"
+              "time.sleep(60)\n")  # fmt: skip
+    with pytest.raises(subprocess.TimeoutExpired):
+        external.run_group([sys.executable, "-c", script], timeout=3)
+    child = int(pid.read_text())
+    for _ in range(50):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    pytest.fail("the command's child outlived the timeout")

@@ -22,18 +22,21 @@ Practice for `x-forge run` on a real model, beyond the flags themselves
 - **`--fuse`** looks for chains of ops one kernel could replace, after the kernels are
   optimized and before `--prove`; `--fuse-top` (default 2) is how many it optimizes. Without
   it, time spent between kernels (a norm before a GEMM, an activation after it) stays.
-- **`--prove --prove-repeat N`**: N captures per arm, at least 5 to report a spread.
+- **`--prove --prove-repeat N`**: N captures per arm. The spread, (max - min) / median, is
+  reported from 2 on; take at least 5 for it to say much.
 
 ## Long runs
 
 - **Agent steps.** One frontend agent session may run for `X_FORGE_AGENT_TIMEOUT` seconds
   (6 h). The prove step builds the framework's stack twice; a large kernel library built
   from source takes hours, so set it to fit that build.
-- **Benchmarks.** `X_FORGE_BENCHMARK_TIMEOUT` is the seconds each weighted shape may take
-  before a benchmark is stopped as hung; raise it for a kernel that autotunes many configs.
+- **Benchmarks.** A benchmark may take `X_FORGE_BENCHMARK_TIMEOUT` (default
+  `EXTERNAL_TIMEOUT`, 1800 s) times its weighted shapes, as one budget, before it is stopped
+  as hung; a host benchmark (`--external-benchmark`) gets the same. Raise it for a kernel
+  that autotunes many configs or whose shapes are slow.
 - **Resuming.** Run the same command on the same `-o` (FRAMEWORK.md, Resuming): the capture
-  and every finished workspace are reused. Pass the run's own `calibration.json` again
-  rather than calibrating anew: analyze runs again, and other figures can pick another shape
+  and every finished workspace are reused. Pass the same `--calibration` file again rather
+  than calibrating anew: analyze runs again, and other figures can pick another shape
   as a kernel's representative, so a finished workspace is no longer the one it asks for.
 
 ## Prompts
@@ -42,9 +45,11 @@ Practice for `x-forge run` on a real model, beyond the flags themselves
 *j x input-len* to *(j+1) x input-len*, the text repeated when it is shorter.
 
 - **A general text model:** a corpus file is fine.
-- **A model with its own input format** (a domain model, an instruction format): put one or
-  more real requests in the file, in the model's own template including its turn markers,
-  and set `--input-len` to a request's exact token count, so every row is a whole request.
+- **A model with its own input format** (a domain model, an instruction format): put one
+  real request in the file, in the model's own template including its turn markers, and set
+  `--input-len` to its exact token count (tokenized without special tokens), so every row
+  is that whole request. Several requests work only when each has that same token count:
+  rows are cut at fixed offsets, not at request boundaries.
   Prose prompts would measure the model on inputs it never sees.
 
 ## On a host (CPU)

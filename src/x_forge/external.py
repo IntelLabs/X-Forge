@@ -42,6 +42,7 @@ because it does not want that path.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shlex
@@ -49,6 +50,7 @@ import signal
 import string
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -155,15 +157,37 @@ def _parse(output: str) -> dict[str, Any]:
     return parsed
 
 
+def _descendants(pid: int) -> list[int]:
+    """Every process below ``pid``, in any session or group."""
+    children: dict[int, list[int]] = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            ppid = int(stat.read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):  # gone
+            continue
+        children.setdefault(ppid, []).append(int(stat.parent.name))
+    found, todo = [], [pid]
+    while todo:
+        kids = children.get(todo.pop(), [])
+        found += kids
+        todo += kids
+    return found
+
+
 def run_group(argv: list[str], timeout: float, **kwargs: Any) -> subprocess.CompletedProcess:
     """``subprocess.run(argv, capture_output=True, text=True)`` in its own session; on
-    timeout the whole group is killed, not only ``argv``'s own process, then TimeoutExpired."""
+    timeout its group and every process below it are killed (a worker it started in a
+    session of its own too), then TimeoutExpired."""
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                           start_new_session=True, **kwargs) as proc:  # fmt: skip
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            below = _descendants(proc.pid)
             os.killpg(proc.pid, signal.SIGKILL)
+            for pid in below:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
             proc.communicate()
             raise
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)

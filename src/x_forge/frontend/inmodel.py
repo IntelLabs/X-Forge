@@ -182,8 +182,8 @@ def _standalone(facts: dict, mode: str, builds: list[Path], kernel: str, shapes:
     this interpreter, with ``builds``' venvs, its kernel on the team the run's model ran on
     (``facts["threads"]``); the result is None when it failed or outlived the external
     command's timeout."""
-    from x_forge.config import get_config
     from x_forge.external import run_group
+    from x_forge.skills.benchmark import per_shape_timeout
 
     meta = facts["meta"]
     extra = {"threads": str(facts.get("threads") or 0), **extra}
@@ -194,10 +194,10 @@ def _standalone(facts: dict, mode: str, builds: list[Path], kernel: str, shapes:
             "--module", str(meta["kernel_check"]), "--kernel", kernel,
             "--shapes", str(where / "shapes.json"), "-o", str(where / "result.json"),
             *[x for k, v in extra.items() for x in (f"--{k}", v)]]  # fmt: skip
-    try:  # external.timeout per shape, as a benchmark's
-        got = run_group(argv, get_config().external.timeout * max(1, len(shapes)))
+    try:
+        got = run_group(argv, per_shape_timeout() * max(1, len(shapes)))
     except subprocess.TimeoutExpired as exc:
-        said = f"{mode} did not finish in {exc.timeout} s (external.timeout per shape)"
+        said = f"{mode} did not finish in {exc.timeout} s (X_FORGE_BENCHMARK_TIMEOUT per shape)"
         (where / "standalone.log").write_text(said + "\n")
         return None, said
     said = (got.stdout + got.stderr).strip()[-3000:]

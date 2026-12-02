@@ -24,6 +24,7 @@ its own claim; one written here is the tool's, and ``trial finalize
 """
 
 import contextlib
+import copy
 import io
 import os
 import re
@@ -43,18 +44,25 @@ def _external_template(args) -> str | None:
     return get_config().external.benchmark
 
 
-def _timeout(args) -> int:
-    """Seconds the benchmark may take: per shape (X_FORGE_BENCHMARK_TIMEOUT, else
-    EXTERNAL_TIMEOUT -- one lets a caller give up on a hang sooner than a build) times its
-    weighted shapes."""
+def per_shape_timeout() -> int:
+    """Seconds one shape may take: X_FORGE_BENCHMARK_TIMEOUT, else EXTERNAL_TIMEOUT (the
+    first lets a caller give up on a hang sooner than a build)."""
     from x_forge.config import get_config
 
-    per_shape = int(os.environ.get("X_FORGE_BENCHMARK_TIMEOUT", get_config().external.timeout))
+    return int(os.environ.get("X_FORGE_BENCHMARK_TIMEOUT", get_config().external.timeout))
+
+
+def _timeout(args, every: bool = False) -> int:
+    """Seconds the benchmark may take: per shape times its weighted shapes -- with
+    ``every``, all the spec's, whatever ``--variant`` is (a host times them all at once)."""
+    if args and every:
+        args = copy.copy(args)
+        args.variant = None
     try:
         shapes = len(_weights(args)) if args else 1
-    except ValueError:
+    except (ValueError, OSError):
         shapes = 1  # the child refuses them
-    return per_shape * max(1, shapes)
+    return per_shape_timeout() * max(1, shapes)
 
 
 def _run_external(args, template: str) -> int:
@@ -69,7 +77,7 @@ def _run_external(args, template: str) -> int:
     try:
         result = run_external(
             template,
-            timeout=_timeout(args),
+            timeout=_timeout(args, every=True),
             kernel=kernel_name,
             baseline=str(Path(args.baseline).resolve()) if args.baseline else "",
             trial=str(optimized.resolve()),

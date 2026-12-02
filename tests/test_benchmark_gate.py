@@ -1119,39 +1119,69 @@ def test_a_spec_with_its_own_inputs_is_timed_on_the_host_as_a_reference_is(tmp_p
 
 
 def test_a_host_benchmark_may_take_its_per_shape_timeout_at_every_shape(monkeypatch):
-    """The host command times every weighted shape in one run: its limit is per shape."""
+    """The host times every weighted shape in one run: its limit is per shape times all of
+    them, also when called for one variant, as the weighted loop does."""
     import x_forge.external as external
 
     got = {}
     monkeypatch.setenv("X_FORGE_BENCHMARK_TIMEOUT", "7")
-    monkeypatch.setattr(benchmark, "_weights", lambda args: {"a": 0.5, "b": 0.3, "c": 0.2})
+    monkeypatch.setattr(benchmark, "_weights",
+                        lambda args: {} if args.variant else {"a": 0.5, "b": 0.3, "c": 0.2})  # fmt: skip
     monkeypatch.setattr(external, "run_external",
                         lambda template, **kw: got.update(kw) or external.ExternalResult(
                             correctness=True, speedup=1.0, baseline_us=1.0, trial_us=1.0))  # fmt: skip
-    benchmark._run_external(_args(), "host-bench {trial}")
+    benchmark._run_external(_args(variant="a"), "host-bench {trial}")
     assert got["timeout"] == 21
 
 
+def test_the_in_model_timing_takes_the_benchmark_timeout_per_shape(monkeypatch, tmp_path):
+    """X_FORGE_BENCHMARK_TIMEOUT reaches the in-model worker, per shape."""
+    import subprocess
+
+    import x_forge.external as external
+    from x_forge.frontend import inmodel
+
+    got = []
+    monkeypatch.setenv("X_FORGE_BENCHMARK_TIMEOUT", "7")
+    monkeypatch.setattr(external, "run_group", lambda argv, timeout: got.append(timeout)
+                        or subprocess.CompletedProcess(argv, 1, "", ""))  # fmt: skip
+    facts = {"meta": {"package": "p", "kernel_check": "m"}}
+    assert inmodel._standalone(facts, "time", [], "k", [{}, {}], tmp_path)[0] is None
+    assert got == [14]
+
+
 def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path):
-    """A timeout kills the command's whole group: a child it started does not run on."""
+    """A timeout kills the command and every process below it, one in a session of its
+    own too (a nested worker)."""
     import os
     import subprocess
     import time
+    from pathlib import Path
 
     import x_forge.external as external
 
     pid = tmp_path / "child.pid"
     script = ("import subprocess, sys, time\n"
-              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+              "                     start_new_session=True)\n"
               f"open({str(pid)!r}, 'w').write(str(p.pid))\n"
               "time.sleep(60)\n")  # fmt: skip
+    start = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         external.run_group([sys.executable, "-c", script], timeout=3)
+    assert time.monotonic() - start < 30  # not held until the child ends on its own
     child = int(pid.read_text())
-    for _ in range(50):
+
+    def alive():  # a zombie still answers kill(0): it is dead for this
         try:
             os.kill(child, 0)
         except ProcessLookupError:
+            return False
+        status = Path(f"/proc/{child}/status")
+        return not (status.is_file() and "\nState:\tZ" in status.read_text())
+
+    for _ in range(50):
+        if not alive():
             return
         time.sleep(0.1)
     pytest.fail("the command's child outlived the timeout")

@@ -185,7 +185,8 @@ def run_group(argv: list[str], timeout: float, **kwargs: Any) -> subprocess.Comp
     marker in their environment, so a worker in a session of its own, one with an
     environment of its own, or one its parent left behind goes too -- then TimeoutExpired."""
     name = f"X_FORGE_RUN_GROUP_{uuid.uuid4().hex}"  # its own name: a nested call keeps it
-    env = {**(kwargs.pop("env", None) or os.environ), name: "1"}
+    env = kwargs.pop("env", None)
+    env = {**(os.environ if env is None else env), name: "1"}  # an empty env stays empty
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                           start_new_session=True, env=env, **kwargs) as proc:  # fmt: skip
         try:

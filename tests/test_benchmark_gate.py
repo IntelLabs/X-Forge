@@ -1188,3 +1188,15 @@ def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path, parent):
             return
         time.sleep(0.1)
     pytest.fail("the command's child outlived the timeout")
+
+
+def test_a_command_given_an_empty_environment_gets_only_the_marker(monkeypatch):
+    """``env={}`` is an empty environment, not the parent's."""
+    import x_forge.external as external
+
+    monkeypatch.setenv("X_FORGE_PARENT_ONLY", "1")
+    got = external.run_group([sys.executable, "-c", "import json, os; print(json.dumps(sorted(os.environ)))"],
+                             timeout=30, env={})  # fmt: skip
+    names = __import__("json").loads(got.stdout)
+    assert "X_FORGE_PARENT_ONLY" not in names
+    assert [n for n in names if n.startswith("X_FORGE_RUN_GROUP_")]

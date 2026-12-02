@@ -1150,9 +1150,10 @@ def test_the_in_model_timing_takes_the_benchmark_timeout_per_shape(monkeypatch, 
     assert got == [14]
 
 
-def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path):
-    """A timeout kills the command and every process below it, one in a session of its
-    own too (a nested worker)."""
+@pytest.mark.parametrize("parent", ["waits", "exits"])
+def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path, parent):
+    """A timeout kills the command and every process it started: one in a session of its
+    own (a nested worker), and one its parent left behind."""
     import os
     import subprocess
     import time
@@ -1165,7 +1166,7 @@ def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path):
               "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
               "                     start_new_session=True)\n"
               f"open({str(pid)!r}, 'w').write(str(p.pid))\n"
-              "time.sleep(60)\n")  # fmt: skip
+              + ("time.sleep(60)\n" if parent == "waits" else ""))  # fmt: skip
     start = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         external.run_group([sys.executable, "-c", script], timeout=3)
@@ -1177,8 +1178,10 @@ def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path):
             os.kill(child, 0)
         except ProcessLookupError:
             return False
-        status = Path(f"/proc/{child}/status")
-        return not (status.is_file() and "\nState:\tZ" in status.read_text())
+        try:
+            return "\nState:\tZ" not in Path(f"/proc/{child}/status").read_text()
+        except OSError:  # gone between the two
+            return False
 
     for _ in range(50):
         if not alive():

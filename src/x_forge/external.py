@@ -49,6 +49,7 @@ import shlex
 import signal
 import string
 import subprocess
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -157,38 +158,37 @@ def _parse(output: str) -> dict[str, Any]:
     return parsed
 
 
-def _descendants(pid: int) -> list[int]:
-    """Every process below ``pid``, in any session or group."""
-    children: dict[int, list[int]] = {}
-    for stat in Path("/proc").glob("[0-9]*/stat"):
+def _marked(mark: str) -> list[int]:
+    """The processes whose environment holds ``mark``: wherever they were reparented to."""
+    needle, found = f"\0{mark}\0".encode(), []
+    for proc in Path("/proc").glob("[0-9]*"):
         try:
-            ppid = int(stat.read_text().rsplit(")", 1)[1].split()[1])
-        except (OSError, IndexError, ValueError):  # gone
+            if needle in b"\0" + (proc / "environ").read_bytes():
+                found.append(int(proc.name))
+        except OSError:  # gone, or not this user's
             continue
-        children.setdefault(ppid, []).append(int(stat.parent.name))
-    found, todo = [], [pid]
-    while todo:
-        kids = children.get(todo.pop(), [])
-        found += kids
-        todo += kids
     return found
 
 
 def run_group(argv: list[str], timeout: float, **kwargs: Any) -> subprocess.CompletedProcess:
     """``subprocess.run(argv, capture_output=True, text=True)`` in its own session; on
-    timeout its group and every process below it are killed (a worker it started in a
-    session of its own too), then TimeoutExpired."""
+    timeout its group and every process it started are killed -- found by a marker in their
+    environment, so a worker in a session of its own, or one its parent left behind, goes
+    too -- then TimeoutExpired."""
+    name = f"X_FORGE_RUN_GROUP_{uuid.uuid4().hex}"  # its own name: a nested call keeps it
+    env = {**(kwargs.pop("env", None) or os.environ), name: "1"}
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                          start_new_session=True, **kwargs) as proc:  # fmt: skip
+                          start_new_session=True, env=env, **kwargs) as proc:  # fmt: skip
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            below = _descendants(proc.pid)
-            os.killpg(proc.pid, signal.SIGKILL)
-            for pid in below:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            for pid in _marked(f"{name}=1"):
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGKILL)
-            proc.communicate()
+            with contextlib.suppress(subprocess.TimeoutExpired):  # a pipe still held: leave it
+                proc.communicate(timeout=10)
             raise
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 

@@ -158,23 +158,32 @@ def _parse(output: str) -> dict[str, Any]:
     return parsed
 
 
-def _marked(mark: str) -> list[int]:
-    """The processes whose environment holds ``mark``: wherever they were reparented to."""
-    needle, found = f"\0{mark}\0".encode(), []
+def _started_by(pid: int, mark: str) -> set[int]:
+    """The processes ``pid`` started: below it now, in any session, or holding ``mark`` in
+    their environment wherever they were reparented to."""
+    found, children = set(), {}
+    needle = f"\0{mark}\0".encode()
     for proc in Path("/proc").glob("[0-9]*"):
         try:
+            ppid = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            children.setdefault(ppid, []).append(int(proc.name))
             if needle in b"\0" + (proc / "environ").read_bytes():
-                found.append(int(proc.name))
-        except OSError:  # gone, or not this user's
+                found.add(int(proc.name))
+        except (OSError, IndexError, ValueError):  # gone, or not this user's
             continue
+    todo = [pid]
+    while todo:
+        kids = children.get(todo.pop(), [])
+        found.update(kids)
+        todo += kids
     return found
 
 
 def run_group(argv: list[str], timeout: float, **kwargs: Any) -> subprocess.CompletedProcess:
     """``subprocess.run(argv, capture_output=True, text=True)`` in its own session; on
-    timeout its group and every process it started are killed -- found by a marker in their
-    environment, so a worker in a session of its own, or one its parent left behind, goes
-    too -- then TimeoutExpired."""
+    timeout its group and every process it started are killed -- below it, or found by a
+    marker in their environment, so a worker in a session of its own, one with an
+    environment of its own, or one its parent left behind goes too -- then TimeoutExpired."""
     name = f"X_FORGE_RUN_GROUP_{uuid.uuid4().hex}"  # its own name: a nested call keeps it
     env = {**(kwargs.pop("env", None) or os.environ), name: "1"}
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -182,9 +191,10 @@ def run_group(argv: list[str], timeout: float, **kwargs: Any) -> subprocess.Comp
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            started = _started_by(proc.pid, f"{name}=1")  # before a kill reparents them
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            for pid in _marked(f"{name}=1"):
+            for pid in started:
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):  # a pipe still held: leave it

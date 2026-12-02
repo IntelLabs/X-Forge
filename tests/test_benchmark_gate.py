@@ -1150,10 +1150,10 @@ def test_the_in_model_timing_takes_the_benchmark_timeout_per_shape(monkeypatch, 
     assert got == [14]
 
 
-@pytest.mark.parametrize("parent", ["waits", "exits"])
+@pytest.mark.parametrize("parent", ["waits", "exits", "clears"])
 def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path, parent):
     """A timeout kills the command and every process it started: one in a session of its
-    own (a nested worker), and one its parent left behind."""
+    own (a nested worker), one its parent left behind, one with an environment of its own."""
     import os
     import subprocess
     import time
@@ -1164,9 +1164,9 @@ def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path, parent):
     pid = tmp_path / "child.pid"
     script = ("import subprocess, sys, time\n"
               "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
-              "                     start_new_session=True)\n"
+              f"                     start_new_session=True, env={{}} if {parent == 'clears'} else None)\n"
               f"open({str(pid)!r}, 'w').write(str(p.pid))\n"
-              + ("time.sleep(60)\n" if parent == "waits" else ""))  # fmt: skip
+              + ("" if parent == "exits" else "time.sleep(60)\n"))  # fmt: skip
     start = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         external.run_group([sys.executable, "-c", script], timeout=3)

@@ -59,6 +59,16 @@ patterns:
     rule: A normalized vector written by one thread and read by all costs a barrier and a broadcast; recomputing it costs one pass over a vector that is already in cache.
     pattern: Inside the decode region every thread normalizes x into its own buffer and then runs its rows of the following GEMV.
     check: one barrier fewer per norm; layer outputs unchanged.
+  - id: normalize_while_packing
+    name: Normalize activations while packing them for the next GEMM
+    rule: A norm before a projection writes a normalized copy that the GEMM's pack step reads straight back; at many tokens that is a full extra pass over the activations.
+    pattern: Compute each row's statistic in one pass, then apply it and the norm's weight inside the pack into the GEMM's activation layout, so the normalized rows exist only in the packed buffer. A residual add before the norm folds into the same pass.
+    check: the separate norm step disappears from the profile; outputs match the reference within the GEMM's tolerance.
+  - id: activation_arena_reuse
+    name: Size the activation buffers once at load and reuse them layer after layer
+    rule: Allocating intermediates per op or per call pays the allocator and fresh page faults on the hot path and scatters the working set; a layer's intermediates are dead once the next layer has read them.
+    pattern: At load, size every intermediate from the config and the largest token count, allocate one arena, first-touched by the threads that use it, and give intermediates slots by lifetime so later layers reuse the same buffers. Kernels write into the buffers they are given and never allocate.
+    check: no allocation on the forward path in a profile; resident memory stays flat over a long generation; outputs unchanged.
   - id: virtual_concat_projections
     name: Split rows over a virtual concatenation of projections
     rule: Projections reading the same input (q|k|v, gate|up) launched separately each pay a split and a barrier, and each leaves a remainder of rows that does not divide evenly over the threads.
@@ -192,7 +202,7 @@ patterns:
   - id: amx_pack_once_shared
     name: Pack AMX activations once per call, in parallel, into persistent buffers
     rule: Every task reads the same packed activations; packing per task repeats the work, one packer per buffer hot-spots the cache lines, and a fresh allocation per call pays page faults.
-    pattern: Pack all tokens once per linear before the row tasks, one token per pack task across the pool, into buffers kept between calls and grown on demand.
+    pattern: Pack all tokens once per linear before the row tasks, one token or one block per pack task across the pool, into buffers kept between calls (allocated at load, or grown on demand).
     check: the pack's own time is small next to the GEMM's in the profile.
   - id: amx_threshold_by_work
     name: Gate AMX by tokens and rows per thread, and watch the next step

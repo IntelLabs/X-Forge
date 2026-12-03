@@ -853,12 +853,16 @@ def _precision_problems(run: dict, named: bool = False, ops: list = ()) -> list[
                         f"GEMMs read {w_bytes} B per weight element: loaded wide, or widened on "
                         f"the fly by an op -- then names.json's model.weights_widened_by names "
                         f"it")  # fmt: skip
-    for k in kept if named else ():  # an op kept wide exists and reads no declared weights
+    for k in kept if named else ():  # an op kept wide exists, reads no declared weights, is wider
         mine = [o for o in ops if o.framework_meta.get("name_key", o.framework_op) == k]
+        own = (seen.get("gemm_w_bytes") or {}).get(k)
         if not mine:
             problems.append(f"model.weights_kept_wide {k!r}: no such op ran")
         elif any(a is not None and a.dtype == w_dtype for o in mine for a in o.args):
             problems.append(f"model.weights_kept_wide {k!r} reads {w_dtype}: it is not kept wide")
+        elif own and own[0] < stored and w_dtype != "uint8":  # uint8: a packed container
+            problems.append(f"model.weights_kept_wide {k!r} reads {own[0]:.4g} B per weight "
+                            f"element, narrower than {w_dtype}: it is not kept wide")  # fmt: skip
     if named and claim:  # every claim is checked, needed or not
         reads = any(o.framework_meta.get("name_key", o.framework_op) == claim
                     and any(a is not None and a.dtype == w_dtype for a in o.args) for o in ops)  # fmt: skip

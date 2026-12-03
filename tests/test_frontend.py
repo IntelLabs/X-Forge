@@ -1974,6 +1974,27 @@ def test_every_gemm_kept_wide_is_not_a_missing_capture():
     assert not any("no GEMM's weight was captured" in p for p in got)
 
 
+def test_a_head_kept_wide_must_be_wider_than_the_declared_weights():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    def op(name, dtype):
+        return CapturedOp(id=name, framework_op=name, args=[TensorArg([16, 8], dtype)],
+                          framework_meta={"name_key": name})  # fmt: skip
+
+    def run(head_bytes):
+        return {"runtime": {"precision": "bf16", "quantization": "int8"},
+                "model_facts": {"weights_kept_wide": ["head"]},
+                "precision": {"compute": "bfloat16", "dtypes": {"bfloat16": 1.0}, "w_bytes": 0.75,
+                              "gemm_w_bytes": {"main": [1.0, 1.0], "head": [head_bytes, 1.0]}}}  # fmt: skip
+
+    ops = [op("main", "int8"), op("head", "uint8")]
+    assert any(
+        "narrower than int8" in p for p in _precision_problems(run(0.5), named=True, ops=ops)
+    )
+    assert not _precision_problems(run(2.0), named=True, ops=ops)
+
+
 def test_the_namer_names_kept_wide_weights_by_ops_json_keys():
     from x_forge.frontend import naming
 

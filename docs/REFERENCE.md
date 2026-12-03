@@ -135,10 +135,15 @@ passed to every per-kernel `x-forge` run (for example `-- --no-unitrace`).
 | Flag | Default | What it does |
 |---|---|---|
 | `-o`, `--output` | `$X_FORGE_CACHE/calibration/<device name>.json` | Output file |
-| `--read-bytes` | 1073741824 (1 GiB) | Bytes read by the bandwidth test; must exceed the device's caches |
+| `--read-bytes` | 1073741824 (1 GiB) | Bytes read by the bandwidth test, and the size of each of the triad's three arrays; must exceed the device's caches |
 | `--matmul-n` | 8192 | Square matmul size |
 | `--iters` | 20 | Iterations per measurement |
 | `--dtypes DTYPE ...` | all | Matmul dtypes to measure |
+
+The record holds `bandwidth_gbs` (read), on a host also `bandwidth_gbs_one_writer` (a buffer
+first written by one thread), `triad_gbs` (STREAM triad `a = b + s * c`, two reads and a
+write per element), and `matmul_tflops` per dtype. A value that could not be measured is
+`null`, with its reason in `unmeasured`.
 
 ## `x-forge-skill`: the tools agents call
 

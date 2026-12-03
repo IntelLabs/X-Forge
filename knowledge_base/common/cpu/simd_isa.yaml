@@ -173,7 +173,7 @@ patterns:
       Subtract a run of 1x the repetitions from one of 3x and divide by the extra
       repetitions to remove setup. Measure the DRAM peak the same way with a STREAM triad
       many times the LLC (the calibration's `triad_gbs`): a triad only a few times the LLC
-      can overstate it by ~30%.
+      can overstate the result.
     rationale: |
       A nominal/hardware FLOP ratio above 1 means the formula overstates the work; a low
       vector share means the hot loop did not vectorize; real bytes far above nominal mean

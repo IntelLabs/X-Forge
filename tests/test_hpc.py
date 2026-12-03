@@ -117,3 +117,31 @@ def test_a_plateau_of_one_branch_does_not_end_the_search(tmp_path):
     trial(4, 1.2, None)  # a different approach that also lost
     assert mgr.stale_off_best_branch("k") == 1
     assert AgentEngine(config)._unfinished(tmp_path, "k") is None
+
+
+def test_a_halting_verdict_or_a_resume_without_a_trial_ends_the_session(tmp_path):
+    import io
+
+    from x_forge.config import Config
+    from x_forge.core.trial_manager import TrialManager
+    from x_forge.engines.agent_engine import AgentEngine, _ToolTrace
+
+    config = Config()
+    config.trial.trials_dir = str(tmp_path / "trials")
+    mgr = TrialManager(tmp_path / "trials")
+    (tmp_path / "base.py").write_text("base\n")
+    mgr.init("k", str(tmp_path / "base.py"))
+
+    trace = _ToolTrace(io.StringIO())
+    trace.on_tool_end("c1", "Correctness: FAILED\nVERDICT: EXTERNAL_ERROR\nError: host died\n")
+    assert trace.halted == "EXTERNAL_ERROR"
+    assert AgentEngine(config)._unfinished(tmp_path, "k", trace.halted) is None
+    trace.on_tool_end("c2", "Correctness: PASSED\nVERDICT: INDISTINGUISHABLE\n")
+    assert trace.halted is None  # a later verdict the gate could judge
+
+    engine = AgentEngine(config)
+    assert engine._unfinished(tmp_path, "k")  # nothing measured: resumed once
+    assert engine._unfinished(tmp_path, "k") is None  # and that resume saved no trial
+    (tmp_path / "t0.py").write_text("trial\n")
+    mgr.save_trial("k", str(tmp_path / "t0.py"))
+    assert engine._unfinished(tmp_path, "k")  # a new trial is progress

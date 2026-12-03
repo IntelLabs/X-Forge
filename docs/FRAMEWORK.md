@@ -137,7 +137,7 @@ setup (`frontend/cli.py`: `_setup_environ`, `_session_env`).
 | `x-forge-skill bound capture.json` | each workload's efficiency against the stricter known bound |
 | `x-forge-skill inputs check inputs.json --manifest kernels.yaml` | each chosen shape's captured share beside its weight |
 | `x-forge-skill fuse check fusions.json --capture capture.json` | the fusions' ops, references and ranking |
-| `x-forge calibrate` | the device's read bandwidth and matmul throughput per dtype, for `--calibration` |
+| `x-forge calibrate` | the device's read and triad bandwidth and matmul throughput per dtype, for `--calibration` |
 
 Counters, sampling interval and the libraries unitrace needs: [PROFILING.md](PROFILING.md).
 

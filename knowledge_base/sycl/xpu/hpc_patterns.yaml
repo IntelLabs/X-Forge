@@ -7,13 +7,14 @@ patterns:
     stage: memory_access
     applies_to: [xpu, sycl, coalescing, subgroup, stencil, hpc]
     description: |
-      Work-items of one sub-group execute as SIMD lanes. Make the fastest-varying global id
-      (dimension 2 of a 3D `nd_range`, the last one) the contiguous index of every array,
-      so a sub-group's loads coalesce. Where each work-item must read a contiguous chunk,
+      Work-items of one sub-group execute as SIMD lanes, and consecutive lanes differ in the
+      last dimension of the `nd_range`: `it.get_global_id(1)` in 2D, `it.get_global_id(2)`
+      in 3D. Make that id the contiguous (innermost) index of every array, so a sub-group's
+      loads coalesce. Where each work-item must read a contiguous chunk,
       use sub-group block reads (`sycl::ext::oneapi::experimental::group_load`, or the
       `intel_sub_group_block_read` family) with the alignment and extent they require.
-    pattern_before: "out[gid0 * ny + gid1]   // gid0 fastest: lanes stride ny"
-    pattern_after: "out[gid1 * nx + gid0] with gid0 the last nd_range dimension"
+    pattern_before: "out[it.get_global_id(1) * nrows + it.get_global_id(0)]   // lanes vary in id(1): stride nrows"
+    pattern_after: "out[it.get_global_id(0) * ncols + it.get_global_id(1)]   // lanes vary in id(1): unit stride"
 
   - id: sycl_slm_stencil_tiles
     name: Stencils -- a work-group tile with its halo in shared local memory

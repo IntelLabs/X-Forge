@@ -379,7 +379,7 @@ Bedrock credentials (`AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` +
 | `X_FORGE_KERNEL_ROUNDS` | the executor's (10) | Alternating rounds per slot order | `inmodel` |
 | `X_FORGE_KERNEL_PROFILE_SECONDS` | 10 | How long a profiled trial's kernel runs in all | `inmodel` |
 | `X_FORGE_MODEL_EVENTS` | `cycles,instructions,cache-misses,branch-misses` | perf events of a profiled trial's kernel | `inmodel` |
-| `X_FORGE_BENCHMARK_TIMEOUT` | `EXTERNAL_TIMEOUT` | Seconds per shape before `benchmark` gives up on a hang | `benchmark` |
+| `X_FORGE_BENCHMARK_TIMEOUT` | `EXTERNAL_TIMEOUT` | Seconds per shape before `benchmark`, or the host command it runs, gives up on a hang | `benchmark` |
 | `MAX_ATTEMPTS_PER_STAGE` | 3 | Read but unused | `x-forge` |
 | `VALIDATE_EACH_STAGE` | true | Read but unused | `x-forge` |
 | `TARGET_SPEEDUP` | 2.0 | Read but unused | `x-forge` |

@@ -59,6 +59,19 @@ def test_each_agent_names_its_own_launch_command(name, says):
     assert agent_cli.get(name).interactive("k").startswith(says)
 
 
+def test_the_printed_codex_command_names_the_workspaces_agents(tmp_path):
+    """Run by hand, codex gets the helper agents the auto-launched session gets."""
+    from x_forge import agent_cli
+
+    codex = agent_cli.get("codex")
+    agents = tmp_path / ".codex" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "tool-runner.toml").write_text('name = "tool-runner"\n')
+    cmd = codex.interactive("k", tmp_path)
+    assert "agents.tool-runner.config_file=" in cmd and str(agents / "tool-runner.toml") in cmd
+    assert cmd.index("-c") < cmd.index('"Follow')  # options before the prompt
+
+
 @pytest.mark.parametrize("unitrace, vtune, kind", [(True, True, "UnitraceXPUProfiler"),
                                                    (False, True, "XPUProfiler"),
                                                    (False, False, None)])  # fmt: skip

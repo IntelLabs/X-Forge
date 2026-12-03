@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 from pathlib import Path
 
@@ -102,7 +103,7 @@ class Claude:
         return [self.path(), "--resume", session, "-p", prompt, *self._stream(max_turns),
                 *self._session(profile), *agents]  # fmt: skip
 
-    def interactive(self, kernel_name: str) -> str:
+    def interactive(self, kernel_name: str, workspace: Path | None = None) -> str:
         """The command a person runs in the workspace to start the loop."""
         return f"claude /optimize-kernel {kernel_name}"
 
@@ -214,9 +215,12 @@ class Codex(Claude):
         return [self.path(), "exec", *self._EXEC, "--dangerously-bypass-approvals-and-sandbox",
                 *self._endpoint(config), *agents, "resume", session, prompt]  # fmt: skip
 
-    def interactive(self, kernel_name: str) -> str:
-        """The command a person runs in the workspace to start the loop."""
-        return (f'codex "Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = '
+    def interactive(self, kernel_name: str, workspace: Path | None = None) -> str:
+        """The command a person runs in the workspace to start the loop, with its agents named
+        as the auto-launched session names them (codex reads no config from an untrusted
+        directory)."""
+        agents = shlex.join(self.agent_args(workspace)) + " " if workspace else ""
+        return (f'codex {agents}"Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = '
                 f'{kernel_name}"')  # fmt: skip
 
     def task(self, workspace: Path, kernel_name: str) -> str:

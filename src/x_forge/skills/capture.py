@@ -827,6 +827,12 @@ def _precision_problems(run: dict, named: bool = False, ops: list = ()) -> list[
         share = f"{100 * seen['dtypes'][got]:.0f}% in {got}" if got else "no float tensor"
         problems.append(f"declared compute {want}, the trace ran {share}")
     w_bytes = seen["w_bytes"]
+    # GEMMs whose weights the scheme itself stores wider (a tied head kept at the checkpoint's
+    # dtype, as K-quant mixes do) are the namer's claim: the bound is on the others.
+    kept = (run.get("model_facts") or {}).get("weights_kept_wide") or []
+    if kept and seen.get("gemm_w_bytes"):
+        w_bytes = _mean_bytes((b * us, us) for k, (b, us) in seen["gemm_w_bytes"].items()
+                              if k not in kept)  # fmt: skip
     if named and w_dtype and w_bytes is None:
         problems.append(f"declared weights {w_dtype}, but no GEMM's weight was captured: "
                         f"the launcher must record each node's weights among its args")  # fmt: skip
@@ -844,6 +850,12 @@ def _precision_problems(run: dict, named: bool = False, ops: list = ()) -> list[
                         f"GEMMs read {w_bytes} B per weight element: loaded wide, or widened on "
                         f"the fly by an op -- then names.json's model.weights_widened_by names "
                         f"it")  # fmt: skip
+    for k in kept if named else ():  # an op kept wide exists and reads no declared weights
+        mine = [o for o in ops if o.framework_meta.get("name_key", o.framework_op) == k]
+        if not mine:
+            problems.append(f"model.weights_kept_wide {k!r}: no such op ran")
+        elif any(a is not None and a.dtype == w_dtype for o in mine for a in o.args):
+            problems.append(f"model.weights_kept_wide {k!r} reads {w_dtype}: it is not kept wide")
     if named and claim:  # every claim is checked, needed or not
         reads = any(o.framework_meta.get("name_key", o.framework_op) == claim
                     and any(a is not None and a.dtype == w_dtype for a in o.args) for o in ops)  # fmt: skip
@@ -907,13 +919,28 @@ def build(raw_dir: Path, out: Path, names: dict | None = None, summary=None) -> 
 
 
 def precision_record(capture: ir.CaptureRun) -> dict:
-    """What the run computed in, and the time-weighted bytes per weight element of its GEMMs."""
-    gemms = [(w.attrs["w_bytes"], w.device_us) for w in capture.workloads if "w_bytes" in w.attrs]
-    gemm_us = sum(us for _, us in gemms)
+    """What the run computed in, and the time-weighted bytes per weight element of its GEMMs:
+    in all (``w_bytes``) and per op (``gemm_w_bytes``: key -> [bytes, device us])."""
+    key = {o.id: o.framework_meta.get("name_key", o.framework_op) for o in capture.ops}
+    gemms = [(w.attrs["w_bytes"], w.device_us, key.get(w.ops[0]) if w.ops else None)
+             for w in capture.workloads if "w_bytes" in w.attrs]  # fmt: skip
+    by_op: dict = {}
+    for b, us, k in gemms:
+        acc = by_op.setdefault(str(k), [0.0, 0.0])
+        acc[0] += b * us
+        acc[1] += us
     shares = observed(capture.ops)
     return {"compute": compute_dtype(list(shares)), "dtypes": shares,
-            "w_bytes": round(sum(b * us for b, us in gemms) / gemm_us, 4) if gemm_us else None,
+            "w_bytes": _mean_bytes(by_op.values()),
+            "gemm_w_bytes": {k: [round(b / us, 4), round(us, 1)] for k, (b, us) in by_op.items() if us},
             "kv_args": {f"{k}.{a}": sorted(ds) for (k, a), ds in kv_args(capture.ops).items()}}  # fmt: skip
+
+
+def _mean_bytes(parts) -> float | None:
+    """The time-weighted bytes per weight element over (bytes x us, us) parts; None if none."""
+    parts = list(parts)
+    us = sum(u for _, u in parts)
+    return round(sum(b for b, _ in parts) / us, 4) if us else None
 
 
 def apply_names(ops: list, names: dict | None) -> list:

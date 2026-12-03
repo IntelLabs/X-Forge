@@ -128,9 +128,11 @@ def collect(run_dir: Path, manifest: dict, runs: list[tuple[str, str]]) -> Path:
     run = json.loads(cap.read_text()).get("run") or {} if cap.is_file() else {}
     if run.get("precision"):  # what was declared and what ran
         rt, seen = run.get("runtime") or {}, run["precision"]
+        wide = (run.get("model_facts") or {}).get("weights_kept_wide")
+        kept = f"; kept wide by the scheme: {', '.join(wide)}" if wide else ""
         lines[1:1] = ["", f"Precision: compute {rt.get('precision')} ({seen.get('compute')} ran); "
                       f"quantization {rt.get('quantization')} ({seen.get('w_bytes')} B per GEMM weight "
-                      f"element read)."]  # fmt: skip
+                      f"element read{kept})."]  # fmt: skip
         if rt.get("kv_cache") not in (None, "auto"):
             n = len(seen.get("kv_args") or {})
             ran = f"checked on {n} named cache arguments" if n else "not checked: no op names it"

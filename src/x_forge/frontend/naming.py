@@ -179,6 +179,9 @@ def validate(names, listing: dict, repos) -> list[str]:
         widen = model.get("weights_widened_by")
         if widen is not None and widen not in listing:
             out.append(f"model.weights_widened_by: {widen!r} is not a key of ops.json")
+        kept = model.get("weights_kept_wide")
+        if kept is not None and (not isinstance(kept, list) or any(k not in listing for k in kept)):
+            out.append(f"model.weights_kept_wide: {kept!r} is not a list of keys of ops.json")
     return out
 
 

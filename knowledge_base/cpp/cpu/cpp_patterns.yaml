@@ -92,7 +92,8 @@ patterns:
       levels. Compare cache misses and memory bandwidth (perf) between the orders, and pick
       block sizes from the cache sizes, then measure at least two. Reading: "SFC
       communication-avoiding GEMM" (arXiv 2601.16294) and its implementation,
-      github.com/libxsmm/sfc_ca_gemm.
+      github.com/libxsmm/sfc_ca_gemm; knowledge_base/frameworks/native/examples/
+      gemm_sfc_schedule.c is its schedule and layouts without the library.
     prerequisites:
       - The micro-kernel is already near peak on operands in cache.
       - The tile grid gives each core several tiles.
@@ -110,6 +111,14 @@ patterns:
       them) or through intrinsics (`_tile_loadd`, `_tile_dpbf16ps`, `_tile_stored`) after
       the process requests permission for the tile state from the kernel
       (arch_prctl ARCH_REQ_XCOMP_PERM). Operands are laid out in the tile's packed format.
+      The details that are easy to get wrong: request the permission once per process
+      (`syscall(SYS_arch_prctl, 0x1023, 18)`, 18 being XTILEDATA) and check its result;
+      load a tile configuration (palette 1, rows and bytes per row of each tile) once per
+      thread, not per call; the A tile is row-major, 16 rows of up to 64 bytes (32 bf16 or 64
+      int8 along K); the B tile is VNNI-packed, each 4-byte column holding consecutive K
+      values (2 bf16 or 4 int8) of one output column, so B is a transposed, pair- or
+      quad-interleaved copy, made once (weights: at load) rather than per call; C is 16
+      rows of 16 fp32 or int32; release the tiles at the end of the thread's work.
     rationale: |
       Whether the units are present, and whether the reference already uses them, decides
       whether a hand kernel can beat the reference: check the flags and the reference's

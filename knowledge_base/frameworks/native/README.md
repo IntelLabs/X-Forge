@@ -23,15 +23,18 @@ model can pay it once per step instead (`decode_single_region`, `spinning_pool`)
 - `patterns.yaml` -- what earlier engines established: a rule, the pattern, how to check it.
   Add to it what this engine establishes, in its form, with no measured numbers, model names
   or device names.
-- `examples/` -- hot-path host kernels earlier engines kept (AMX prefill linear with an
-  fp32-accurate hi/lo split, AVX-512 decode GEMV over bf16 weights, full-team decode
-  attention). Read, adapt and test again; their signatures are those engines', not a contract.
-  Each is one op on the checkpoint's weight layout with its own parallel region: a starting
-  point for a kernel, not the engine's structure. That comes from the patterns: one region per
-  forward (`decode_single_region`, `spinning_pool`), fused projections and epilogues
-  (`virtual_concat_projections`, `gemm_epilogue_activation`, `normalize_while_packing`), weights
-  in the kernel's layout (`repack_weights_once_at_load`) and one activation arena
-  (`activation_arena_reuse`).
+- `examples/` -- code to read, adapt and test again; signatures are the examples', not a
+  contract. `gemm_sfc_schedule.c`: a linear layer's schedule and layouts (weights repacked
+  once at load, activations packed once per call into a reused buffer, output tiles along a
+  space-filling curve in rounds over K), with a plain-C inner kernel where the engine's own
+  goes and a self-test. `attention_decode_avx512f.c`: full-team decode attention with a
+  vector exp2 and split-K partials; it opens its own parallel region, which an engine with one
+  region per forward (`decode_single_region`, `spinning_pool`) folds into its own. The
+  engine's structure comes from the patterns: fused projections and epilogues
+  (`virtual_concat_projections`, `gemm_epilogue_activation`, `normalize_while_packing`),
+  weights in the kernel's layout (`repack_weights_once_at_load`) and one activation arena
+  (`activation_arena_reuse`); the AMX setup is in `cpp/cpu`
+  (`matrix_extensions_through_a_library_or_intrinsics`).
 
 Implementations of low-bit formats worth reading before writing one: llama.cpp's CPU kernels
 (`ggml/src/ggml-cpu/`: the quants and the x86 paths), its SYCL backend (`ggml/src/ggml-sycl/`)

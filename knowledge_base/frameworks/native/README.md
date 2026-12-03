@@ -26,6 +26,12 @@ model can pay it once per step instead (`decode_single_region`, `spinning_pool`)
 - `examples/` -- hot-path host kernels earlier engines kept (AMX prefill linear with an
   fp32-accurate hi/lo split, AVX-512 decode GEMV over bf16 weights, full-team decode
   attention). Read, adapt and test again; their signatures are those engines', not a contract.
+  Each is one op on the checkpoint's weight layout with its own parallel region: a starting
+  point for a kernel, not the engine's structure. That comes from the patterns: one region per
+  forward (`decode_single_region`, `spinning_pool`), fused projections and epilogues
+  (`virtual_concat_projections`, `gemm_epilogue_activation`, `normalize_while_packing`), weights
+  in the kernel's layout (`repack_weights_once_at_load`) and one activation arena
+  (`activation_arena_reuse`).
 
 Implementations of low-bit formats worth reading before writing one: llama.cpp's CPU kernels
 (`ggml/src/ggml-cpu/`: the quants and the x86 paths), its SYCL backend (`ggml/src/ggml-sycl/`)

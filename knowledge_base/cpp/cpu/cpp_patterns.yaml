@@ -51,6 +51,54 @@ patterns:
     pattern_before: "Three nested loops over M, N, K with no blocking."
     pattern_after: "A register-tiled micro-kernel inside K, N and M cache blocks, with packed operands."
 
+  - id: repack_weights_once_at_load
+    name: Lay weights out once, in the order the kernel reads them
+    stage: memory_access
+    applies_to: [cpu, cpp, gemm, gemv, weights, layout, bf16, int8, amx]
+    description: |
+      Weights are read on every call. A kernel that reads them strided, or packs them into
+      its own layout on each call, pays that on every call. Convert them once, at load,
+      into the layout the inner kernel reads: rows interleaved by the register tile's width
+      for a GEMV that streams them, pairs or quads along K for bf16 and int8 dot
+      instructions (VNNI), tiles for matrix units. Keep the dtype; only the order changes.
+    rationale: |
+      A decode GEMV is bound by reading the weights, so each thread should stream one
+      contiguous range; a compute-bound GEMM should not spend its time rearranging the same
+      operand again. The repacked copy replaces the original in memory (unless the
+      original is a shared mapping that costs nothing), and is first-touched by the threads
+      that later read it.
+    prerequisites:
+      - The profile shows packing or strided weight reads on the per-call path.
+    pattern_before: "Weights read in the checkpoint's row order, or packed into tiles inside every call."
+    pattern_after: "One repack at load into the kernel's layout; the call path reads it contiguously and packs only activations."
+
+  - id: space_filling_tile_order
+    name: Visit output tiles along a space-filling curve so cores share operand blocks
+    stage: memory_access
+    applies_to: [cpu, cpp, gemm, prefill, parallel, cache, blocking]
+    description: |
+      In a parallel GEMM each core computes some output tiles, and each tile reads a panel
+      of A and a panel of B. Handing out tiles in row-major order makes neighbouring cores
+      read different panels, so the shared cache keeps fetching operands again. Ordering the
+      M x N tile grid along a space-filling curve (Hilbert, or a generalized curve for
+      non-square grids) and giving each core one contiguous segment of it keeps a core's
+      consecutive tiles on shared panels, and neighbouring cores' segments near each other,
+      so a panel is fetched once for several tiles. When K is long against the tiles each
+      core owns, a communication-avoiding variant splits K across groups of cores that each
+      hold a partial C, then reduces: more memory for C, less operand traffic.
+    rationale: |
+      A GEMM over many tokens is compute-bound only while its operands come from cache; once
+      panels are fetched again per tile it becomes bound by data movement between cache
+      levels. Compare cache misses and memory bandwidth (perf) between the orders, and pick
+      block sizes from the cache sizes, then measure at least two. Reading: "SFC
+      communication-avoiding GEMM" (arXiv 2601.16294) and its implementation,
+      github.com/libxsmm/sfc_ca_gemm.
+    prerequisites:
+      - The micro-kernel is already near peak on operands in cache.
+      - The tile grid gives each core several tiles.
+    pattern_before: "Output tiles split over threads in row-major order, each thread fetching its own panels."
+    pattern_after: "Tiles ordered along a space-filling curve, one contiguous segment per thread; K split across thread groups when K dominates."
+
   - id: matrix_extensions_through_a_library_or_intrinsics
     name: Use the host's matrix units for low-precision matmul
     stage: device_specific

@@ -20,6 +20,29 @@ logger = logging.getLogger(__name__)
 RATE_LIMIT_ATTEMPTS = 120
 # An empty completion is asked again, this many times in a row, before it ends the session.
 EMPTY_RESPONSE_ATTEMPTS = 4
+# Added to the turn's input on such a retry: the same request tends to get the same reply.
+EMPTY_NUDGE = (
+    "Your previous reply was empty: no text and no tool call. Reply with exactly one tool "
+    "call now; if the work is finished, call `submit` with the summary."
+)
+LENGTH_NUDGE = "It ran out of output tokens while thinking: think briefly, then act."
+
+
+def _last_response() -> tuple[str, str | None]:
+    """What the provider said about the last completion, and its finish reason."""
+    try:
+        r = dspy.settings.lm.history[-1]["response"]
+        u = r.usage
+        parts = [type(p).__name__ for p in r.message.parts]
+        return (
+            f"finish={r.finish_reason}, input_tokens={u.input_tokens}, "
+            f"output_tokens={u.output_tokens}, reasoning_tokens={u.reasoning_tokens}, "
+            f"parts={parts}",
+            str(r.finish_reason),
+        )
+    except Exception:  # a diagnostic must not end the session
+        return "no response details", None
+
 
 # How the workspace's Claude Code vocabulary maps onto this agent's tools.
 TOOL_MAPPING = """\
@@ -114,7 +137,12 @@ class _CompactHistory(dspy.Module):
                     continue
                 if "empty or null response" in text and empty < EMPTY_RESPONSE_ATTEMPTS:
                     empty += 1
-                    logger.warning("LLM returned nothing; asking again (attempt %d)", empty)
+                    facts, finish = _last_response()
+                    logger.warning("LLM returned nothing (%s); asking again (attempt %d)",
+                                   facts, empty)  # fmt: skip
+                    if "turn_budget" in kwargs and empty == 1:
+                        nudge = EMPTY_NUDGE + (" " + LENGTH_NUDGE if finish == "length" else "")
+                        kwargs["turn_budget"] = f"{kwargs['turn_budget']} {nudge}"
                     time.sleep(5 * empty)
                     continue
                 if "rate limit" not in text.lower() or attempt == RATE_LIMIT_ATTEMPTS - 1:

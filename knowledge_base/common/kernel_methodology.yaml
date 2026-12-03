@@ -72,7 +72,8 @@ constraints:
           parameter only after that, and at most twice per kernel. Write those entries'
           steps into the plan (`trial plan`) before the first trial; `trial save` takes a
           trial as `--plan-item` or `--tuning`, and refuses a third tuning trial while a
-          plan item has none.
+          plan item is open. An item is done only once a trial of it is at least as fast
+          as the trial it built on; a slower one is revised, not dropped.
         - A local rewrite of the reference's own loop is tuning, not structure: branchless
           or bitmask forms of its tests, trivial accept/reject inside the same algorithm,
           `noinline`/`always_inline`, unrolling, hoisting a few expressions. Structure
@@ -153,7 +154,11 @@ patterns:
       the compiler executed on every element) and on MASSVEC3DPA (sum-factorization
       temporaries kept in registers instead of L1 lane buffers) came from this stage.
       Intrinsics add little on top of code the compiler already vectorizes well: measure,
-      and keep the faster of the two.
+      and keep the faster of the two. The reverse also holds: when a step that puts items
+      in lanes with `omp simd` lane loops is not faster than its parent, the compiler did
+      not vectorize it well, and the step is not ruled out until it was written with
+      intrinsics. INTSC_HEXRECT: 8 donors in `omp simd` lanes measured 3.9x against its
+      parent's 4.1x and was dropped; the same step in AVX-512 intrinsics reaches 11x.
     pattern_before: "Compiler-vectorized lane loops, declared done because the kernel 'is memory bound'."
     pattern_after: "An AVX-512 (or SVE/AVX2) trial of the same structure with explicit FMAs, transposes, masks and stream stores, measured against the lane-loop trial; each of a-h has a verdict."
 

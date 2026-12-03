@@ -23,6 +23,35 @@ HALTING = frozenset({"BAD_CONFIGURATION", "NO_BENCHMARK_CONFIGURED", "NO_CALIBRA
                      "EXTERNAL_ERROR"})  # fmt: skip
 
 
+def _open_items_text(items: list[dict]) -> str:
+    """What to do about the plan's open items, most urgent first."""
+    parts = []
+    slower = [i for i in items if i["status"] == "slower"]
+    if slower:
+        parts.append(
+            "These plan items were tried and are slower than the trial they built on, so they "
+            "are not done: "
+            + "; ".join(f"{i['id']} ({', '.join(i['trials'])}): {i['text']}" for i in slower)
+            + ". Revise each on the same plan item (`--plan-item <id>`). Where the trial put "
+            "items in vector lanes with `omp simd` lane loops or left vectorization to the "
+            "compiler, write the same structure with the target ISA's intrinsics (AVX-512 on "
+            "a CPU that has it: masks for the branches, in-register transposes, explicit FMAs) "
+            "before moving on: compilers do not vectorize branchy or gather-heavy lane loops "
+            "well."
+        )
+    pending = [i["id"] for i in items if i["status"] == "pending"]
+    if pending:
+        parts.append(f"Benchmark the saved trials of {', '.join(pending)}.")
+    untried = [i for i in items if i["status"] == "untried"]
+    if untried:
+        parts.append(
+            "These plan items have no trial yet: "
+            + "; ".join(f"{i['id']}: {i['text']}" for i in untried)
+            + ". Implement the most promising of them (`trial save ... --plan-item <id>`)."
+        )
+    return " ".join(parts)
+
+
 class _ToolTrace(BaseCallback):
     """Print each tool call as it happens -- an unattended run's only live view -- and keep
     the halting verdict of the latest tool output that gave a verdict."""
@@ -170,12 +199,9 @@ class AgentEngine(ClaudeEngine):
         budget = self.config.trial.max_trials
         if saved >= budget:
             return None
-        if untried := mgr.untried_plan_items(kernel_name):
-            items = "; ".join(f"{i['id']}: {i['text']}" for i in untried)
-            return (
-                f"{saved} of max_trials={budget} trials are used and these plan items have no "
-                f"trial yet: {items}. Implement the most promising of them next "
-                "(`trial save ... --plan-item <id>`)."
+        if open_items := mgr.open_plan_items(kernel_name):
+            return f"{saved} of max_trials={budget} trials are used. " + _open_items_text(
+                open_items
             )
         if stale < PLATEAU:
             return (

@@ -127,8 +127,8 @@ A `dspy-agent` session that submits is resumed until `--max-trials` trials are s
 search has plateaued: 3 trials in a row after the best one, none faster, at least one of
 them not built on the best trial. Variations of the best trial alone (a schedule, a tile
 size, a thread count) are one branch running out, not a plateau, and the session is resumed
-to try an untried structural idea. While a plan item has no trial, the session is resumed
-with those items named, plateau or not. It is not resumed after a verdict CLAUDE.md answers
+to try an untried structural idea. While a plan item is open (no trial, not benchmarked,
+or slower than its parent), the session is resumed with those items named, plateau or not. It is not resumed after a verdict CLAUDE.md answers
 with "STOP and report" (`BAD_CONFIGURATION`, `NO_BENCHMARK_CONFIGURED`, `NO_CALIBRATION`,
 `EXTERNAL_ERROR`), nor when the previous resume saved no trial. An empty completion from
 the model is asked again a few times before it ends the session.
@@ -177,7 +177,10 @@ In a workspace, the session first writes a plan (`x-forge-skill trial plan`): on
 step of each knowledge-base entry that fits the kernel, most promising first. It then
 saves each attempt as a trial (`x-forge-skill trial save`), naming the plan item it
 implements or marking it `--tuning`; only two tuning trials are saved while a plan item
-has no trial. It measures each trial with `x-forge-skill benchmark --trial-id`, which
+is open. An item is done once one of its trials is at least as fast as the trial it built
+on; a slower item stays open and is revised (a lane step that `omp simd` did not speed up
+is rewritten with intrinsics first) until it is, or until three measured trials rule it
+out. It measures each trial with `x-forge-skill benchmark --trial-id`, which
 records the result in the tree. `trial finalize --require-measured` keeps only results
 the tool recorded.
 

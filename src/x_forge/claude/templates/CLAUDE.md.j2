@@ -498,7 +498,11 @@ For each trial:
 3. **Save** — `x-forge-skill trial save {{ kernel_name }} <path> --parent <id> --strategy "description" --plan-item <id>`.
    A trial implements a plan item (`--plan-item`), or is `--tuning`: a parameter (thread
    count, schedule, tile, prefetch distance) or a local rewrite of what is there. Only two
-   tuning trials are saved while a plan item has no trial.
+   tuning trials are saved while a plan item is open. An item is done once one of its
+   trials is at least as fast as the trial it built on; a slower one stays open and is
+   revised on the same item, up to three measured trials. A step that put items in vector
+   lanes with `omp simd` (or left them to the compiler) and did not get faster is rewritten
+   with the target ISA's intrinsics before moving on.
 4. **Benchmark** (MANDATORY every trial):
   - **Trial t0:** `x-forge-skill benchmark test_kernels/{{ kernel_name }}{{ ext }} <saved_trial_file> {{ benchmark_options }} --kernel-name {{ kernel_name }} --trial-id <trial_id>`
 {%- if reference_workload or repo_trials | default(false) %}

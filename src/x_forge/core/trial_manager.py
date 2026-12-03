@@ -20,8 +20,11 @@ logger = logging.getLogger(__name__)
 
 
 PROFILE_ATTEMPTS = 2
-# Tuning trials (a parameter or a local rewrite) allowed while a plan item has no trial.
+# Tuning trials (a parameter or a local rewrite) allowed while a plan item is open.
 TUNING_BEFORE_PLAN = 2
+# Measured trials of a plan item, none as fast as its parent, that rule the item out.
+PLAN_ATTEMPTS = 3
+OPEN_PLAN_STATUSES = ("untried", "pending", "slower")
 
 
 def profile_final(profile: dict) -> bool:
@@ -170,7 +173,7 @@ class TrialManager:
 
         Once a plan is written, a trial implements one of its items (*plan_item*) or is a
         tuning trial (*tuning*: a parameter or a local rewrite of what is there); a tuning
-        trial beyond :data:`TUNING_BEFORE_PLAN` is refused while a plan item has no trial.
+        trial beyond :data:`TUNING_BEFORE_PLAN` is refused while a plan item is open.
 
         *trial_file* is a single source file, or a directory of them. A kernel split
         across files -- a header, a few translation units, a wrapper -- is one trial and
@@ -445,19 +448,48 @@ class TrialManager:
             if plan_item not in ids:
                 raise ValueError(f"--plan-item {plan_item} is not in the plan: {', '.join(ids)}")
             return "plan"
-        untried = [i["id"] for i in self._untried(state)]
+        open_ids = [i["id"] for i in self._items(state) if i["status"] in OPEN_PLAN_STATUSES]
         used = sum(t.get("kind") == "tuning" for t in state["trials"].values())
-        if untried and used >= TUNING_BEFORE_PLAN:
+        if open_ids and used >= TUNING_BEFORE_PLAN:
             raise ValueError(
-                f"{used} tuning trials are saved and the plan's items {', '.join(untried)} "
-                "have no trial yet: implement one of them (--plan-item) first"
+                f"{used} tuning trials are saved and the plan's items {', '.join(open_ids)} "
+                "are open (no trial yet, not benchmarked, or slower than their parent): "
+                "implement or revise one of them (--plan-item) first"
             )
         return "tuning"
 
     @staticmethod
-    def _untried(state: dict) -> list[dict]:
-        tried = {t.get("plan_item") for t in state["trials"].values()}
-        return [item for item in state.get("plan") or [] if item["id"] not in tried]
+    def _items(state: dict) -> list[dict]:
+        """Each plan item with its trials and status: ``done`` once a trial of it is at least
+        as fast as its parent (the baseline is 1.0), ``slower`` while its measured trials are
+        all slower, ``ruled_out`` after :data:`PLAN_ATTEMPTS` of those, ``pending`` while
+        none is measured, ``untried`` without a trial."""
+        trials = state["trials"]
+
+        def rank(tid: str | None) -> float | None:
+            if tid is None:
+                return 1.0
+            r = _rank(trials.get(tid, {}))
+            return r[0] if r else None
+
+        out = []
+        for item in state.get("plan") or []:
+            mine = [tid for tid, t in trials.items() if t.get("plan_item") == item["id"]]
+            measured = [tid for tid in mine if trials[tid].get("status") != "saved"]
+            done = any(
+                (r := rank(tid)) is not None and r >= (rank(trials[tid]["parent"]) or 1.0)
+                for tid in measured
+            )
+            if done:
+                status = "done"
+            elif len(measured) >= PLAN_ATTEMPTS:
+                status = "ruled_out"
+            elif measured:
+                status = "slower"
+            else:
+                status = "pending" if mine else "untried"
+            out.append({**item, "trials": mine, "status": status})
+        return out
 
     def add_plan_items(self, kernel_name: str, items: list[tuple[str, str]]) -> list[dict]:
         """Add (id, step) items to the plan, a known id's text replaced; the whole plan."""
@@ -475,19 +507,12 @@ class TrialManager:
         return plan
 
     def plan_status(self, kernel_name: str) -> list[dict]:
-        """Each plan item with the trials that implement it."""
-        state = self._load_state(kernel_name)
-        trials = state["trials"]
-        return [
-            {
-                **item,
-                "trials": [tid for tid, t in trials.items() if t.get("plan_item") == item["id"]],
-            }
-            for item in state.get("plan") or []
-        ]
+        """Each plan item with the trials that implement it and its status (:meth:`_items`)."""
+        return self._items(self._load_state(kernel_name))
 
-    def untried_plan_items(self, kernel_name: str) -> list[dict]:
-        return self._untried(self._load_state(kernel_name))
+    def open_plan_items(self, kernel_name: str) -> list[dict]:
+        """Plan items still to implement or revise."""
+        return [i for i in self.plan_status(kernel_name) if i["status"] in OPEN_PLAN_STATUSES]
 
     def plan_missing(self, kernel_name: str) -> bool:
         """Whether the tree requires a plan and none is written."""

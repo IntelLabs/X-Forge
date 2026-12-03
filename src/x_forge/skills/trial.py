@@ -51,9 +51,8 @@ def run(args):
             if not plan:
                 print("No plan yet.")
             for item in plan:
-                mark = "x" if item["trials"] else " "
-                trials = f"  ({', '.join(item['trials'])})" if item["trials"] else ""
-                print(f"[{mark}] {item['id']}: {item['text']}{trials}")
+                trials = f" ({', '.join(item['trials'])})" if item["trials"] else ""
+                print(f"[{item['status']}] {item['id']}: {item['text']}{trials}")
 
         case "result":
             trial = mgr.record_result(

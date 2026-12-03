@@ -84,15 +84,22 @@ def test_an_empty_completion_is_asked_again_a_few_times(monkeypatch):
     calls = []
 
     def inner(history, **kwargs):
-        calls.append(1)
+        calls.append(kwargs.get("turn_budget"))
         if len(calls) < 3:
             raise RuntimeError("The LM returned an empty or null response.")
         return "ok"
 
     slept = []
     monkeypatch.setattr(engineer.time, "sleep", slept.append)
-    assert engineer._CompactHistory(inner)(history=dspy.History(messages=[])) == "ok"
+    history = dspy.History(messages=[])
+    assert engineer._CompactHistory(inner)(history=history, turn_budget="Turn 3.") == "ok"
     assert slept == [5, 10]
+    # the same request tends to get the same empty reply: the retry carries a reminder once
+    assert calls == [
+        "Turn 3.",
+        f"Turn 3. {engineer.EMPTY_NUDGE}",
+        f"Turn 3. {engineer.EMPTY_NUDGE}",
+    ]
 
     def never(history, **kwargs):
         raise RuntimeError("The LM returned an empty or null response.")
@@ -104,7 +111,7 @@ def test_an_empty_completion_is_asked_again_a_few_times(monkeypatch):
 
 def test_a_plan_comes_first_and_holds_tuning_trials_back(tmp_path):
     from x_forge.config import Config
-    from x_forge.core.trial_manager import TUNING_BEFORE_PLAN, TrialManager
+    from x_forge.core.trial_manager import PLAN_ATTEMPTS, TUNING_BEFORE_PLAN, TrialManager
     from x_forge.engines.agent_engine import AgentEngine
 
     config = Config()
@@ -130,15 +137,35 @@ def test_a_plan_comes_first_and_holds_tuning_trials_back(tmp_path):
     with pytest.raises(ValueError, match="split, lanes"):
         mgr.save_trial("k", src, tuning=True)
 
-    tid = mgr.save_trial("k", src, plan_item="split")
-    mgr.record_result("k", tid, correctness="pass", speedup=2.0, baseline_us=10.0,
-                      triton_us=5.0, source="measured")  # fmt: skip
-    assert [i["id"] for i in mgr.untried_plan_items("k")] == ["lanes"]
-    assert [i["trials"] for i in mgr.plan_status("k")] == [[tid], []]
+    def record(tid, speedup):
+        mgr.record_result("k", tid, correctness="pass", speedup=speedup, baseline_us=10.0,
+                          triton_us=10.0 / speedup, source="measured")  # fmt: skip
+
+    def status():
+        return {i["id"]: i["status"] for i in mgr.plan_status("k")}
+
+    split = mgr.save_trial("k", src, plan_item="split")
+    record(split, 2.0)
+    assert [i["id"] for i in mgr.open_plan_items("k")] == ["lanes"]
+    assert status() == {"split": "done", "lanes": "untried"}
+    assert "lanes: 8 donors in SIMD lanes" in AgentEngine(config)._unfinished(tmp_path, "k")
+
+    lanes = mgr.save_trial("k", src, parent=split, plan_item="lanes", strategy="omp simd lanes")
+    assert status()["lanes"] == "pending"
+    record(lanes, 1.9)  # slower than the trial it built on
+    assert status()["lanes"] == "slower"
     reason = AgentEngine(config)._unfinished(tmp_path, "k")
-    assert "lanes: 8 donors in SIMD lanes" in reason
-    mgr.save_trial("k", src, plan_item="lanes")
-    mgr.save_trial("k", src, tuning=True)  # every item has a trial: tuning is open again
+    assert "slower than the trial they built on" in reason and "intrinsics" in reason
+    with pytest.raises(ValueError, match="lanes"):
+        mgr.save_trial("k", src, tuning=True)
+    record(mgr.save_trial("k", src, parent=split, plan_item="lanes"), 2.1)  # AVX-512 revision
+    assert status()["lanes"] == "done"
+
+    mgr.add_plan_items("k", [("nt", "streaming stores")])
+    for _ in range(PLAN_ATTEMPTS):
+        record(mgr.save_trial("k", src, parent=split, plan_item="nt"), 1.5)
+    assert status()["nt"] == "ruled_out"
+    mgr.save_trial("k", src, tuning=True)  # no open item: tuning is open again
 
 
 def test_a_session_is_unfinished_until_max_trials_or_a_plateau(tmp_path):

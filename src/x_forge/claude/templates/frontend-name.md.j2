@@ -103,7 +103,10 @@ detached or modified checkout was put there on purpose: leave it. Then write nam
  "model": {"topk": <experts each token is routed to, or null>,
            "experts": <routed experts in the model, or null>,
            "weights_widened_by": <the key of the op that converts the stored weights to a
-             wider dtype for the GEMMs on every forward, from its source, or null>}}
+             wider dtype for the GEMMs on every forward, from its source, or null>,
+           "weights_kept_wide": [<the ops.json keys of the ops whose weights the quantization
+             scheme itself stores wider than the declared dtype -- a tied head kept at the
+             checkpoint's dtype -- from the quantizer's source; [] when it quantizes all>]}}
 
 `{{ bound_cmd }}` applies your names.json as you draft it -- its costs and config_args --
 and prints each workload's efficiency against its bound: run it once the draft is written,

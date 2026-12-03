@@ -50,7 +50,11 @@ build, generate.sh and anything you make for it too:
    natural-text prompt, the tokens it scores); read them from the environment, no defaults.
    It runs the checkpoint at its own precision (converted without loss when the framework
    needs its own format), never quantized: the check judges the port, and a quantization's
-   error would hide a defect in it or fail a correct one.{% if quantization is defined and quantization != "auto" %}{% if dequantized %}
+   error would hide a defect in it or fail a correct one.{% if generated and precision is defined and precision.startswith(("float", "bfloat")) %}
+   The run declares compute in {{ precision }}: the engine computes in it -- its activations
+   and the inputs of its products -- and generate.sh runs it so; the check scores the tokens
+   against the reference in {{ precision }}. Its key/value cache is {% if kv_cache is defined and kv_cache not in (none, "", "auto") %}{{ kv_cache }}, as the run
+   declares it separately{% else %}{{ precision }} too, as the run declares no other{% endif %}.{% endif %}{% if quantization is defined and quantization != "auto" %}{% if dequantized %}
    When `X_FORGE_QUANTIZATION` is set ({{ quantization }} here, what the run declares), run
    the same on weights quantized as it names, by {{ framework }}'s own quantizer (the
    contract's), once, under {{ cache }}/models/, reused when there, and write

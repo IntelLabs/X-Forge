@@ -8,7 +8,8 @@ calling site.addsitedir on its site-packages, after the venv's own).
 with the ANTHROPIC_* and OPENAI_* variables unset, so no log carries them, and never print
 the environment or any credential. Long builds and exports are expected: this session ends
 when you stop and anything still running is killed, so wait for all of it, and stop only
-once {{ answer }} is written.
+once {{ answer }} is written. One your tools would stop first (a build of hours), start
+detached (setsid nohup, output to a log) and wait on its log.
 
 {% include "read-rules.md.j2" %}
 To find where something lives in a codebase you have not read (the framework's or the

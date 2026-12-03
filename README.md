@@ -117,6 +117,7 @@ The per-framework pages are in [docs/frameworks/](docs/frameworks/README.md).
 |---|---|
 | [KERNEL.md](docs/KERNEL.md) | optimizing one kernel: inputs, spec, engines, correctness, port-back |
 | [FRAMEWORK.md](docs/FRAMEWORK.md) | `x-forge run`: steps, workloads, the launcher contract, resuming |
+| [RUNNING.md](docs/RUNNING.md) | what to set for a real run: coverage, fusion, long steps, prompts, host placement |
 | [frameworks/](docs/frameworks/README.md) | the command and notes for each framework |
 | [REFERENCE.md](docs/REFERENCE.md) | every flag and environment variable |
 | [PROFILING.md](docs/PROFILING.md) | unitrace, counters, VTune |

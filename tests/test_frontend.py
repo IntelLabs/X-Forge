@@ -1913,6 +1913,150 @@ def test_weights_widened_on_the_fly_are_the_namers_claim_the_tool_verifies(claim
     assert (not _precision_problems(run, named=True, ops=ops)) is ok
 
 
+@pytest.mark.parametrize("kept, ok", [
+    (None, False),  # the bf16 head lifts the mean over int2's bound
+    (["head"], True),  # the scheme keeps it wide: the bound is on the q2 GEMMs alone
+    (["q2"], False),  # an op reading the declared weights is not kept wide
+    (["nope"], False),  # nor is one that never ran
+    (["q2", "head"], False),  # every GEMM kept wide: none reads the declared weights
+    (["head", "nope"], False),  # with the bound met, an op that never ran is still refused
+    (["head", "q2b"], False),  # with the bound met, one reading the declared weights too
+])  # fmt: skip
+def test_a_head_the_scheme_keeps_wide_is_the_namers_claim_the_tool_verifies(kept, ok):
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    def op(name, dtype):
+        return CapturedOp(id=name, framework_op=name, args=[TensorArg([16, 8], dtype)],
+                          framework_meta={"name_key": name})  # fmt: skip
+
+    run = {"runtime": {"precision": "fp32", "quantization": "q2_k:int2"},
+           "model_facts": {"weights_kept_wide": kept},
+           "precision": {"compute": "float32", "dtypes": {"float32": 1.0}, "w_bytes": 0.38,
+                         "gemm_w_bytes": {"q2": [0.328, 19.0], "q2b": [2.0, 0.01],
+                                          "head": [2.0, 0.6]}}}  # fmt: skip
+    ops = [op("q2", "int2"), op("q2b", "int2"), op("head", "bfloat16")]
+    assert (not _precision_problems(run, named=True, ops=ops)) is ok
+
+
+def test_the_kept_wide_bound_is_on_the_unrounded_per_op_bytes():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import precision_record
+
+    def gemm(name, w_bytes, us):
+        return SimpleNamespace(attrs={"w_bytes": w_bytes}, device_us=us, ops=[name])
+
+    q2 = CapturedOp(id="q2", framework_op="q2", args=[TensorArg([16, 8], "int2")],
+                    framework_meta={"name_key": "q2"})  # fmt: skip
+    cap = SimpleNamespace(ops=[q2], workloads=[gemm("q2", 0.1, 1.0), gemm("q2", 0.2, 2.0)])
+    b, us = precision_record(cap)["gemm_w_bytes"]["q2"]
+    assert us == 3.0 and b == 0.5 / 3  # kept as measured; only the final mean is rounded
+
+
+def test_every_gemm_kept_wide_is_not_a_missing_capture():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    head = CapturedOp(id="head", framework_op="head", args=[TensorArg([16, 8], "bfloat16")],
+                      framework_meta={"name_key": "head"})  # fmt: skip
+    run = {"runtime": {"precision": "fp32", "quantization": "q2_k:int2"},
+           "model_facts": {"weights_kept_wide": ["head"]},
+           "precision": {"compute": "float32", "dtypes": {"float32": 1.0}, "w_bytes": 2.0,
+                         "gemm_w_bytes": {"head": [2.0, 0.6]}}}  # fmt: skip
+    got = _precision_problems(run, named=True, ops=[head])
+    assert any("every GEMM is kept wide" in p for p in got)
+    assert not any("no GEMM's weight was captured" in p for p in got)
+
+
+def test_a_head_kept_wide_must_be_wider_than_the_declared_weights():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    def op(name, dtype):
+        return CapturedOp(id=name, framework_op=name, args=[TensorArg([16, 8], dtype)],
+                          framework_meta={"name_key": name})  # fmt: skip
+
+    def run(head_bytes):
+        return {"runtime": {"precision": "bf16", "quantization": "int8"},
+                "model_facts": {"weights_kept_wide": ["head"]},
+                "precision": {"compute": "bfloat16", "dtypes": {"bfloat16": 1.0}, "w_bytes": 0.75,
+                              "gemm_w_bytes": {"main": [1.0, 1.0], "head": [head_bytes, 1.0]}}}  # fmt: skip
+
+    ops = [op("main", "int8"), op("head", "uint8")]
+    for narrow in (0.5, 1.0):  # narrower, or as wide: neither is kept wide
+        got = _precision_problems(run(narrow), named=True, ops=ops)
+        assert any("no wider than int8" in p for p in got)
+    assert not _precision_problems(run(2.0), named=True, ops=ops)
+
+
+def test_kept_wide_is_judged_on_the_ops_weights_not_its_activations():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    named = {"gemm": {"activation": "x", "weight": "w"}}
+    head = CapturedOp(id="head", framework_op="head",
+                      args=[TensorArg([16, 8], "int8"), TensorArg([8, 8], "bfloat16")],
+                      framework_meta={"name_key": "head", "arg_names": ["x", "w"], "named": named})  # fmt: skip
+    body = CapturedOp(id="body", framework_op="body", args=[TensorArg([16, 8], "int8")],
+                      framework_meta={"name_key": "body"})  # fmt: skip
+    run = {"runtime": {"precision": "bf16", "quantization": "int8"},
+           "model_facts": {"weights_kept_wide": ["head"]},
+           "precision": {"compute": "bfloat16", "dtypes": {"bfloat16": 1.0}, "w_bytes": 1.5,
+                         "gemm_w_bytes": {"body": [1.0, 1.0], "head": [2.0, 1.0]}}}  # fmt: skip
+    assert not _precision_problems(run, named=True, ops=[body, head])  # int8 x, bf16 weights
+
+
+@pytest.mark.parametrize("gemm", [{"activation": "x", "weight": "w", "weight_side": 1},
+                                  [{"activation": "x", "weight": "w"}, 7], 7])  # fmt: skip
+def test_a_malformed_gemm_spec_on_a_kept_wide_op_is_not_a_crash(gemm):
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    head = CapturedOp(id="head", framework_op="head",
+                      args=[TensorArg([16, 8], "int8"), TensorArg([8, 8], "bfloat16")],
+                      framework_meta={"name_key": "head", "arg_names": ["x", "w"],
+                                      "named": {"gemm": gemm}})  # fmt: skip
+    body = CapturedOp(id="body", framework_op="body", args=[TensorArg([16, 8], "int8")],
+                      framework_meta={"name_key": "body"})  # fmt: skip
+    run = {"runtime": {"precision": "bf16", "quantization": "int8"},
+           "model_facts": {"weights_kept_wide": ["head"]},
+           "precision": {"compute": "bfloat16", "dtypes": {"bfloat16": 1.0}, "w_bytes": 1.5,
+                         "gemm_w_bytes": {"body": [1.0, 1.0], "head": [2.0, 1.0]}}}  # fmt: skip
+    _precision_problems(run, named=True, ops=[body, head])  # judged, never raised
+
+
+@pytest.mark.parametrize("kept, says", [
+    (["norm"], "not a GEMM"),  # ran, but no captured weights: nothing to check it against
+    (["nope"], "no such op ran"),
+    (1, "not a list of op keys"),  # malformed in a file the naming check never saw
+    ([{}], "not a list of op keys"),
+    ("head", "not a list of op keys"),
+    ({"head": 1}, "not a list of op keys"),
+])  # fmt: skip
+def test_a_kept_wide_claim_that_cannot_be_checked_is_a_problem(kept, says):
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    ops = [CapturedOp(id=k, framework_op=k, args=[TensorArg([16, 8], d)],
+                      framework_meta={"name_key": k}) for k, d in (("q2", "int2"), ("norm", "float32"))]  # fmt: skip
+    run = {"runtime": {"precision": "fp32", "quantization": "q2_k:int2"},
+           "model_facts": {"weights_kept_wide": kept},
+           "precision": {"compute": "float32", "dtypes": {"float32": 1.0}, "w_bytes": 0.328,
+                         "gemm_w_bytes": {"q2": [0.328, 19.0]}}}  # fmt: skip
+    assert any(says in p for p in _precision_problems(run, named=True, ops=ops))
+
+
+def test_the_namer_names_kept_wide_weights_by_ops_json_keys():
+    from x_forge.frontend import naming
+
+    listing = {"head": {"args": []}}
+    assert not [p for p in naming.validate({"ops": {}, "model": {"weights_kept_wide": ["head"]}},
+                                           listing, None) if "kept_wide" in p]  # fmt: skip
+    for bad in (["nope"], "head", [["head"]], [{}]):  # never a crash on a malformed answer
+        got = naming.validate({"ops": {}, "model": {"weights_kept_wide": bad}}, listing, None)
+        assert any("weights_kept_wide" in p for p in got)
+
+
 @pytest.mark.parametrize("weights, ok", [("int8", False), ("Q4_K_M", False), (None, False)])
 def test_named_capture_with_declared_weights_no_gemm_read_is_a_problem(weights, ok):
     from x_forge.skills.capture import _precision_problems

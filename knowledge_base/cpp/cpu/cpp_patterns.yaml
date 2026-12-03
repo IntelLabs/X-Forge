@@ -83,9 +83,14 @@ patterns:
       M x N tile grid along a space-filling curve (Hilbert, or a generalized curve for
       non-square grids) and giving each core one contiguous segment of it keeps a core's
       consecutive tiles on shared panels, and neighbouring cores' segments near each other,
-      so a panel is fetched once for several tiles. When K is long against the tiles each
-      core owns, a communication-avoiding variant splits K across groups of cores that each
-      hold a partial C, then reduces: more memory for C, less operand traffic.
+      so a panel is fetched once for several tiles. The curve may run over cells of a few
+      tiles, visited in row order inside each cell. K runs in rounds of a few blocks: in each
+      round every core takes the same segment as in the last (a static schedule), so all cores
+      read the same K slice of the operands at once, each output tile stays in its owner's
+      cache and accumulates in place (zeroed in the first round), and no barrier is needed
+      between rounds. When K is long against the tiles each core owns, a
+      communication-avoiding variant splits K across groups of cores that each hold a partial
+      C, then reduces: more memory for C, less operand traffic.
     rationale: |
       A GEMM over many tokens is compute-bound only while its operands come from cache; once
       panels are fetched again per tile it becomes bound by data movement between cache
@@ -98,7 +103,7 @@ patterns:
       - The micro-kernel is already near peak on operands in cache.
       - The tile grid gives each core several tiles.
     pattern_before: "Output tiles split over threads in row-major order, each thread fetching its own panels."
-    pattern_after: "Tiles ordered along a space-filling curve, one contiguous segment per thread; K split across thread groups when K dominates."
+    pattern_after: "Tiles ordered along a space-filling curve, the same contiguous segment per thread in every round over K, accumulated in place; K split across thread groups when K dominates."
 
   - id: matrix_extensions_through_a_library_or_intrinsics
     name: Use the host's matrix units for low-precision matmul

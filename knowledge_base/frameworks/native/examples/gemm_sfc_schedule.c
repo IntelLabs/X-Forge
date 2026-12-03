@@ -3,15 +3,18 @@
  * and oneDNN dependencies. Verified by its own self-test against a naive GEMM:
  *     cc -O2 -fopenmp -DXF_SFC_SELFTEST gemm_sfc_schedule.c -o t && ./t
  *
- * y[M][N] = x[M][K] . w[N][K]^T, a linear layer: M tokens, N output features.
+ * y[M][N] = x[M][K] . w[N][K]^T, a linear layer: M tokens, N output features (the source
+ * names them the other way round: its A is the weights, its M the output features).
  *  - Weights are repacked once, at load, into the blocked layout the inner kernel reads
  *    (repack_weights_once_at_load): wp[Nb][Kb][bk/V][bn][V], V the dot instruction's pack
  *    factor along K (2 for bf16 pairs, 4 for int8 quads, 1 for fp32).
  *  - Activations are packed once per call, by all threads together, into a buffer the caller
- *    allocated once (amx_pack_once_shared, activation_arena_reuse): xp[Mb][Kb][bm][bk]; each
- *    thread's accumulator tile is the caller's too. Nothing here allocates per call.
+ *    allocated once (amx_pack_once_shared, activation_arena_reuse): xp[Mb][Kb][bm][bk].
+ *    Output tiles accumulate in place in y over the rounds (zeroed in the first), as the
+ *    source's BRGEMM accumulates into C. Nothing here allocates per call.
  *  - The M x N tile grid is ordered along a generalized Hilbert curve, computed once at load
- *    (space_filling_tile_order). K runs in rounds of kbf blocks; in every round a static
+ *    (space_filling_tile_order), over cells of m_step x n_step tiles visited in row order
+ *    inside each cell, as in the source (whose size heuristic often picks 2 x 1). K runs in rounds of kbf blocks; in every round a static
  *    schedule gives each thread the same contiguous run of the curve, so a thread's output
  *    tiles stay in its own cache across rounds and all threads read the same K slice of the
  *    operands, which the shared cache then holds once. The same owner every round is also why
@@ -19,9 +22,10 @@
  *  - Per-thread setup (an AMX tile configuration) goes once per thread per call, before the
  *    rounds, and its release after them -- not per tile or per K step.
  * The inner block kernel is plain C on purpose: an engine puts its AMX or AVX-512 micro-kernel
- * there, reading the same layouts. The source also stores each round's blocks contiguously
- * ("round-major") and splits K across groups of threads with a reduction when K dominates;
- * both are left out here. */
+ * there, reading the same layouts. Left out from the source: K split across groups of
+ * threads with a reduction when K dominates (K_layers), each round's blocks stored
+ * contiguously ("round-major"), prefetching the next output tile, and its block-size
+ * heuristics and performance model. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,11 +138,24 @@ static int gilbert_d2xy(int *x, int *y, int idx, int w, int h) {
 
 /* ---- at load ------------------------------------------------------------------------- */
 
-/* The curve over the Mb x Nb tile grid: map[2s], map[2s+1] = tile (im, in) visited s-th. */
-int *xf_sfc_map(int Mb, int Nb) {
+/* The curve over the Mb x Nb tile grid, in cells of m_step x n_step tiles (each dividing its
+ * side; 1 and 1 for a curve over single tiles): map[2s], map[2s+1] = tile (im, in) visited
+ * s-th. */
+int *xf_sfc_map(int Mb, int Nb, int m_step, int n_step) {
+  if (Mb % m_step || Nb % n_step) return NULL;
   int *map = (int *)malloc(sizeof(int) * 2 * (size_t)Mb * (size_t)Nb);
   if (!map) return NULL;
-  for (int s = 0; s < Mb * Nb; s++) gilbert_d2xy(&map[2 * s], &map[2 * s + 1], s, Mb, Nb);
+  const int Mc = Mb / m_step, Nc = Nb / n_step;
+  for (int c = 0; c < Mc * Nc; c++) {
+    int mc, nc;
+    gilbert_d2xy(&mc, &nc, c, Mc, Nc);
+    for (int ms = 0; ms < m_step; ms++)
+      for (int ns = 0; ns < n_step; ns++) {
+        const int s = (c * m_step + ms) * n_step + ns;
+        map[2 * s] = mc * m_step + ms;
+        map[2 * s + 1] = nc * n_step + ns;
+      }
+  }
   return map;
 }
 
@@ -163,23 +180,22 @@ void xf_sfc_pack_w(const float *w, float *wp, int64_t N, int64_t K, int bn, int 
 
 /* ---- per call ------------------------------------------------------------------------ */
 
-/* Plain-C stand-in for the micro-kernel: acc[bm][bn] += x block . w block over nk K blocks. */
-static void block_kernel(const float *xb, const float *wb, float *acc, int64_t nk,
-                         int bm, int bn, int bk, int V) {
+/* Plain-C stand-in for the micro-kernel: c[mv][nv] (row stride ldc) += x block . w block
+ * over nk K blocks; the blocks are padded, the output is not. */
+static void block_kernel(const float *xb, const float *wb, float *c, int64_t ldc, int mv, int nv,
+                         int64_t nk, int bm, int bn, int bk, int V) {
   for (int64_t r = 0; r < nk; r++, xb += (int64_t)bm * bk, wb += (int64_t)bk * bn)
-    for (int i = 0; i < bm; i++)
+    for (int i = 0; i < mv; i++)
       for (int t = 0; t < bk; t++) {
         const float a = xb[i * bk + t];
         const float *wr = wb + (int64_t)(t / V) * bn * V + t % V;
-        for (int j = 0; j < bn; j++) acc[i * bn + j] += a * wr[j * V];
+        for (int j = 0; j < nv; j++) c[i * ldc + j] += a * wr[j * V];
       }
 }
 
-/* xp: Mb*bm * Kb*bk floats; acc: bm*bn floats per thread of the team (omp_get_max_threads()).
- * Both are the caller's, allocated once and reused across calls. */
-void xf_sfc_linear(const float *x, const float *wp, float *y, float *xp, float *acc_all,
-                   const int *map, int64_t M, int64_t N, int64_t K, int bm, int bn, int bk, int V,
-                   int kbf) {
+/* xp: the caller's buffer of Mb*bm * Kb*bk floats, allocated once and reused across calls. */
+void xf_sfc_linear(const float *x, const float *wp, float *y, float *xp, const int *map,
+                   int64_t M, int64_t N, int64_t K, int bm, int bn, int bk, int V, int kbf) {
   const int64_t Mb = (M + bm - 1) / bm, Nb = (N + bn - 1) / bn, Kb = (K + bk - 1) / bk;
   #pragma omp parallel
   {
@@ -196,20 +212,18 @@ void xf_sfc_linear(const float *x, const float *wp, float *y, float *xp, float *
       }  /* implicit barrier: every tile below reads the whole packed x */
 
     /* Once per thread per call: an AMX engine loads its tile configuration here. */
-    float *acc = acc_all + (size_t)omp_get_thread_num() * bm * bn;
     for (int64_t k0 = 0; k0 < Kb; k0 += kbf) {
       const int64_t nk = Kb - k0 < kbf ? Kb - k0 : kbf;
       #pragma omp for schedule(static) nowait
       for (int64_t s = 0; s < Mb * Nb; s++) {
         const int64_t im = map[2 * s], in = map[2 * s + 1];
-        memset(acc, 0, sizeof(float) * (size_t)bm * bn);
+        const int mv = M - im * bm < bm ? (int)(M - im * bm) : bm;
+        const int nv = N - in * bn < bn ? (int)(N - in * bn) : bn;
+        float *c = y + im * bm * N + in * bn;
+        if (k0 == 0)  /* the first round starts the tile; later ones add to it */
+          for (int i = 0; i < mv; i++) memset(c + i * N, 0, sizeof(float) * (size_t)nv);
         block_kernel(xp + (im * Kb + k0) * (int64_t)bm * bk, wp + (in * Kb + k0) * (int64_t)bk * bn,
-                     acc, nk, bm, bn, bk, V);
-        for (int i = 0; i < bm && im * bm + i < M; i++)
-          for (int j = 0; j < bn && in * bn + j < N; j++) {
-            float *out = &y[(im * bm + i) * N + in * bn + j];
-            *out = (k0 == 0 ? 0.f : *out) + acc[i * bn + j];
-          }
+                     c, N, mv, nv, nk, bm, bn, bk, V);
       }
     }
     /* ... and releases the tiles here, after its last tile of this call. */
@@ -223,6 +237,7 @@ void xf_sfc_linear(const float *x, const float *wp, float *y, float *xp, float *
 int main(void) {
   const int64_t M = 67, N = 45, K = 70;
   const int bm = 16, bn = 8, bk = 8, kbf = 3;
+  const int steps[][2] = {{1, 1}, {1, 2}, {5, 3}};
   int bad = 0;
   float *x = malloc(sizeof(float) * M * K), *w = malloc(sizeof(float) * N * K);
   float *y = malloc(sizeof(float) * M * N);
@@ -230,24 +245,26 @@ int main(void) {
   for (int64_t i = 0; i < M * K; i++) x[i] = (float)rand() / RAND_MAX - 0.5f;
   for (int64_t i = 0; i < N * K; i++) w[i] = (float)rand() / RAND_MAX - 0.5f;
   const int Mb = (M + bm - 1) / bm, Nb = (N + bn - 1) / bn, Kb = (K + bk - 1) / bk;
-  int *map = xf_sfc_map(Mb, Nb), *seen = calloc((size_t)Mb * Nb, sizeof(int));
-  for (int s = 0; s < Mb * Nb; s++) seen[map[2 * s] * Nb + map[2 * s + 1]]++;
-  for (int s = 0; s < Mb * Nb; s++) bad += seen[s] != 1;  /* every tile exactly once */
-  for (int V = 1; V <= 4; V *= 2) {
-    float *wp = malloc(sizeof(float) * xf_sfc_w_floats(N, K, bn, bk));
-    float *xp = malloc(sizeof(float) * (size_t)Mb * bm * Kb * bk);
-    float *acc = malloc(sizeof(float) * (size_t)omp_get_max_threads() * bm * bn);
-    xf_sfc_pack_w(w, wp, N, K, bn, bk, V);
-    xf_sfc_linear(x, wp, y, xp, acc, map, M, N, K, bm, bn, bk, V, kbf);
-    for (int64_t m = 0; m < M; m++)
-      for (int64_t n = 0; n < N; n++) {
-        double ref = 0;
-        for (int64_t k = 0; k < K; k++) ref += (double)x[m * K + k] * w[n * K + k];
-        if (fabs(y[m * N + n] - ref) > 1e-4 * (1 + fabs(ref))) bad++;
-      }
-    free(wp);
-    free(xp);
-    free(acc);
+  float *xp = malloc(sizeof(float) * (size_t)Mb * bm * Kb * bk);
+  float *wp = malloc(sizeof(float) * xf_sfc_w_floats(N, K, bn, bk));
+  for (int st = 0; st < 3; st++) {
+    int *map = xf_sfc_map(Mb, Nb, steps[st][0], steps[st][1]);
+    int *seen = calloc((size_t)Mb * Nb, sizeof(int));
+    for (int s = 0; s < Mb * Nb; s++) seen[map[2 * s] * Nb + map[2 * s + 1]]++;
+    for (int s = 0; s < Mb * Nb; s++) bad += seen[s] != 1;  /* every tile exactly once */
+    for (int V = 1; V <= 4; V *= 2) {
+      xf_sfc_pack_w(w, wp, N, K, bn, bk, V);
+      for (int64_t i = 0; i < M * N; i++) y[i] = NAN;  /* the first round must overwrite */
+      xf_sfc_linear(x, wp, y, xp, map, M, N, K, bm, bn, bk, V, kbf);
+      for (int64_t m = 0; m < M; m++)
+        for (int64_t n = 0; n < N; n++) {
+          double ref = 0;
+          for (int64_t k = 0; k < K; k++) ref += (double)x[m * K + k] * w[n * K + k];
+          if (!(fabs(y[m * N + n] - ref) <= 1e-4 * (1 + fabs(ref)))) bad++;
+        }
+    }
+    free(map);
+    free(seen);
   }
   printf("%s (%d mismatches)\n", bad ? "FAIL" : "ok", bad);
   return bad != 0;

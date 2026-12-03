@@ -26,8 +26,8 @@ model can pay it once per step instead (`decode_single_region`, `spinning_pool`)
 - `examples/` -- code to read, adapt and test again; signatures are the examples', not a
   contract. `gemm_sfc_schedule.c`: a linear layer's schedule and layouts (weights repacked
   once at load, activations packed once per call into a reused buffer, output tiles along a
-  space-filling curve in rounds over K), with a plain-C inner kernel where the engine's own
-  goes and a self-test. `attention_decode_avx512f.c`: full-team decode attention with a
+  space-filling curve in rounds over K, each accumulated in place by the same thread), with a
+  plain-C inner kernel where the engine's own goes and a self-test. `attention_decode_avx512f.c`: full-team decode attention with a
   vector exp2 and split-K partials; it opens its own parallel region, which an engine with one
   region per forward (`decode_single_region`, `spinning_pool`) folds into its own. The
   engine's structure comes from the patterns: fused projections and epilogues

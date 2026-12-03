@@ -3884,7 +3884,9 @@ def test_copilot_backend_argv_and_answers(tmp_path):
     assert cp.auth_failed('{"type":"error","data":{"message":"HTTP 401 Unauthorized"}}')
     assert not cp.auth_failed('{"type":"result","exitCode":0,"usage":{"sessionDurationMs":403}}')
     assert not cp.auth_failed('{"type":"assistant.message","data":{"content":"I saw a 401"}}')
-    assert not cp.auth_failed('{"type":"tool.execution_complete","data":{"result":"HTTP 403 Forbidden"}}')
+    assert not cp.auth_failed(
+        '{"type":"tool.execution_complete","data":{"result":"HTTP 403 Forbidden"}}'
+    )
 
     schema = tmp_path / "schema.json"
     schema.write_text("{}")

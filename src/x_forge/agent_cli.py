@@ -310,8 +310,11 @@ class Copilot(Codex):
         failed = returncode != 0 or code != 0
         return (sessions[-1] if sessions else None), failed, f"exit {code}"
 
-    _AUTH = re.compile(r"\b40[13]\b|unauthori[sz]ed|not (logged|signed) in|copilot login"
-                       r"|no copilot (access|subscription)", re.I)
+    _AUTH = re.compile(
+        r"\b40[13]\b|unauthori[sz]ed|not (logged|signed) in|copilot login"
+        r"|no copilot (access|subscription)",
+        re.I,
+    )
 
     def auth_failed(self, line: str) -> bool:
         """A refusal: in a failed event's text, or in a line the CLI printed outside the JSON

@@ -113,12 +113,14 @@ patterns:
       (arch_prctl ARCH_REQ_XCOMP_PERM). Operands are laid out in the tile's packed format.
       The details that are easy to get wrong: request the permission once per process
       (`syscall(SYS_arch_prctl, 0x1023, 18)`, 18 being XTILEDATA) and check its result;
-      load a tile configuration (palette 1, rows and bytes per row of each tile) once per
-      thread, not per call; the A tile is row-major, 16 rows of up to 64 bytes (32 bf16 or 64
+      load a tile configuration (palette 1, rows and bytes per row of each tile) at the start
+      of each thread's region of tile work -- once per thread per call, not per tile or per
+      K step -- and release the tiles at its end (`_tile_release` clears the configuration,
+      so a later region configures again); the A tile is row-major, 16 rows of up to 64 bytes (32 bf16 or 64
       int8 along K); the B tile is VNNI-packed, each 4-byte column holding consecutive K
       values (2 bf16 or 4 int8) of one output column, so B is a transposed, pair- or
       quad-interleaved copy, made once (weights: at load) rather than per call; C is 16
-      rows of 16 fp32 or int32; release the tiles at the end of the thread's work.
+      rows of 16 fp32 or int32.
     rationale: |
       Whether the units are present, and whether the reference already uses them, decides
       whether a hand kernel can beat the reference: check the flags and the reference's

@@ -8,14 +8,16 @@
  *    (repack_weights_once_at_load): wp[Nb][Kb][bk/V][bn][V], V the dot instruction's pack
  *    factor along K (2 for bf16 pairs, 4 for int8 quads, 1 for fp32).
  *  - Activations are packed once per call, by all threads together, into a buffer the caller
- *    allocated once (amx_pack_once_shared, activation_arena_reuse): xp[Mb][Kb][bm][bk].
+ *    allocated once (amx_pack_once_shared, activation_arena_reuse): xp[Mb][Kb][bm][bk]; each
+ *    thread's accumulator tile is the caller's too. Nothing here allocates per call.
  *  - The M x N tile grid is ordered along a generalized Hilbert curve, computed once at load
  *    (space_filling_tile_order). K runs in rounds of kbf blocks; in every round a static
  *    schedule gives each thread the same contiguous run of the curve, so a thread's output
  *    tiles stay in its own cache across rounds and all threads read the same K slice of the
  *    operands, which the shared cache then holds once. The same owner every round is also why
  *    no barrier is needed between rounds.
- *  - Per-thread setup (an AMX tile configuration) goes once per thread, before the rounds.
+ *  - Per-thread setup (an AMX tile configuration) goes once per thread per call, before the
+ *    rounds, and its release after them -- not per tile or per K step.
  * The inner block kernel is plain C on purpose: an engine puts its AMX or AVX-512 micro-kernel
  * there, reading the same layouts. The source also stores each round's blocks contiguously
  * ("round-major") and splits K across groups of threads with a reduction when K dominates;
@@ -173,9 +175,11 @@ static void block_kernel(const float *xb, const float *wb, float *acc, int64_t n
       }
 }
 
-/* xp: the caller's buffer of Mb*bm * Kb*bk floats, allocated once and reused. */
-void xf_sfc_linear(const float *x, const float *wp, float *y, float *xp, const int *map,
-                   int64_t M, int64_t N, int64_t K, int bm, int bn, int bk, int V, int kbf) {
+/* xp: Mb*bm * Kb*bk floats; acc: bm*bn floats per thread of the team (omp_get_max_threads()).
+ * Both are the caller's, allocated once and reused across calls. */
+void xf_sfc_linear(const float *x, const float *wp, float *y, float *xp, float *acc_all,
+                   const int *map, int64_t M, int64_t N, int64_t K, int bm, int bn, int bk, int V,
+                   int kbf) {
   const int64_t Mb = (M + bm - 1) / bm, Nb = (N + bn - 1) / bn, Kb = (K + bk - 1) / bk;
   #pragma omp parallel
   {
@@ -191,8 +195,8 @@ void xf_sfc_linear(const float *x, const float *wp, float *y, float *xp, const i
           }
       }  /* implicit barrier: every tile below reads the whole packed x */
 
-    /* Once per thread: an AMX engine loads its tile configuration here. */
-    float *acc = (float *)malloc(sizeof(float) * (size_t)bm * bn);
+    /* Once per thread per call: an AMX engine loads its tile configuration here. */
+    float *acc = acc_all + (size_t)omp_get_thread_num() * bm * bn;
     for (int64_t k0 = 0; k0 < Kb; k0 += kbf) {
       const int64_t nk = Kb - k0 < kbf ? Kb - k0 : kbf;
       #pragma omp for schedule(static) nowait
@@ -208,7 +212,7 @@ void xf_sfc_linear(const float *x, const float *wp, float *y, float *xp, const i
           }
       }
     }
-    free(acc);
+    /* ... and releases the tiles here, after its last tile of this call. */
   }
 }
 
@@ -232,8 +236,9 @@ int main(void) {
   for (int V = 1; V <= 4; V *= 2) {
     float *wp = malloc(sizeof(float) * xf_sfc_w_floats(N, K, bn, bk));
     float *xp = malloc(sizeof(float) * (size_t)Mb * bm * Kb * bk);
+    float *acc = malloc(sizeof(float) * (size_t)omp_get_max_threads() * bm * bn);
     xf_sfc_pack_w(w, wp, N, K, bn, bk, V);
-    xf_sfc_linear(x, wp, y, xp, map, M, N, K, bm, bn, bk, V, kbf);
+    xf_sfc_linear(x, wp, y, xp, acc, map, M, N, K, bm, bn, bk, V, kbf);
     for (int64_t m = 0; m < M; m++)
       for (int64_t n = 0; n < N; n++) {
         double ref = 0;
@@ -242,6 +247,7 @@ int main(void) {
       }
     free(wp);
     free(xp);
+    free(acc);
   }
   printf("%s (%d mismatches)\n", bad ? "FAIL" : "ok", bad);
   return bad != 0;

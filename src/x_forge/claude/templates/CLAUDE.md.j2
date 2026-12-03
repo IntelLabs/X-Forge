@@ -148,7 +148,8 @@ reset-plus-forward benchmark. Never infer end-to-end speedup from trace timings.
 **CRITICAL — Single-{{ device | upper }} serialization**: There is only ONE {{ device | upper }}.
 NEVER dispatch multiple tool-runner agents in parallel if any runs `benchmark` or `profile`.
 These GPU workloads must execute strictly one at a time.
-Wait for each tool-runner and its command to finish before ending the session.
+Dispatch the tool-runner in the foreground, never in the background, and wait for its answer:
+this session ends when you end your turn, and a helper still running is lost with it.
 Do not leave a benchmark or diagnostic running in the background when returning a final answer.
 
 | Task | Command |

@@ -957,8 +957,10 @@ def _weight_dtypes(op) -> set[str]:
 
     spec = (op.framework_meta.get("named") or {}).get("gemm")
     labels = set()
-    for g in spec if isinstance(spec, list) else [spec] if isinstance(spec, dict) else []:
-        labels |= {g.get("weight"), *(g.get("weight_side") or [])} - {None}
+    for g in spec if isinstance(spec, list) else [spec]:
+        if isinstance(g, dict):  # as canonical's GEMM parser reads it: a list, else none
+            side = g.get("weight_side") if isinstance(g.get("weight_side"), list) else []
+            labels |= {g.get("weight"), *side} - {None}
     return {a.dtype for i, a in enumerate(op.args)
             if a is not None and a.dtype and (not labels or arg_label(op, i) in labels)}  # fmt: skip
 

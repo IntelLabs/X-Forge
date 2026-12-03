@@ -2006,6 +2006,25 @@ def test_kept_wide_is_judged_on_the_ops_weights_not_its_activations():
     assert not _precision_problems(run, named=True, ops=[body, head])  # int8 x, bf16 weights
 
 
+@pytest.mark.parametrize("gemm", [{"activation": "x", "weight": "w", "weight_side": 1},
+                                  [{"activation": "x", "weight": "w"}, 7], 7])  # fmt: skip
+def test_a_malformed_gemm_spec_on_a_kept_wide_op_is_not_a_crash(gemm):
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    head = CapturedOp(id="head", framework_op="head",
+                      args=[TensorArg([16, 8], "int8"), TensorArg([8, 8], "bfloat16")],
+                      framework_meta={"name_key": "head", "arg_names": ["x", "w"],
+                                      "named": {"gemm": gemm}})  # fmt: skip
+    body = CapturedOp(id="body", framework_op="body", args=[TensorArg([16, 8], "int8")],
+                      framework_meta={"name_key": "body"})  # fmt: skip
+    run = {"runtime": {"precision": "bf16", "quantization": "int8"},
+           "model_facts": {"weights_kept_wide": ["head"]},
+           "precision": {"compute": "bfloat16", "dtypes": {"bfloat16": 1.0}, "w_bytes": 1.5,
+                         "gemm_w_bytes": {"body": [1.0, 1.0], "head": [2.0, 1.0]}}}  # fmt: skip
+    _precision_problems(run, named=True, ops=[body, head])  # judged, never raised
+
+
 @pytest.mark.parametrize("kept, says", [
     (["norm"], "not a GEMM"),  # ran, but no captured weights: nothing to check it against
     (["nope"], "no such op ran"),

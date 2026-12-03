@@ -494,7 +494,9 @@ def capture(
         if got.get("fits") is False:
             print(f"capture: does not fit -- {got.get('reason', '')}", file=sys.stderr)
             return 3, python
-        if got.get("unsupported") == "precision":  # a format this device has no kernel for
+        # A format this device has no kernel for: the run stops -- unless the framework has no
+        # upstream (its engine is the patch agent's own code), where it is one more thing to add.
+        if got.get("unsupported") == "precision" and facts.get("upstream", True) is not False:
             print(f"capture: {a.framework} cannot run {got.get('what')} on this device -- "
                   f"{got.get('reason', '')}", file=sys.stderr)  # fmt: skip
             return 3, python

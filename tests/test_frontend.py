@@ -1609,6 +1609,31 @@ def test_run_stops_on_a_precision_the_device_has_no_kernel_for(tmp_path, monkeyp
     assert steps == ["capture"]
 
 
+def test_a_framework_without_upstream_patches_a_precision_it_lacks(tmp_path, monkeypatch):
+    """Its engine is the patch agent's own code: a compute format it lacks is added, not a stop."""
+    from x_forge.frontend import cli
+
+    answers = iter([{"unsupported": "precision", "what": "bfloat16", "reason": "fp32 only"},
+                    {"notes": "a bf16 path"}, {"launcher": "launcher/run.sh"}])  # fmt: skip
+    steps, checks = [], []
+
+    def agent(step, template, ctx, cwd, answer, python, turns):
+        steps.append(step)
+        if step == "patch":
+            cwd.mkdir(parents=True, exist_ok=True)
+            (cwd / "patch.json").write_text('{"python": "/patched/python"}')
+        return next(answers)
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    monkeypatch.setattr(cli, "_tool", lambda py, *argv, **env: (argv[0] == "patch"
+                        and checks.append(argv)) or 0)  # fmt: skip
+    a = SimpleNamespace(model="m", framework="native", workload="text", batch=1, input_len=4,
+                        output_len=2, precision="bfloat16")  # fmt: skip
+    assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")[0] == 0
+    assert steps == ["capture", "patch", "capture"]
+    assert checks and "--precision" in checks[0] and "bfloat16" in checks[0]
+
+
 @pytest.mark.parametrize("refusals,recapture,code,captures", [
     (0, 0, 0, []), (1, 0, 0, [["no weight"]]), (2, 0, 1, [["no weight"]]),
     (1, 3, 3, [["no weight"]]), (1, -9, 1, [["no weight"]])])  # fmt: skip

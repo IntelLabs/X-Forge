@@ -88,3 +88,32 @@ def test_a_session_is_unfinished_until_max_trials_or_a_plateau(tmp_path):
         mgr.record_result("k", tid, correctness="pass", speedup=speedup, baseline_us=10.0,
                           triton_us=10.0 / speedup, source="measured")  # fmt: skip
     assert mgr.progress("k") == (3, 2)
+
+
+def test_a_plateau_of_one_branch_does_not_end_the_search(tmp_path):
+    from x_forge.config import Config
+    from x_forge.core.trial_manager import TrialManager
+    from x_forge.engines.agent_engine import AgentEngine
+
+    config = Config()
+    config.trial.trials_dir, config.trial.max_trials = str(tmp_path / "trials"), 20
+    mgr = TrialManager(tmp_path / "trials")
+    (tmp_path / "base.py").write_text("base\n")
+    mgr.init("k", str(tmp_path / "base.py"))
+
+    def trial(i, speedup, parent):
+        (tmp_path / f"t{i}.py").write_text(f"trial {i}\n")
+        tid = mgr.save_trial("k", str(tmp_path / f"t{i}.py"), parent=parent)
+        mgr.record_result("k", tid, correctness="pass", speedup=speedup, baseline_us=10.0,
+                          triton_us=10.0 / speedup, source="measured")  # fmt: skip
+
+    trial(0, 2.0, None)
+    trial(1, 1.5, "t0")  # schedule, NT stores, schedule: all on the best trial's branch
+    trial(2, 1.4, "t1")
+    trial(3, 1.3, "t0")
+    assert mgr.stale_off_best_branch("k") == 0
+    reason = AgentEngine(config)._unfinished(tmp_path, "k")
+    assert reason and "one branch" in reason
+    trial(4, 1.2, None)  # a different approach that also lost
+    assert mgr.stale_off_best_branch("k") == 1
+    assert AgentEngine(config)._unfinished(tmp_path, "k") is None

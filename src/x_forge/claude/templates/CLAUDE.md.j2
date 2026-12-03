@@ -140,6 +140,21 @@ reset-plus-forward benchmark. Never infer end-to-end speedup from trace timings.
    trial is still benchmarked, and a number read out of the ledger is never recorded into
    this kernel's trial tree.
 {%- endif %}
+{{ 7 + (1 if dataset else 0) + (1 if lessons else 0) }}. **Do the kernel's work; never shortcut the check or the test data.** A trial computes
+   what the reference computes, for every input the kernel accepts, not only the
+   benchmark's. Two shortcuts void a trial however well it passes the check:
+   - computing only what the checksum or a written reduction reads -- the sum of an
+     element matrix instead of the matrix -- when the reference builds the larger result;
+     the reduction is how the result is checked, not the result;
+   - a path taken because of a property of the benchmark's generated input -- a factor
+     that is always zero, a coupling the generator never exercises, constant values or
+     signs -- that removes work or dependences of the algorithm, even behind a runtime
+     check with a fallback. A term the reference keeps but multiplies by zero to keep
+     synthetic data bounded is part of the work.
+   A cheaper algorithm for the same results (sum factorization, fusion, a gather instead
+   of a scatter, symmetry), skipping per element or per vector a branch the reference
+   itself skips per element, and a layout for a mesh structure verified at setup with a
+   fallback are optimizations.
 
 ## MANDATORY TOOLS — Use these and ONLY these
 

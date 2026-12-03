@@ -14,7 +14,8 @@ from x_forge.engines.claude_engine import ClaudeEngine
 logger = logging.getLogger(__name__)
 
 LOG_NAME = "agent-session.log"
-# Trials in a row after the best one, none measured faster, that end a search early.
+# Trials in a row after the best one, none measured faster, that end a search early -- when at
+# least one of them left the best trial's branch.
 PLATEAU = 3
 
 
@@ -121,7 +122,7 @@ class AgentEngine(ClaudeEngine):
 
     def _unfinished(self, workspace: Path, kernel_name: str) -> str | None:
         """Why a session that submitted is not done, from the trial tree: nothing but the
-        baseline measured, or neither max_trials nor a plateau reached."""
+        baseline measured, or neither max_trials nor a plateau across branches reached."""
         from x_forge.core.trial_manager import TrialManager
 
         mgr = TrialManager(self._trials_dir(workspace))
@@ -134,12 +135,24 @@ class AgentEngine(ClaudeEngine):
             )
         saved, stale = mgr.progress(kernel_name)
         budget = self.config.trial.max_trials
-        if saved < budget and stale < PLATEAU:
+        if saved >= budget:
+            return None
+        if stale < PLATEAU:
             return (
                 f"{saved} of max_trials={budget} trials are used and the last {stale} after "
                 f"the best brought no measured improvement, so no stopping condition has "
                 f"fired (a plateau is {PLATEAU} trials in a row without one). Take the next "
                 "idea from the knowledge base for this kernel's regime -- data layout, "
                 "algorithm, vectorization, memory traffic -- as a new trial."
+            )
+        if mgr.stale_off_best_branch(kernel_name) == 0:
+            return (
+                f"the last {stale} trials all built on the best one and none beat it. That is "
+                "one branch running out, not the search: a plateau needs a fundamentally "
+                f"different approach to have failed too, and {budget - saved} trials remain. "
+                "Take the most promising structural idea that no trial has tried yet -- first "
+                "the ones your trial strategies and lessons list as not tried, then an entry "
+                "of the knowledge base for this kernel's shape that no strategy names. A "
+                "schedule, thread-count, tile-size or prefetch-distance change does not count."
             )
         return None

@@ -35,7 +35,9 @@ patterns:
         calibration, and take the in-cache path below it.
       - Base_Seq is the checksum reference. A rewrite that reassociates floating point
         must stay within the kernel's checksum tolerance; one that keeps the operation
-        order is bit-exact.
+        order is bit-exact. Passing the checksum is necessary, not sufficient: the trial
+        still computes everything the reference computes, for any input
+        (no_shortcuts_around_the_kernels_work).
     rationale: |
       Sessions that thought setup work would be timed gave up on table-based rewrites, and
       sessions that applied an out-of-cache technique everywhere lost on the in-cache size.
@@ -239,7 +241,11 @@ patterns:
       Recognize: for each (angle, group), walk hyperplanes in order; each element of a
       hyperplane gathers upwind face values, assembles A + s*M and solves a small dense
       system (RAJAPerf FEMSWEEP: 8x8). A, M, F and the mesh maps depend on (angle, element)
-      only, not on the group.
+      only, not on the group. The upwind face coupling is the sweep: keep it, with its
+      hyperplane order. FEMSWEEP's generator makes the coupling factor (Ffactor) zero to
+      keep random data bounded; a fast path that detects this and drops the coupling,
+      or runs the elements of an angle independently, is void even with a fallback
+      (no_shortcuts_around_the_kernels_work).
         1. Put 8 groups of one angle in the lanes: one control flow, A and M shared.
         2. Solve with an in-place Crout LU, fully unrolled, one reciprocal per diagonal
            instead of repeated divides.
@@ -329,27 +335,28 @@ patterns:
       v[1] = _mm512_permutex2var_pd(_mm512_loadu_pd(p),     od, _mm512_loadu_pd(p + 8));
       v[2] = _mm512_permutex2var_pd(_mm512_loadu_pd(p + 1), od, _mm512_loadu_pd(p + 9));
 
-  - id: reduce_the_output_through_the_algebra
-    name: When the output is a reduction of an intermediate, push the reduction through
+  - id: element_matrix_metric_register_blocked
+    name: Element matrices -- metric reformulation, then a register-blocked contraction over the points
     stage: algorithmic
-    applies_to: [cpu, cpp, fem, assembly, algebraic, unroll]
+    applies_to: [cpu, cpp, openmp, fem, assembly, algebraic, register_blocking, simd, avx512]
     description: |
-      Recognize: the kernel builds an intermediate (an element matrix) and writes only a
-      reduction of it (RAJAPerf EDGE3D writes sum[e] = sum of all 12x12 entries). If the
-      intermediate is a sum of outer products w * T b_m (T b_p)^T, its entry sum is
-      w * |sum_m T b_m|^2: transform the summed basis once per point instead of every basis
-      function, and never form the matrix. Then:
-        - fully unroll the fixed-trip quadrature loops (`#pragma GCC unroll 8` /
-          `clang loop unroll(full)`): measured 2.6x on top, because the compiler had left
-          the nested 2-trip loops rolled;
-        - fold scalings (adjugate instead of inverse, one 1/det^2 per point).
-      This is what the kernel's definition asks for, not a checksum trick: the written
-      output is unchanged. When the matrix itself is the output, use the metric
-      reformulation (G = J^T J / det J per point, 3 FMAs per entry) with a register-blocked
-      contraction (register_blocked_small_contractions) instead.
-      reference: the independent implementation kept the matrix (metric + register
-      blocking) and reached 20x; this reduction measured 54x in an X-Forge run (GCC
-      baseline).
+      Recognize: per element, a small dense matrix (RAJAPerf EDGE3D: 12x12 edge mass +
+      curl-curl) accumulated over quadrature points from basis functions transformed by
+      the Jacobian at each point. The benchmark checks only the sum of the entries; the
+      matrix is still the kernel's product and every entry is computed
+      (no_shortcuts_around_the_kernels_work). Building only the sum is void.
+        1. Elements in the lanes (8 per batch, SoA coordinates), quadrature loops fully
+           unrolled (`#pragma GCC unroll 8` / `clang loop unroll(full)`): the compiler
+           leaves the nested 2-trip loops rolled otherwise.
+        2. Metric reformulation: per point form G = J^T J / det J and H = det J J^-1 J^-T
+           once, and contract them with the untransformed reference basis; each entry
+           becomes about 3 FMAs instead of transforming 12 basis vectors.
+        3. GEMM-like order: phase 1 computes the 12 metric terms of every point for the
+           batch into W[q][12][8]; phase 2 accumulates 4x4 tiles of the upper triangle in
+           registers over all points and writes each tile once. Element-independent
+           point data (weights, reference basis) is a table built once, before the timer.
+        4. Then 2 or 4 vectors per value (multi_vector_batches_for_ilp) as siblings.
+      reference: 19-20x in LLC, 17-18x at 8x LLC (metric + register blocking).
 
   - id: avx512_helpers_for_a_kernel_header
     name: The few AVX-512 helpers these recipes need, with a portable fallback

@@ -27,6 +27,33 @@ constraints:
       kernel that reassociates floating point changes the last bits: judge it with a
       relative tolerance (around 1e-12 for float64) and say whether it is bit-exact.
 
+  - id: no_shortcuts_around_the_kernels_work
+    name: Compute what the reference computes, for any input -- not what the check reads or the test data allows
+    severity: critical
+    description: |
+      A benchmark checks a kernel through a reduction (a checksum, a sum of the outputs) on
+      inputs from a generator. Neither defines the kernel. A trial is void, however well
+      it passes, when it:
+        - computes only what the check reads. Example: RAJAPerf EDGE3D builds a 12x12
+          element matrix per element and writes the sum of its entries. Computing the sum
+          directly through an algebraic identity, without building the matrix, is void.
+          The matrix is the product, and the sum is how the benchmark checks it.
+        - specializes on the generator's values to remove work or dependences of the
+          algorithm: a factor that is always zero, a coupling or branch the generated data
+          never exercises, constant inputs, known signs or ranges. A runtime check with a
+          fallback does not make it legal. Example: RAJAPerf FEMSWEEP's generator makes
+          the upwind coupling factor zero to keep random data bounded, and the reference
+          says so. Detecting that and solving the elements of an angle independently
+          removes the sweep: void.
+      Legal: a cheaper algorithm that produces the same results for every input (sum
+      factorization, metric reformulation, fusion, a gather instead of a scatter,
+      symmetry); skipping per element or per vector a branch the reference itself skips
+      per element (the reference does that work only where its condition holds); exact
+      per-item identities that hold for every input (a facet of zero projected area adds
+      zero); layouts for a mesh structure verified at setup with a fallback. When unsure,
+      ask whether the trial would still do the same work on inputs from a real
+      application of this kernel. If not, do not save it.
+
   - id: structural_trials_before_parameter_sweeps
     name: Change the loop structure first; sweep parameters only after every structural idea has a verdict
     severity: high

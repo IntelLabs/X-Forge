@@ -532,6 +532,26 @@ class TrialManager:
         after = [i for i in ids if best is None or i > int(best["id"][1:])]
         return len(ids), len(after)
 
+    def stale_off_best_branch(self, kernel_name: str) -> int:
+        """How many trials saved after the best measured one do not descend from it: a
+        plateau of one branch is variations of the best, not a search that ran out."""
+        state = self._load_state(kernel_name)
+        best = self.best_measured(kernel_name)
+        if best is None:
+            return 0
+        trials, best_id = state["trials"], best["id"]
+
+        def descends(tid: str | None) -> bool:
+            seen = set()
+            while tid is not None and tid not in seen:
+                if tid == best_id:
+                    return True
+                seen.add(tid)
+                tid = trials.get(tid, {}).get("parent")
+            return False
+
+        return sum(1 for tid in trials if int(tid[1:]) > int(best_id[1:]) and not descends(tid))
+
     def get_baseline_us(self, kernel_name: str) -> list[float] | None:
         """Return cached baseline time(s) or None."""
         state = self._load_state(kernel_name)

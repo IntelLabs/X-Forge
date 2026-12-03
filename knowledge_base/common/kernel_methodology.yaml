@@ -27,6 +27,29 @@ constraints:
       kernel that reassociates floating point changes the last bits: judge it with a
       relative tolerance (around 1e-12 for float64) and say whether it is bit-exact.
 
+  - id: structural_trials_before_parameter_sweeps
+    name: Change the loop structure first; sweep parameters only after every structural idea has a verdict
+    severity: high
+    description: |
+      A parameter-only trial changes a number and nothing else: thread count, schedule or
+      chunk size, simdlen, tile or chunk length, prefetch distance, unroll factor. In a run
+      over ten RAJAPerf kernels more than a third of the trials were of this kind. None
+      moved a kernel's weighted score by more than about 10%, and three non-improving ones
+      in a row ended the session with a plateau. Meanwhile the ideas each session listed as
+      "not tried" (a gather instead of atomics, items in SIMD lanes, skipping an untaken
+      branch, splitting work shared across outputs, teams of threads for the last round)
+      are the ones an independent implementation used for 2-30x (see
+      cpp/cpu/hpc_loop_kernel_recipes.yaml for them as code).
+        - Take the next trial from a structural entry that matches the kernel's shape and
+          has no measured verdict yet (algorithm, layout, lanes, atomics, traffic). Sweep a
+          parameter only after that, and at most twice per kernel.
+        - "It needs a large rewrite" is not a verdict. For these kernel classes the large
+          rewrite is the trial: a new loop nest, staging buffers and a fallback path for
+          when the structural assumption does not hold.
+        - Do not stop early on a first win: a 1.1-2x first trial on a kernel whose class
+          has a structural recipe still leaves that recipe to try, and a kernel without an
+          intrinsics trial (stage4_intrinsics_trial_for_every_kernel) is not finished.
+
 patterns:
   - id: staged_kernel_workflow
     name: Measure, classify, algorithm, layout, instructions -- in that order
@@ -51,6 +74,53 @@ patterns:
       order of magnitude because it restores parallelism.
     pattern_before: "Start with intrinsics or tile sizes on a kernel nobody has classified."
     pattern_after: "Classify from measured counters, then try layout and algorithm, then instructions; record each stage's verdict."
+
+  - id: stage4_intrinsics_trial_for_every_kernel
+    name: After layout and algorithm, every kernel gets an intrinsics trial -- memory-bound ones too
+    stage: device_specific
+    applies_to: [cpu, simd, intrinsics, avx512, avx2, sve, neon, fma, streaming, hpc]
+    description: |
+      Once stages 2 and 3 have a verdict, write the kernel's hot body with the target ISA's
+      intrinsics (on the host's widest ISA from the calibration flags), as its own trial
+      next to the compiler-vectorized one, and keep the plain lane-loop code as the
+      fallback. Check each item below and either measure it or state why it does not apply
+      ("no data-dependent branch", "output fits in the LLC at every size"):
+        a. One thin wrapper in the kernel's header (simd_wrapper_header_with_fallback).
+        b. Force FMA: write the FMAs and rearrange formulas into FMA chains (prescale so
+           `w*x*x + acc` is `fma(w*x, x, acc)`). Keep accumulators and stage temporaries
+           in registers (arrays of vector type, fully unrolled fixed-trip loops, under 32
+           zmm), so no intermediate goes through L1. Replace gathers/scatters by contiguous
+           loads plus in-register transposes (simd_in_register_transpose). Put the batch
+           body in a `noinline` function with an aligned frame. Check the assembly: full-width
+           registers, FMAs, no spills, no unexpected gathers.
+        c. Register-blocked contractions (register_blocked_small_contractions).
+        d. NV vectors per value for ILP when dependency chains leave units idle
+           (multi_vector_batches_for_ilp).
+        e. Streaming stores, combined with cache blocking where re-reads exist
+           (simd_streaming_stores, cache_blocking_for_grids).
+        f. Skip rarely taken branches per vector with a mask test
+           (skip_rare_branch_work_under_a_mask).
+        g. Run the intrinsics path under an emulator if the build host lacks the ISA
+           (simd_emulation_off_target).
+        h. Contiguous loads and permutes on structured index tables
+           (structured_index_tables_contiguous_loads).
+      What to try first, by class:
+        | kernel class                                         | first          |
+        |------------------------------------------------------|----------------|
+        | compute bound, dense contractions                    | b, c, d        |
+        | element-wise / streaming with data-dependent branches| f, then e      |
+        | streaming, write-only output above the LLC           | e              |
+        | stencil or gather over a structured grid             | blocking + e   |
+        | gather/scatter through a structured index table      | h              |
+    rationale: |
+      In a 10-kernel RAJAPerf run, no session wrote intrinsics, apart from prefetch and
+      stream stores. The independent implementation's lead on ENERGY (an untaken branch
+      the compiler executed on every element) and on MASSVEC3DPA (sum-factorization
+      temporaries kept in registers instead of L1 lane buffers) came from this stage.
+      Intrinsics add little on top of code the compiler already vectorizes well: measure,
+      and keep the faster of the two.
+    pattern_before: "Compiler-vectorized lane loops, declared done because the kernel 'is memory bound'."
+    pattern_after: "An AVX-512 (or SVE/AVX2) trial of the same structure with explicit FMAs, transposes, masks and stream stores, measured against the lane-loop trial; each of a-h has a verdict."
 
   - id: classify_compute_memory_latency_cache
     name: Classify the kernel from measured bytes and FLOPs, not nominal ones

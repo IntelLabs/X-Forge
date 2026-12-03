@@ -18,7 +18,7 @@ def test_the_hpc_knowledge_loads_with_every_stage_known(dsl, device):
     kb = load_knowledge_base(KB, dsl=dsl, device_type=device)
     hpc_files = {"kernel_methodology.yaml", "data_layout_simd.yaml", "hpc_kernel_classes.yaml",
                  "simd_isa.yaml", "fortran_patterns.yaml", "omp_offload_patterns.yaml",
-                 "hpc_patterns.yaml"}  # fmt: skip
+                 "hpc_patterns.yaml", "hpc_loop_kernel_recipes.yaml"}  # fmt: skip
     assert not [s for s in kb.skipped if s["file"] in hpc_files]
     names = {p.name for p in _collect_yaml_files(KB, dsl, device)}
     assert {"kernel_methodology.yaml", "data_layout_simd.yaml"} <= names

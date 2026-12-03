@@ -1,0 +1,387 @@
+# Concrete C++/OpenMP recipes for HPC loop kernels on a CPU (finite elements, structured
+# grids, sweeps, geometry), one per kernel shape. Each entry says how to recognize the
+# shape in the reference code, what the rewrite is, and a code skeleton to start from.
+# The general rules behind them are in common/kernel_methodology.yaml and
+# common/data_layout_simd.yaml; this file is what those rules looked like when applied.
+#
+# Source: an independent optimization of the RAJAPerf Apps kernels (libxsmm/RAJAPerf,
+# branch `vectorized`, emr_priority/TUNINGS.md), measured on a 64-core Xeon 8592+ (one
+# socket, 320 MiB LLC), clang 21 `-O3 -march=sapphirerapids -mprefer-vector-width=512
+# -ffast-math`. "reference:" lines give its speedup over the unmodified OpenMP variant built
+# with those flags, at the suite's default size (in LLC) and at ~8x the LLC. They are
+# targets measured by someone else, not predictions for this run: if a trial ends far below
+# one, a recipe step was skipped, not the kernel's limit reached.
+
+patterns:
+  - id: rajaperf_trial_harness_facts
+    name: What a RAJAPerf trial may change, and where untimed setup can go
+    stage: discovery
+    applies_to: [cpu, cpp, rajaperf, openmp, harness]
+    description: |
+      - A trial holds only `src/apps/<KERNEL>-OMP.cpp` and `src/apps/<KERNEL>*.hpp`. Shared
+        helpers (SIMD wrappers, barriers, tables) go into `<KERNEL>.hpp` (or a new
+        `<KERNEL>_SIMD.hpp`, which the glob admits), not into a suite-wide header.
+      - In `runOpenMPVariant`, everything before `startTimer()` is outside the timed
+        region. That is where a trial verifies structural assumptions (an index list that
+        is really a box, a connectivity table with a regular form) and builds compact
+        tables (face tables, offsets). Build them once per call before the rep loop, check
+        the assumption, and keep the reference path for when it does not hold.
+      - The timed variant is `Base_OpenMP` with the `default` tuning: put the optimized
+        code there (the other variants and the Seq reference stay untouched).
+      - Both sizes are scored (the suite's default, which is cache resident, and one far
+        above the LLC), and neither may get slower. A technique that only pays off out of
+        cache (streaming stores, cache blocking, software prefetch) is gated on the size
+        inside the trial: compare the bytes the loop touches with the LLC size from the
+        calibration, and take the in-cache path below it.
+      - Base_Seq is the checksum reference. A rewrite that reassociates floating point
+        must stay within the kernel's checksum tolerance; one that keeps the operation
+        order is bit-exact.
+    rationale: |
+      Sessions that thought setup work would be timed gave up on table-based rewrites, and
+      sessions that applied an out-of-cache technique everywhere lost on the in-cache size.
+
+  - id: scatter_to_node_gather_on_a_structured_box
+    name: Zone-to-node scatter with atomics -> each node gathers from its 8 zones
+    stage: algorithmic
+    applies_to: [cpu, cpp, openmp, atomics, scatter, gather, structured_mesh, stencil]
+    description: |
+      Recognize: a loop over a zone list adds `c * vol[z]` to the 8 corner nodes of zone z
+      at fixed offsets (`z`, `z+1`, `z+jp`, `z+jp+1`, `z+kp`, ...), with `#pragma omp
+      atomic` (e.g. RAJAPerf NODAL_ACCUMULATION_3D). Partitioning the zones and keeping
+      atomics only at partition borders (tried: 2.7x out of cache, nothing in cache) leaves
+      most of the gain behind.
+      Rewrite:
+        1. Before the timer, check the zone list is the full box of real zones (sorted,
+           count = (imax-imin)*(jmax-jmin)*(kmax-kmin), each entry the expected offset).
+           If not, run the reference.
+        2. Loop over nodes instead: parallel over node rows (j, k), `omp simd` over i. Node
+           n gathers from the zones n, n-1, n-jp, n-jp-1, n-kp, ... that exist (predicates
+           on the box bounds). No atomics, no write conflicts, unit stride.
+        3. Out of cache, block it: work units are (64 node rows in j) x (a slab of
+           k-planes), about one unit per thread, each walking its planes in order so the
+           vol rows of plane k-1 are still in L2.
+      reference: 29x (in LLC), 8.4x unblocked and about 11x blocked (8x LLC).
+    pattern_after: |
+      // zone (i,j,k) has the index of its lowest node: zones of node n are n-{0,1}-{0,jp}-{0,kp}
+      #pragma omp parallel for
+      for (Index_type r = 0; r < nj * nk; ++r) {
+        const Index_type j = jmin + r % nj, k = kmin + r / nj;
+        const bool jlo = j > jmin, jhi = j < jmax, klo = k > kmin, khi = k < kmax;
+        double* xr = x + k*kp + j*jp;
+        const double *v00 = vol + k*kp + j*jp, *v10 = v00 - jp, *v01 = v00 - kp, *v11 = v00 - jp - kp;
+        #pragma omp simd
+        for (Index_type i = imin; i <= imax; ++i) {
+          const bool ilo = i > imin, ihi = i < imax;
+          double s = 0.0;
+          s += (ihi && jhi && khi) ? 0.125 * v00[i]   : 0.0;
+          s += (ilo && jhi && khi) ? 0.125 * v00[i-1] : 0.0;
+          s += (ihi && jlo && khi) ? 0.125 * v10[i]   : 0.0;
+          s += (ilo && jlo && khi) ? 0.125 * v10[i-1] : 0.0;
+          s += (ihi && jhi && klo) ? 0.125 * v01[i]   : 0.0;
+          s += (ilo && jhi && klo) ? 0.125 * v01[i-1] : 0.0;
+          s += (ihi && jlo && klo) ? 0.125 * v11[i]   : 0.0;
+          s += (ilo && jlo && klo) ? 0.125 * v11[i-1] : 0.0;
+          xr[i] += s;
+        }
+      }
+    rationale: |
+      An atomic per update serializes threads on shared lines and stops vectorization; the
+      gather has none, and every node is written once.
+
+  - id: fused_elementwise_skip_the_untaken_branch
+    name: Fuse the element-wise loops, then skip the branch the data never takes
+    stage: memory_access
+    applies_to: [cpu, cpp, openmp, simd, avx512, fusion, branches, streaming]
+    description: |
+      Recognize: several element-wise loops over one index range, passing values through
+      arrays, with an expensive branch (a divide, square roots, several extra input arrays)
+      on a sign test (e.g. RAJAPerf ENERGY, `if (delvc[i] > 0) q = 0 else q = sqrt(...)`).
+        1. Fuse all loops into one pass that keeps every intermediate in registers, in the
+           reference's operation order (bit-exact). Tile sizes of a chunked fusion
+           (128..1024) measured within noise of each other: do not spend trials on them.
+        2. Count, once and outside the timer, how often each branch is taken on the
+           benchmark's data. The compiler's vectorized loop if-converts a branch: it loads
+           all of the branch's arrays and runs its divide and sqrt for every element, even
+           when no element needs them (ENERGY: 13 arrays instead of 7).
+        3. Portable skip: for each tile of ~256 elements compute `any = OR(!(c[i] > 0))`;
+           if none, run a branch-free loop that never touches the branch's arrays,
+           else the full fused loop. Both vectorize.
+        4. AVX-512: 8 lanes at a time, `m = _mm512_cmp_pd_mask(c, 0, _CMP_NGT_UQ)` (the
+           NaN semantics of `!(c > 0)`), enter the branch only `if (m)`, with
+           `_mm512_maskz_loadu_pd(m, p)` loads; merge with `_mm512_mask_mov_pd`.
+        5. Out of cache only: write the outputs with streaming stores (see
+           plane_strips_with_streaming_stores).
+      Test the skipped branch separately: the benchmark's data never takes it, so its
+      checksum cannot catch a bug there. Use inputs with mixed signs per vector and a tail.
+      reference: about 4.9x in LLC and out of it, with the branch skip; fusion alone gave
+      1.4x in LLC and 2.8x out of cache.
+    pattern_after: |
+      for (Index_type t = 0; t < n; t += 256) {        // inside the parallel for over tiles
+        const Index_type te = std::min(t + 256, n);
+        int any = 0;
+        for (Index_type i = t; i < te; ++i) any |= !(delvc[i] > 0.0);
+        if (!any) {
+          #pragma omp simd
+          for (Index_type i = t; i < te; ++i) { /* fused bodies with the branch's terms = 0 */ }
+        } else {
+          #pragma omp simd
+          for (Index_type i = t; i < te; ++i) { /* full fused bodies */ }
+        }
+      }
+
+  - id: plane_strips_with_streaming_stores
+    name: 3D grid kernels out of cache -- per-thread plane strips plus streaming stores, together
+    stage: memory_access
+    applies_to: [cpu, cpp, openmp, stencil, grid, blocking, streaming, avx512]
+    description: |
+      Recognize: an element-wise loop over a 3D grid that reads neighbours at fixed offsets
+      (i+1, i+jp, i+kp: e.g. the 8 corners of a hex in RAJAPerf VOL3D), parallel over the
+      flat index. Out of cache the plane k+1 a point reads is evicted before the thread gets
+      to plane k+1 itself (a reuse distance of a whole plane per array), so it is read twice
+      from DRAM, and the output costs a read-for-ownership.
+        - Strips: thread s owns the same offset range [s*chunk, (s+1)*chunk) of every plane
+          (chunk a multiple of 8 doubles) and walks the planes in order; the reuse distance
+          drops to one strip, which stays in L2. `schedule(static, 1)` over nthreads strips.
+        - Streaming stores: compute each strip run into an aligned 256-double L1 tile and
+          copy whole 64-byte-aligned tiles with `_mm512_stream_pd`; scalar head and tail;
+          `_mm_sfence()` at the end of each thread's work.
+        - Only one of the two leaves the other's excess traffic: blocking alone and
+          streaming stores alone were each measured, and only the combination reached the
+          other implementation's bandwidth. Above the LLC only: in cache, streaming stores
+          and tile blocking were slower (0.6-0.8x), so gate them on the size.
+      If the baseline build did not vectorize the loop (24 pointers that may alias), adding
+      `#pragma omp simd` is the first win in cache; it does nothing out of cache.
+      reference: 1.0x in LLC (already vectorized there), 1.8x at 8x LLC (strips + NT).
+    pattern_after: |
+      const Index_type chunk = 8 * (((kp + nt - 1) / nt + 7) / 8);
+      #pragma omp parallel for schedule(static, 1)
+      for (Index_type s = 0; s < nt; ++s) {
+        const Index_type lo = s * chunk, hi = std::min(lo + chunk, kp);
+        for (Index_type k = kfirst; k <= klast && lo < hi; ++k) {
+          const Index_type b = std::max(k*kp + lo, ibegin), e = std::min(k*kp + hi, iend);
+          if (b < e) body_range_nt(b, e);   // scalar to the first 64B line, then 256-entry tiles streamed
+        }
+        _mm_sfence();
+      }
+
+  - id: fem_elements_in_simd_lanes
+    name: Partial assembly (sum factorization per element) -- 8 elements in the lanes, not one
+    stage: memory_access
+    applies_to: [cpu, cpp, openmp, simd, avx512, fem, sum_factorization, batching]
+    description: |
+      Recognize: per element e, a chain of small contractions over D1D=3..4 / Q1D=4..5
+      points (`for dz,dy,qx: s = sum_dx X[dz][dy][dx]*B[qx][dx]`), then a pointwise multiply
+      by D[q][e] and the transposed contractions back (RAJAPerf DIFFUSION3DPA, MASS3DPA,
+      MASSVEC3DPA). The inner loops have trip counts 3-5: `omp simd` on them, restrict,
+      hoisting and alignment were all measured near parity; forcing a full unroll of the
+      plain-C stage nests made it 3x slower.
+        1. Batch VL = 8 elements (one 512-bit vector of doubles; 4 and 16 were measured
+           slower). A lane -> element map `le[l]`, tail lanes repeating the last element.
+        2. Every stage buffer gets the lane as the innermost index (`s_X[dz][dy][dx][VL]`)
+           and every stage is a loop over the small indices around a lane loop
+           `#pragma omp simd for (l < VL)`; B and G are broadcast scalars.
+        3. Write back only lanes l < nel.
+        4. Then, as a separate trial, the AVX-512 version: the stage temporaries as `__m512d` arrays the compiler
+           keeps in registers (fully unrolled: here unrolling helps, because every value is
+           a register), FMAs written out, X/D/Y moved between the element-major layout and
+           the lanes with 8x8 in-register transposes (see avx512_helpers_for_a_kernel_header)
+           instead of strided loads, and the next batch's D, X, Y prefetched. Out of cache
+           add streaming stores of the batch's contiguous output block (`nt`).
+      reference: DIFFUSION3DPA 2.3x in LLC (plain-C lane loops, faster there than the
+      intrinsics) and 1.5x out of it (transposes + prefetch); MASSVEC3DPA 3.1x in LLC
+      (intrinsics, temporaries in registers) and 2.1x out of it (with NT + prefetch).
+    pattern_after: |
+      #pragma omp parallel for
+      for (Index_type e0 = 0; e0 < NE; e0 += 8) {
+        const Index_type nel = std::min<Index_type>(8, NE - e0);
+        Index_type le[8];
+        for (int l = 0; l < 8; ++l) le[l] = e0 + std::min<Index_type>(l, nel - 1);
+        alignas(64) double sX[D1][D1][D1][8], t1[D1][D1][Q1][8];   // ... one buffer per stage
+        for (int dz = 0; dz < D1; ++dz) for (int dy = 0; dy < D1; ++dy) for (int dx = 0; dx < D1; ++dx) {
+          #pragma omp simd
+          for (int l = 0; l < 8; ++l) sX[dz][dy][dx][l] = X(dx, dy, dz, le[l]);
+        }
+        for (int dz = 0; dz < D1; ++dz) for (int dy = 0; dy < D1; ++dy) for (int qx = 0; qx < Q1; ++qx) {
+          #pragma omp simd
+          for (int l = 0; l < 8; ++l) {
+            double u = 0.0;
+            for (int dx = 0; dx < D1; ++dx) u += sX[dz][dy][dx][l] * B[qx][dx];
+            t1[dz][dy][qx][l] = u;
+          }
+        }
+        // ... remaining stages alike; final stage writes Y(dx,dy,dz,le[l]) for l < nel
+      }
+
+  - id: element_matrix_sumfact_blocks_and_sequential_streams
+    name: Element-matrix assembly -- sum factorization into contiguous blocks, one write stream per thread
+    stage: algorithmic
+    applies_to: [cpu, cpp, openmp, fem, sum_factorization, assembly, streaming, avx512]
+    description: |
+      Recognize: a full element matrix M[e][i1][i2][i3][j1][j2][j3] = sum_q B..B D[q][e]
+      (RAJAPerf MASS3DEA): output-write bound out of cache, compute bound in cache.
+        1. Sum factorization (contract k3, then k2, then k1, with BB[k][i][j] = B(k,i)B(k,j)
+           precomputed): far fewer FLOPs.
+        2. Lanes = 8 elements; produce one contiguous block of 64 entries (fixed j-block) at
+           a time with its accumulators in registers.
+        3. At the default size there are few elements per thread: parallelize over
+           (element batch, j-block), not over elements only.
+        4. Out of cache, streaming stores -- but not one stream per lane: lanes are
+           elements, so streaming each lane's row makes 8 interleaved write streams per
+           thread. Stage the batch's output in a 64 KB buffer and stream each element's
+           contiguous slice in one go. In cache, plain stores (streaming is 4x slower there).
+      reference: 4.1x at the tiny default size, 38x at 0.25x LLC, 12-14x at 8x LLC.
+
+  - id: sweep_lanes_teams_and_face_table
+    name: Transport sweeps -- groups in the lanes, a team of threads per sweep, a face table
+    stage: algorithmic
+    applies_to: [cpu, cpp, openmp, sweep, simd, load_balance, barrier, prefetch]
+    description: |
+      Recognize: for each (angle, group), walk hyperplanes in order; each element of a
+      hyperplane gathers upwind face values, assembles A + s*M and solves a small dense
+      system (RAJAPerf FEMSWEEP: 8x8). A, M, F and the mesh maps depend on (angle, element)
+      only, not on the group.
+        1. Put 8 groups of one angle in the lanes: one control flow, A and M shared.
+        2. Solve with an in-place Crout LU, fully unrolled, one reciprocal per diagonal
+           instead of repeated divides.
+        3. Load balance: with T = angles x group batches tasks on N threads, the last round
+           leaves threads idle (144 tasks on 64 threads). Run the full rounds with one
+           thread per task, and the remaining tasks with teams of 2-8 threads per task that
+           split each hyperplane's elements and meet at a spin barrier per hyperplane.
+           Use a sense-reversing barrier (below); a barrier that persists across
+           repetitions starts each repetition from its current sense, not from 0.
+        4. Elements are scattered in memory: prefetch the element 2 steps ahead in the
+           sweep order (A, M, B, X).
+        5. Before the timer, replace the dependent index chain elem_to_faces -> F_g2l ->
+           idx1/idx2 by a 16-byte-per-face table (interior face and side, upwind element,
+           local source and destination dofs); verify it fits, else use the chain.
+      Thread count and schedule changes on the one-thread-per-task version measured
+      within noise; the team split is what fills the last round.
+      reference: 8.4x in LLC, 11.5x at 8x LLC.
+    pattern_after: |
+      struct alignas(64) TeamBarrier {
+        std::atomic<int> count{0}, sense{0};
+        void wait(int n, int& local) {
+          local ^= 1;
+          if (count.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
+            count.store(0, std::memory_order_relaxed);
+            sense.store(local, std::memory_order_release);
+          } else {
+            while (sense.load(std::memory_order_acquire) != local) __builtin_ia32_pause();
+          }
+        }
+      };
+      // thread slot: team = slot / ts, rank = slot % ts; local = bar[team].sense.load() per rep
+      for (t = team; t < ntasks; t += nteams)
+        for (hp : hyperplanes) {
+          for (k = rank; k < nehp; k += ts) element(k);
+          if (ts > 1) bar[team].wait(ts, local);
+        }
+
+  - id: clip_once_by_shared_planes_then_simd_across_items
+    name: Geometric clipping -- split once by the shared planes, then items in lanes with a scalar fallback
+    stage: algorithmic
+    applies_to: [cpu, cpp, openmp, geometry, clipping, simd, avx512, branches]
+    description: |
+      Recognize: each donor cell (e.g. a hex as 24 triangular facets) is intersected with
+      each of several target boxes it overlaps, every facet clipped against six planes per
+      target (RAJAPerf INTSC_HEXRECT: 8 records per donor, its 2x2x2 targets). Hoisting the
+      vertex transforms and changing the schedule gave 1.1-1.2x; "SIMD needs a large
+      rewrite" was the reason the rest was not tried -- that rewrite is the gain.
+        1. Share work across outputs: process each donor once against its 2x2x2 block.
+           Split every facet once by the shared x, y and z planes (one intersection vertex
+           shared by both halves) so each piece belongs to exactly one target; pass a facet
+           through uncopied when it lies on one side. Clip into ping-pong buffers that keep
+           only the kept side. 2.3-3x on its own.
+        2. SIMD across donors: 8 neighbouring donors, one per lane, on one shared control
+           path. Every decision (which side of a plane each vertex lies on, bounding tests)
+           becomes a lane mask; continue only when the mask is all-true or all-false. On a
+           mixed mask, abandon the smallest unit -- that one facet -- and recompute it lane
+           by lane with the scalar code of step 1. Accumulate per-facet sums that are added
+           only when the facet completes, so no partial SIMD result is counted twice.
+           Neighbouring cells of a regular mesh nearly always agree; measure the fallback
+           rate.
+      reference: 7.6x in LLC, 11x at 8x LLC (step 1 alone: 2.7x / 3.0x).
+
+  - id: structured_dof_rows_without_gathers
+    name: Element-to-dof scatter on a structured mesh -- rows of elements, contiguous loads and permutes
+    stage: memory_access
+    applies_to: [cpu, cpp, openmp, avx512, scatter, gather, atomics, structured_mesh, fem]
+    description: |
+      Recognize: X is gathered and Y scattered (with atomics) through ElemToDoF, on a mesh
+      whose elements are a structured box (RAJAPerf MASS3DPA_ATOMIC, quadratic elements:
+      3 dofs per direction, neighbours share one).
+        1. Remove the atomics: whole x-rows of elements per thread, rows coloured (4
+           colours in (y, z)) so rows of one colour share no dofs.
+        2. Before the timer, verify ElemToDoF has the structured form and compute offsets
+           instead of reading the table (a large part of the out-of-cache gain).
+        3. 8 consecutive elements of a row in the lanes: their nodes along x are 17
+           contiguous dofs per (y, z) node row. Load them with two plain loads and
+           even/odd `_mm512_permutex2var_pd`; add back with a lane shift (`valignq`) that
+           sums the node shared by neighbouring lanes, then plain read-modify-write stores:
+           no gather, no scatter, no conflict.
+        4. Prefetch the next block's X and Y node rows and D.
+      reference: about 6.7x in LLC, 2.5x at 8x LLC.
+    pattern_after: |
+      // lane k of v[dx] = p[2k + dx] for 8 consecutive quadratic elements along x
+      const __m512i ev = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+      const __m512i od = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+      v[0] = _mm512_permutex2var_pd(_mm512_loadu_pd(p),     ev, _mm512_loadu_pd(p + 8));
+      v[1] = _mm512_permutex2var_pd(_mm512_loadu_pd(p),     od, _mm512_loadu_pd(p + 8));
+      v[2] = _mm512_permutex2var_pd(_mm512_loadu_pd(p + 1), od, _mm512_loadu_pd(p + 9));
+
+  - id: reduce_the_output_through_the_algebra
+    name: When the output is a reduction of an intermediate, push the reduction through
+    stage: algorithmic
+    applies_to: [cpu, cpp, fem, assembly, algebraic, unroll]
+    description: |
+      Recognize: the kernel builds an intermediate (an element matrix) and writes only a
+      reduction of it (RAJAPerf EDGE3D writes sum[e] = sum of all 12x12 entries). If the
+      intermediate is a sum of outer products w * T b_m (T b_p)^T, its entry sum is
+      w * |sum_m T b_m|^2: transform the summed basis once per point instead of every basis
+      function, and never form the matrix. Then:
+        - fully unroll the fixed-trip quadrature loops (`#pragma GCC unroll 8` /
+          `clang loop unroll(full)`): measured 2.6x on top, because the compiler had left
+          the nested 2-trip loops rolled;
+        - fold scalings (adjugate instead of inverse, one 1/det^2 per point).
+      This is what the kernel's definition asks for, not a checksum trick: the written
+      output is unchanged. When the matrix itself is the output, use the metric
+      reformulation (G = J^T J / det J per point, 3 FMAs per entry) with a register-blocked
+      contraction (register_blocked_small_contractions) instead.
+      reference: the independent implementation kept the matrix (metric + register
+      blocking) and reached 20x; this reduction measured 54x in an X-Forge run (GCC
+      baseline).
+
+  - id: avx512_helpers_for_a_kernel_header
+    name: The few AVX-512 helpers these recipes need, with a portable fallback
+    stage: device_specific
+    applies_to: [cpu, cpp, avx512, intrinsics, transpose, streaming]
+    description: |
+      Put them in `<KERNEL>.hpp` behind `#if defined(__AVX512F__) && defined(__AVX512DQ__)`,
+      with the plain-C lane-loop path in the `#else`. With GCC use `#pragma GCC unroll N`
+      (the `clang loop` pragmas are ignored). Large batch bodies go into a `noinline`
+      function with an `alignas(64)` local kept alive by `asm volatile("" :: "r"(ptr))`, so
+      zmm spills in OpenMP outlined regions are aligned.
+    pattern_after: |
+      #include <immintrin.h>
+      using vd = __m512d;
+      inline __mmask8 lane_mask(long n) { return n >= 8 ? 0xFF : (__mmask8)((1u << n) - 1u); }
+      inline void transpose8(vd (&r)[8]) {               // r[i][j] -> r[j][i]
+        vd t[8], u[8];
+        for (int i = 0; i < 4; ++i) { t[2*i] = _mm512_unpacklo_pd(r[2*i], r[2*i+1]);
+                                      t[2*i+1] = _mm512_unpackhi_pd(r[2*i], r[2*i+1]); }
+        u[0] = _mm512_shuffle_f64x2(t[0], t[2], 0x88); u[1] = _mm512_shuffle_f64x2(t[0], t[2], 0xDD);
+        u[2] = _mm512_shuffle_f64x2(t[1], t[3], 0x88); u[3] = _mm512_shuffle_f64x2(t[1], t[3], 0xDD);
+        u[4] = _mm512_shuffle_f64x2(t[4], t[6], 0x88); u[5] = _mm512_shuffle_f64x2(t[4], t[6], 0xDD);
+        u[6] = _mm512_shuffle_f64x2(t[5], t[7], 0x88); u[7] = _mm512_shuffle_f64x2(t[5], t[7], 0xDD);
+        r[0] = _mm512_shuffle_f64x2(u[0], u[4], 0x88); r[4] = _mm512_shuffle_f64x2(u[0], u[4], 0xDD);
+        r[2] = _mm512_shuffle_f64x2(u[1], u[5], 0x88); r[6] = _mm512_shuffle_f64x2(u[1], u[5], 0xDD);
+        r[1] = _mm512_shuffle_f64x2(u[2], u[6], 0x88); r[5] = _mm512_shuffle_f64x2(u[2], u[6], 0xDD);
+        r[3] = _mm512_shuffle_f64x2(u[3], u[7], 0x88); r[7] = _mm512_shuffle_f64x2(u[3], u[7], 0xDD);
+      }
+      // dst, src 64B aligned, n a multiple of 8; call _mm_sfence() once per thread afterwards
+      inline void stream_copy(double* __restrict dst, const double* __restrict src, long n) {
+        for (long k = 0; k < n; k += 8) _mm512_stream_pd(dst + k, _mm512_load_pd(src + k));
+      }
+    rationale: |
+      8 contiguous rows of one element each, transposed in registers, replace 8-way
+      gathers; the same transpose back replaces scatters.

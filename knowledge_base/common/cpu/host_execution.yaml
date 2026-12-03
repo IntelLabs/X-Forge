@@ -72,6 +72,9 @@ patterns:
       per hardware thread, as sibling trials.
     prerequisites:
       - Read `thread_env` in the placement: a variable set by the launcher applies to both arms.
+      - The structural trials have a verdict first (structural_trials_before_parameter_sweeps). A
+        team size is a fix for a team that cannot be kept busy. It does not replace
+        removing atomics or putting items in lanes.
 
   - id: parallel_region_overhead
     name: A parallel region has a fixed cost; small work pays it every call

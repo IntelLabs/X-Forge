@@ -39,6 +39,12 @@ patterns:
       - NVHPC: `-O3 -tp=native`.
       - `-ffast-math` (`-fp-model fast` on Intel) allows reassociation and reciprocal
         approximations: a trial that adds it says so, and is judged by the spec's tolerance.
+      - Prefer an LLVM-based compiler when one is installed: Intel icx/icpx first, then
+        clang, with GCC as the fallback. A harness that owns the build (RAJAPerf's
+        bench.py) names its compiler and flags in the `TIMER:` line. The libxsmm/RAJAPerf
+        reference numbers were measured with clang `-O3 -march=sapphirerapids
+        -mprefer-vector-width=512 -ffast-math`. A GCC build without `-ffast-math` ran
+        VOL3D's baseline about 3x slower.
     rationale: |
       The default target of a compiler is a baseline ISA (SSE2, Armv8.0 NEON); the same
       loop can differ several times in throughput between vector widths. Name the target a

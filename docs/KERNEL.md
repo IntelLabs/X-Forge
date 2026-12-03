@@ -295,6 +295,13 @@ knowledge_base/
     examples/index.yaml   reference kernels and the stages they show
 ```
 
+`common/` holds the device-independent workflow for any kernel, AI or HPC
+(`kernel_methodology.yaml`: measure, classify, algorithm before layout before
+instructions), the data layout that makes lanes contiguous on a CPU's SIMD units and
+coalesced on a GPU's sub-groups (`data_layout_simd.yaml`), and HPC kernel classes
+(`hpc_kernel_classes.yaml`: stencils, SpMV, particles, reductions, solver updates, FFTs);
+`common/cpu/simd_isa.yaml` the ISA-specific part for AVX2, AVX-512, NEON and SVE.
+
 Each stage sees only its own patterns, constraints and examples. The file format is in
 [DSL.md](DSL.md#step-7-knowledge-base).
 

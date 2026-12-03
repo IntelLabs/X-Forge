@@ -1,0 +1,73 @@
+# Fortran kernels on the host (compiled source called from C, C++ or Python through
+# bind(c)). The SIMD and layout rules are in common/; these are Fortran's own.
+
+constraints:
+  - id: fortran_c_interface
+    name: Entry points are bind(c) with C types; arrays are column-major
+    severity: critical
+    description: |
+      Every entry point called from another language is `bind(c, name="...")`, its scalars
+      `value`, its
+      arrays explicit-shape dummies of `iso_c_binding` kinds (`real(c_double)`,
+      `real(c_float)`, `integer(c_int64_t)`). A row-major array of shape [n, m] (C, torch) is
+      `a(m, n)` in Fortran: the first index is the contiguous one. Pass contiguous arrays
+      only, and keep them alive across the call.
+
+patterns:
+  - id: fortran_first_index_innermost
+    name: Make the first index the innermost loop
+    stage: memory_access
+    applies_to: [cpu, fortran, layout, vectorization]
+    description: |
+      Fortran arrays are column-major: `a(i, j)` and `a(i+1, j)` are adjacent. The innermost
+      loop runs over the first index; array syntax and `do concurrent` follow the same
+      order. A loop nest written C-style (last index innermost) is strided and neither
+      vectorizes nor prefetches well.
+    pattern_before: "do i = 1, n; do j = 1, m; a(i, j) = b(i, j) * s; end do; end do"
+    pattern_after: "do j = 1, m; do i = 1, n; a(i, j) = b(i, j) * s; end do; end do"
+
+  - id: fortran_no_array_temporaries
+    name: Avoid hidden array temporaries and copy-in/copy-out
+    stage: memory_access
+    applies_to: [cpu, fortran, temporaries, contiguous]
+    description: |
+      Passing a non-contiguous section (`a(1, :)`) or an assumed-shape array to an
+      explicit-shape dummy makes the compiler copy it into a temporary on every call, and
+      array expressions with overlapping operands can allocate one too. Keep dummies
+      contiguous (`contiguous` attribute on assumed-shape dummies), pass whole columns, and
+      check the compiler's warnings: GCC `-Warray-temporaries`, Intel `-check arg_temp_created`
+      (run time), `-qopt-report` for the allocation.
+    rationale: |
+      A temporary per call is a hidden allocation plus a full extra pass over memory.
+
+  - id: fortran_simd_and_threads
+    name: OpenMP SIMD and threads in Fortran
+    stage: device_specific
+    applies_to: [cpu, fortran, openmp, simd, threads]
+    description: |
+      `!$omp parallel do` over the outer loop, `!$omp simd` (with `reduction(+:s)`,
+      `aligned`, `simdlen`) on the inner one, or `!$omp parallel do simd` for a single loop;
+      `do concurrent` states independence but its parallelization depends on the compiler
+      (`-ftree-parallelize-loops` in GCC, `-fopenmp` mapping in ifx, `-stdpar` in NVHPC).
+      Pure elemental functions called in the loop vectorize when they inline. Fortran
+      dummies do not alias by the language rules, so no `restrict` is needed -- unless
+      `pointer` or `target` arguments are involved.
+      Flags: gfortran/flang `-O3 -march=native -fopenmp` (Arm `-mcpu=native`), ifx
+      `-O3 -xHost -qopenmp`, nvfortran `-O3 -tp=native -mp`; reports `-fopt-info-vec-all`,
+      `-qopt-report=3`, `-Minfo=vect`.
+    rationale: |
+      `-ffast-math`/`-Ofast` and `-fno-protect-parens` let the compiler reassociate across
+      parentheses that Fortran otherwise honours: judge such a trial by the tolerance and
+      name the flag in its strategy.
+
+  - id: fortran_library_calls
+    name: Use BLAS/LAPACK for dense linear algebra; matmul and dot_product are not tuned
+    stage: algorithmic
+    applies_to: [cpu, fortran, blas, lapack, matmul]
+    description: |
+      The intrinsic `matmul` is a reference implementation in most compilers unless told
+      otherwise (`-fexternal-blas` in gfortran; Intel's `-qopt-matmul` where the compiler
+      supports it). For anything beyond
+      small fixed sizes call `dgemm`/`dgemv` from a tuned BLAS (oneMKL, OpenBLAS, BLIS,
+      ArmPL) at link time. For small fixed-size matrices,
+      explicit loops with known trip counts let the compiler unroll and vectorize them.

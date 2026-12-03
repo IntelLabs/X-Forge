@@ -1,0 +1,110 @@
+# Kernel classes common in HPC codes and mini-apps, with what usually limits them and what
+# usually helps. Each is a hypothesis to measure, never a setting to apply.
+
+patterns:
+  - id: stencil_structured_grid
+    name: Stencils -- minimal traffic first, then blocking and streaming stores together
+    stage: memory_access
+    applies_to: [cpu, xpu, cuda, stencil, grid, jacobi, cfd, hpc]
+    description: |
+      A stencil reads each point once and writes it once in its minimal traffic (bytes =
+      (inputs + outputs) * points * element size). Measure real traffic against that. Above
+      it: neighbouring rows or planes are re-read -- tile in-plane, stream planes innermost
+      (cache_blocking_for_grids), or on a GPU stage a tile with its halo in shared local
+      memory and keep the streamed dimension in registers. Write-allocate on the output
+      adds one read per write: remove it with streaming stores when the grid exceeds the LLC.
+      Several sweeps over the same grid (Jacobi iterations, Runge-Kutta stages) can be fused
+      in time (temporal blocking, wavefront) when the dependence allows.
+    rationale: |
+      Stencils are memory bound at realistic sizes: the gain is in bytes moved, and the
+      bound is the triad bandwidth times the minimal traffic, not the FLOPs.
+    pattern_before: "for k: for j: for i: out[k][j][i] = c0*in[k][j][i] + c1*(in[k][j][i±1] + in[k][j±1][i] + in[k±1][j][i])"
+    pattern_after: "for jj, ii tiles: for k: for j in tile: for i in tile (unit stride, vectorized): out[...] = ...   # plane k±1 still in L2"
+
+  - id: sparse_matrix_vector
+    name: SpMV -- choose the format for the lanes, compress the indices
+    stage: memory_access
+    applies_to: [cpu, xpu, cuda, spmv, sparse, csr, sell, cg, hpc]
+    description: |
+      CSR SpMV reads each nonzero's value and column index once and x through the indices:
+      bound by bandwidth over (8 + 4) bytes per nonzero plus the x and y traffic. On SIMD and
+      GPU lanes, short and uneven rows leave lanes idle: SELL-C-sigma (rows sorted in windows
+      of sigma, packed in chunks of C = lane count, padded) or ELL for regular rows gives
+      unit-stride lanes across rows. Use 32-bit column indices (or 16-bit deltas within a
+      block) to cut index bytes; reorder rows/columns (RCM) for x locality; fuse SpMV with the
+      dot product or axpy that follows in a solver. Several right-hand sides at once (SpMM)
+      reuse each matrix byte.
+    rationale: |
+      The matrix bytes dominate: every byte saved in the format is time saved; vectorizing
+      CSR within one short row saves little.
+    prerequisites:
+      - The format conversion happens at setup, outside the timed call, and the matrix the
+        reference builds is the one converted.
+
+  - id: dense_small_contractions_fem
+    name: Element-wise dense work (FE assembly, small matrices) -- sum factorization and batching
+    stage: algorithmic
+    applies_to: [cpu, xpu, cuda, fem, assembly, small_matrices, tensor_product, hpc]
+    description: |
+      Per-element operator application or matrix assembly over quadrature points is compute
+      bound once batched: use sum factorization for tensor-product bases, the metric
+      reformulation for shared Jacobian factors, batching across elements in the lanes
+      (batch_independent_items_across_lanes) and register-blocked contractions
+      (register_blocked_small_contractions). Exploit symmetry of element matrices; prefer a
+      matrix-free operator over assembling when the solver only needs products.
+
+  - id: particles_neighbor_lists
+    name: Particles and N-body -- SoA, neighbour lists, cutoff branches under masks
+    stage: memory_access
+    applies_to: [cpu, xpu, cuda, md, nbody, particles, neighbor_list, hpc]
+    description: |
+      Store positions and forces as SoA (or blocks of VL), sort particles spatially (cell
+      lists, a space-filling curve) so neighbours are near in memory, and build neighbour
+      lists with a skin so they are rebuilt every few steps, not every step. Process each
+      particle's neighbours in lanes; the cutoff test is a mask, and the rare branches
+      (exclusions, special pairs) are skipped per vector (skip_rare_branch_work_under_a_mask).
+      Newton's third law halves the pairs but turns force accumulation into a scatter: on
+      many-core CPUs and GPUs the full list (each pair twice, no scatter) is often faster.
+    rationale: |
+      Trajectories diverge with any change in summation order: judge by short-horizon
+      outputs at a norm tolerance and conserved quantities, not by bitwise positions.
+
+  - id: reductions_accuracy_and_determinism
+    name: Reductions -- parallel and vectorized, with the accuracy float64 promised
+    stage: algorithmic
+    applies_to: [cpu, xpu, cuda, reduction, dot, norm, determinism, hpc]
+    description: |
+      A dot product or norm vectorizes with several independent accumulators (one per lane
+      and per unrolled step), combined at the end; on a GPU, a sub-group reduction then a
+      work-group one, then one value per work-group combined once. A tree or pairwise order
+      is also more accurate than a serial sum. When the reference sums serially, every
+      parallel order changes the last bits: judge it by a relative norm or element-wise
+      relative error, not bit equality.
+      Where the application needs bit-reproducible sums across thread counts, keep a fixed
+      blocking (reduce in fixed-size blocks, combine in a fixed order) rather than relying
+      on the runtime's reduction order.
+
+  - id: blas1_solver_fusion
+    name: Solver vector updates -- fuse axpy, dot and norms into one pass
+    stage: fusion
+    applies_to: [cpu, xpu, cuda, cg, krylov, blas1, axpy, dot, hpc]
+    description: |
+      An iteration of CG or BiCGStab runs several vector operations over the same vectors
+      (axpy, xpay, dot, norm), each one pass over memory. Fuse those whose dependences allow
+      it into one pass (update x and r and accumulate r.r together); pipelined or
+      communication-avoiding variants reorder the recurrences to allow more fusion, at a
+      cost in numerical stability that the spec's tolerance must judge.
+    rationale: |
+      Each BLAS1 operation is pure bandwidth: fusing k passes into one divides their traffic
+      by up to k.
+
+  - id: fft_use_the_library
+    name: FFTs -- call a tuned library, batch the transforms, plan once
+    stage: algorithmic
+    applies_to: [cpu, xpu, cuda, fft, library, hpc]
+    description: |
+      A hand-written FFT rarely beats FFTW, oneMKL, cuFFT or the vendor's equivalent. The
+      gains are in the call: plan once at setup (not per call), batch many transforms in one
+      call, choose in-place or out-of-place and the data layout the library prefers, and use
+      real-to-complex transforms for real data. Fuse the pointwise work before and after the
+      transform into the neighbouring kernels.

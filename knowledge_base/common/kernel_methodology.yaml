@@ -1,0 +1,177 @@
+# How to work on any kernel, whatever its language and device: measure, classify, then
+# change the algorithm before the layout and the layout before the instructions.
+# Distilled from the HPC kernel workflow of libxsmm/RAJAPerf (SKILL.md, branch vectorized),
+# generalized from AVX-512/AVX2 to every SIMD ISA and to GPUs. ISA details:
+# common/cpu/simd_isa.yaml; layout and lanes: common/data_layout_simd.yaml.
+
+constraints:
+  # No stage keyword in the id: it applies to every stage.
+  - id: precision_policy_strict_narrows_nothing
+    name: The declared precision is part of the kernel -- no dtype is narrowed
+    severity: critical
+    description: |
+      A kernel whose inputs are float64 or complex128 computes, accumulates, stores and
+      returns in them. A float64 kernel rewritten in float32 is a different kernel, however
+      fast. Mixed precision (iterative refinement, a low-precision preconditioner) is a
+      change of algorithm only the task can allow, with a tolerance that judges the final
+      result.
+
+  - id: sensitive_correctness_checks
+    name: A check that cannot fail proves nothing
+    severity: critical
+    description: |
+      Constant inputs, regular meshes and checksums hide indexing bugs: a permutation of the
+      output keeps its sum. Compare element-wise (or by a relative L2 norm) on random
+      inputs, with geometry perturbed where the kernel has one, at sizes that leave a tail
+      (N mod vector width != 0), and with every data-dependent branch taken both ways. A
+      kernel that reassociates floating point changes the last bits: judge it with a
+      relative tolerance (around 1e-12 for float64) and say whether it is bit-exact.
+
+patterns:
+  - id: staged_kernel_workflow
+    name: Measure, classify, algorithm, layout, instructions -- in that order
+    stage: analysis
+    applies_to: [cpu, xpu, cuda, hpc, methodology]
+    description: |
+      Work in stages, each more complex and less portable than the one before, measuring
+      after every stage against an untouched, runnable reference:
+        0. Baseline and a correctness check sensitive enough to fail.
+        1. Classify the kernel: compute, memory, latency or cache bound (see below).
+        2. Data layout for the vector lanes; remove serialization (atomics, critical sections).
+        3. A better algorithm: same result, less work or fewer passes over memory.
+        4. Instructions: FMA, register blocking, in-register transposes, masked branch
+           skipping, streaming stores, combined traffic reductions.
+      Every stage is evaluated for every kernel and either applied or ruled out by a
+      measurement, never by a rule of thumb: skipping stage 4 because a kernel "is memory
+      bound" or "already vectorizes" is the most common way to leave a large gain behind.
+    rationale: |
+      The largest wins usually come from stages 2 and 3; intrinsics on code the compiler
+      already vectorizes add a modest gain, except in register-heavy dense contractions and
+      kernels with data-dependent branches. Removing atomics or serialization can give an
+      order of magnitude because it restores parallelism.
+    pattern_before: "Start with intrinsics or tile sizes on a kernel nobody has classified."
+    pattern_after: "Classify from measured counters, then try layout and algorithm, then instructions; record each stage's verdict."
+
+  - id: classify_compute_memory_latency_cache
+    name: Classify the kernel from measured bytes and FLOPs, not nominal ones
+    stage: analysis
+    applies_to: [cpu, xpu, cuda, roofline, hpc, profiling]
+    description: |
+      Collect before changing code:
+        - achieved GB/s (the spec's `bytes` / time) against the *measured* peak (the
+          calibration's `triad_gbs` / `bandwidth_gbs`); at or above ~80% means memory bound;
+        - real DRAM traffic from memory-controller counters (run 3x and 1x the repetitions
+          and take the difference over the extra repetitions): far above the nominal bytes
+          means re-reads (blocking helps), near zero means cache resident;
+        - achieved FLOP/s against the measured peak of the dtype, and hardware FLOPs from the
+          PMU (a nominal/hardware ratio above 1 means the nominal model overstates the work);
+        - the vector share of the hardware FLOPs (low: the code did not vectorize);
+        - working set against the last-level cache, at 3-4 sizes spanning it (a speedup that
+          collapses once the data leaves the cache is the memory-bound signature);
+        - thread or work-group scaling, and the instruction mix per item.
+      Classes: memory bound at peak (move fewer bytes), memory bound below peak (fix the
+      access pattern), compute bound (less work, then SIMD and FMA), latency/IPC bound
+      (batch independent problems across lanes, unroll fixed trip counts), load imbalanced,
+      cache resident (say so: DRAM-oriented tricks like streaming stores hurt here).
+    rationale: |
+      Every later choice depends on the class, and the class depends on real traffic, not
+      the traffic the algorithm needs: if-conversion, write-allocate and re-read planes move
+      bytes the formula does not count.
+    pattern_before: "GB/s above DRAM peak, reported as a bandwidth win."
+    pattern_after: "The working set fits the LLC: the kernel is cache resident; say so and size the variants on both sides of the LLC."
+
+  - id: numbers_above_peak_are_suspect
+    name: A rate above peak is a reformulation or a bug until a counter says otherwise
+    stage: analysis
+    applies_to: [cpu, xpu, cuda, roofline, hpc]
+    description: |
+      The spec's `flop` and `bytes` describe the reference algorithm. A reformulated kernel
+      (sum factorization, symmetry, a hoisted table) reports GFLOP/s or GB/s above hardware
+      peak because it does less work than the formula counts. Report the speedup, and use
+      hardware counters (real FLOP per cycle against the theoretical maximum) for efficiency.
+      When a number exceeds peak, verify before believing it: random inputs, a mutation test
+      (swap two indices on purpose and watch the check fail), hardware FLOP counts.
+    pattern_before: "3.2x above DRAM peak: an excellent kernel."
+    pattern_after: "Above peak: confirm with a mutation test and hardware counters, then report speedup, not GB/s."
+
+  - id: algorithm_before_intrinsics
+    name: Less work first -- the same result by a cheaper algorithm
+    stage: algorithmic
+    applies_to: [cpu, xpu, cuda, hpc, fem, stencil, assembly]
+    description: |
+      Before writing vector code, look for an algorithm that does less work or fewer passes:
+        - loop fusion: a chain of element-wise loops over one range through temporaries
+          becomes one pass, temporaries in registers (keep the operation order for bit-exactness);
+        - sum factorization: a tensor-product sum evaluated naively, contracted one dimension
+          at a time, O(p^(2d) q^d) to about O(p^(d+1) q^d);
+        - algebraic/metric reformulation: transform a shared factor (e.g. G = J^T J / det J)
+          once per point and contract with the untransformed basis;
+        - share work across outputs: split once by shared planes instead of per target;
+        - gather instead of scatter: loop over outputs, read inputs through an inverse map;
+        - symmetry: compute half; batch many tiny identical solves across lanes;
+        - GEMM-like reordering of small matrix assembly (coefficients for all q first, then a
+          register-tiled contraction over q).
+      Write the new algorithm in plain code first and measure it: that separates the
+      algorithmic gain from the instruction-level gain, and the algorithm usually carries most of it.
+    rationale: |
+      For compute-bound kernels the algorithm usually beats everything else. Keep the
+      reference algorithm runnable: the trial is compared against it, never replaces it.
+    pattern_before: "for q: for p: for m: M[p][m] += f(q,p,m)   # every entry loaded and stored once per q"
+    pattern_after: "for q: W[q] = coeffs(q)   # then for each output tile: acc = 0; for q: acc += W[q] * B; store once"
+
+  - id: hoist_invariant_work_into_setup
+    name: Build a compact table once for what never changes between sweeps
+    stage: algorithmic
+    applies_to: [cpu, xpu, cuda, hpc, mesh, sweep, gather]
+    description: |
+      For every value a kernel computes per item, list the indices it depends on. Work that
+      depends only on the mesh or the data structures -- chains of dependent index loads
+      (connectivity -> local numbering -> global index), orientation flags, static geometric
+      factors -- recomputed for every angle, group, time step or repetition can be computed
+      once at setup into a small table the kernel reads.
+        - Size it first: one entry per invariant entity, well under 1% of the footprint,
+          ideally cache resident; pack it (narrow integers, local indices, flags in spare bits,
+          a record size that divides the cache line).
+        - Keep it safe: the builder checks the assumptions the compact form needs and the
+          kernel falls back to the original derivation otherwise.
+        - Account for it: built outside the timed region, its bytes reported, the tuning named.
+    rationale: |
+      An L1- or latency-bound kernel whose instruction count per item far exceeds its
+      arithmetic is usually re-deriving invariant data. The gain is largest on one core and
+      shrinks at full thread count once the kernel reaches bandwidth. On a memory-bound kernel
+      a large table is a traffic trade, not a hoist, and can be slower. It changes what the
+      kernel reads: under the harness it must live in the Model's setup, not in forward.
+    prerequisites:
+      - The derived values are identical to the derivation they replace (checksums equal).
+    pattern_before: "idx = gid[lid[conn[e*F + f]]] recomputed for every angle"
+    pattern_after: "table[e*F + f] = packed offset built once at setup; the kernel reads table[...] directly"
+
+  - id: named_tunings_next_to_the_reference
+    name: Add tunings beside an untouched reference; compare with identical flags
+    stage: discovery
+    applies_to: [cpu, xpu, cuda, hpc, benchmark]
+    description: |
+      Keep the reference byte-for-byte unchanged and add each optimization as a separately
+      named variant, so a baseline stays comparable. Build baseline and trial with identical
+      compiler and flags, run them interleaved (A B A B, not back-to-back), report the median,
+      pin threads (one socket's cores, OMP_PLACES=cores OMP_PROC_BIND=close), and register an
+      ISA-specific tuning only where the ISA is available. When an independent implementation
+      of the same kernel exists (another branch, a library), compare at the same sizes: every
+      kernel where it is faster points to a stage that was skipped.
+    rationale: |
+      Turning the reference into a template can change its code (lambdas lose internal
+      linkage and the inliner's bonus, and a loop stops vectorizing): check the reference's
+      vectorization remarks after any refactoring.
+
+  - id: per_kernel_completion_checklist
+    name: A kernel is finished when every stage has a measured verdict
+    stage: discovery
+    applies_to: [cpu, xpu, cuda, hpc, methodology]
+    description: |
+      Before calling a kernel done, fill one line: class and real vs minimal bytes; layout and
+      atomics; algorithm; FMA/register blocking/ILP; streaming stores (+ blocking); branch
+      skipping; structured loads instead of gathers; sizes measured (both sides of the LLC).
+      Each cell is the tuning with its measured effect, or a short reason it does not apply
+      backed by a measurement or a count. A row with an empty cell is not finished. State the
+      algorithmic gain beside the instruction-level gain, which cases are cache resident, and
+      which throughput numbers are nominal and above peak because of a reformulation.

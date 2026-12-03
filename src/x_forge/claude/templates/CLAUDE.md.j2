@@ -28,7 +28,7 @@ All runtime behavior below is gated by these values; re-read `config.yaml` if an
 
 This run is placed by its launcher on the CPUs and memory nodes `benchmark` and `profile`
 report (`PLACEMENT:`, `Placement:`); its calibration is that placement's. Read
-{% if dsl in ("cpp", "sycl") %}`knowledge_base/{{ dsl }}/cpu/` and {% endif %}`knowledge_base/common/cpu/` before choosing a
+{% if dsl in ("cpp", "sycl") %}`knowledge_base/{{ dsl }}/cpu/`, {% endif %}`knowledge_base/common/cpu/` and `knowledge_base/common/` before choosing a
 threading, vectorization, blocking or memory-placement change, and to read the
 {{ host_tool }} counters and metrics the profile reports. Every one is reported as the tool
 named it, with no threshold applied: one missing from the profile, or listed as unknown,

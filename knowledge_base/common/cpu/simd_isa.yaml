@@ -1,0 +1,174 @@
+# SIMD on the host, per instruction set: x86 AVX2 and AVX-512, Arm NEON (Advanced SIMD) and
+# SVE/SVE2. The layout rules that come before any of this are in common/data_layout_simd.yaml.
+
+patterns:
+  - id: simd_isa_vector_lengths
+    name: Know the vector length, register count and masking of the target ISA
+    stage: device_specific
+    applies_to: [cpu, simd, avx2, avx512, neon, sve, isa]
+    description: |
+      | ISA            | bits            | float64 lanes | float32 lanes | vector regs | masking            |
+      |----------------|-----------------|---------------|---------------|-------------|--------------------|
+      | AVX2 (+FMA)    | 256             | 4             | 8             | 16 ymm      | blend, maskload    |
+      | AVX-512        | 512             | 8             | 16            | 32 zmm      | 8 k-registers      |
+      | NEON (AArch64) | 128             | 2             | 4             | 32 v        | none (scalar tail) |
+      | SVE / SVE2     | 128..2048 (impl.)| VL/64        | VL/32         | 32 z        | 16 predicates      |
+      SVE length is the implementation's (A64FX 512, Neoverse V1/Graviton3 256, Neoverse
+      V2/Grace 128): read it at run time (`svcntd()` float64 lanes, `svcntw()` float32) or
+      fix it at build time (`-msve-vector-bits=N`, then `__ARM_FEATURE_SVE_BITS` is N).
+      The host's flags are in the calibration's device record and in /proc/cpuinfo
+      (`avx512f`, `avx2`, `fma` on x86; `asimd`, `sve`, `sve2` in `Features` on Arm).
+    rationale: |
+      The batch width (VL), the register tile size and the tail strategy all follow from this
+      table; a kernel written for 8 float64 lanes is half empty on SVE-256 and twice too wide
+      for NEON.
+
+  - id: simd_build_flags_per_isa
+    name: Build for the host ISA, with the vector width it prefers
+    stage: device_specific
+    applies_to: [cpu, simd, flags, avx512, sve, neon, gcc, clang, icx, fortran]
+    description: |
+      - x86, GCC/Clang: `-O3 -march=native` (or a named target: `sapphirerapids`, `znver4`).
+        GCC and Clang default to 256-bit vectors on many AVX-512 parts: add
+        `-mprefer-vector-width=512` to let the auto-vectorizer use zmm.
+      - x86, Intel icx/icpx/ifx: `-O3 -xHost` (or `-xSAPPHIRERAPIDS`), plus
+        `-qopt-zmm-usage=high` for 512-bit auto-vectorization.
+      - Arm, GCC/Clang/Flang/armclang: `-O3 -mcpu=native` (or `-mcpu=neoverse-v2`); SVE
+        explicitly `-march=armv8.2-a+sve` (`+sve2`); `-msve-vector-bits=N` builds
+        vector-length-specific code for a known N (faster, but wrong on another length).
+      - NVHPC: `-O3 -tp=native`.
+      - `-ffast-math` (`-fp-model fast` on Intel) allows reassociation and reciprocal
+        approximations: a trial that adds it says so, and is judged by the spec's tolerance.
+    rationale: |
+      The default target of a compiler is a baseline ISA (SSE2, Armv8.0 NEON); the same
+      loop can differ several times in throughput between vector widths. Name the target a
+      trial requires in its strategy: a binary built for one does not run on a CPU without it.
+
+  - id: simd_wrapper_header_with_fallback
+    name: One thin SIMD wrapper with feature guards and a portable fallback
+    stage: device_specific
+    applies_to: [cpu, simd, intrinsics, avx512, avx2, sve, neon, portability]
+    description: |
+      Write intrinsics behind one small header: a vector type `vd`, `vload`/`vstore` with
+      masked forms, `vfma`/`vfms`/`vfnma`, `lane_mask(n)`, an in-register transpose, and
+      `load_transpose<N>`/`transpose_store<N>`. Select the implementation with the feature
+      macros -- `__AVX512F__`, `__AVX2__ && __FMA__`, `__ARM_FEATURE_SVE`, `__ARM_NEON` --
+      plus an explicit `-DXF_NO_INTRINSICS` that builds the plain-C lane loops from the same
+      source, so the two can be compared directly.
+        - AVX-512: `<immintrin.h>`, `_mm512_fmadd_pd`, masked `_mm512_maskz_loadu_pd(k, p)`,
+          `_mm512_mask_storeu_pd(p, k, v)`, `k = (1 << n) - 1`.
+        - AVX2: `_mm256_fmadd_pd`, tails with `_mm256_maskload_pd`/`_mm256_maskstore_pd`.
+        - SVE (ACLE, `<arm_sve.h>`): predicated loops,
+          `for (i = 0; i < n; i += svcntd()) { svbool_t pg = svwhilelt_b64(i, n);
+          svfloat64_t x = svld1_f64(pg, a + i); ... svst1_f64(pg, y + i, r); }` -- no tail
+          loop needed; FMA `svmla_f64_x(pg, acc, x, y)`. Sizeless SVE types cannot be array
+          elements or struct members unless built vector-length-specific
+          (`__attribute__((arm_sve_vector_bits(N)))`); size lane buffers for the largest VL.
+        - NEON (`<arm_neon.h>`): `vfmaq_f64`, `vld1q_f64`, a scalar or overlapping tail.
+    rationale: |
+      The development machine may lack the target ISA: test the fallback locally, the
+      intrinsics path under emulation (see simd_emulation_off_target), and measure on the
+      target. Do not ship an intrinsics tuning that has only run on its fallback path.
+
+  - id: simd_in_register_transpose
+    name: Transpose in registers instead of gathering and scattering
+    stage: device_specific
+    applies_to: [cpu, simd, transpose, aos, soa, gather]
+    description: |
+      For an array-of-structures input that cannot be relaid, load VL contiguous rows (one
+      per item) and transpose them in registers to get one vector per field; transpose back
+      and write contiguous rows on store; use masked loads and stores for partial batches.
+      x86: `unpacklo/hi` + `permutex2var` (AVX-512) or `permute2f128` (AVX2); SVE: `svzip1/2`,
+      `svuzp1/2`, `svtrn1/2`, or structured loads `svld2/3/4_f64` (de-interleave 2-4 fields);
+      NEON: `vld2q/3q/4q_f64` and `vzip1q/vuzp1q`.
+    rationale: |
+      Gathers cost several times a contiguous load on every ISA; the structured loads of
+      Arm (`ld2`-`ld4`) do the de-interleave in the load itself.
+
+  - id: simd_streaming_stores
+    name: Streaming (non-temporal) stores only for write-only output larger than the LLC
+    stage: device_specific
+    applies_to: [cpu, simd, streaming, nontemporal, bandwidth, avx512, sve, neon]
+    description: |
+      Use non-temporal stores only when the output is write-only, written in whole cache
+      lines, and larger than the last-level cache: they avoid the read-for-ownership and the
+      cache pollution. Stage results in an aligned L1 tile (e.g. 256 doubles) and stream
+      full aligned tiles; regular stores for tails and unaligned parts; one store fence per
+      thread at the end of the parallel region.
+        - x86: `_mm512_stream_pd` (64-byte aligned) / `_mm256_stream_pd` (32-byte), then
+          `_mm_sfence()`.
+        - SVE: `svstnt1_f64(pg, p, v)`; NEON/AArch64: `STNP` pair stores (compilers emit them
+          from `__builtin_nontemporal_store` in Clang); Arm needs no fence for ordinary use,
+          a `dmb` only where another thread reads the data before a barrier.
+        - Portable: Clang/GCC `__builtin_nontemporal_store(v, p)`, `#pragma omp simd nontemporal(y)`.
+      Expose it as a separate `*_nt` tuning. Keep write streams per thread few and
+      sequential: stage a batch's output and stream each item's block in one go rather than
+      one stream per lane.
+    rationale: |
+      Output well above the LLC, write-only, few input streams: faster, can approach DRAM
+      peak. Input streams dominating the traffic: little change. Output that fits the LLC, or
+      is re-read soon: much slower, every write is forced to DRAM.
+    prerequisites:
+      - The output is larger than the LLC at the measured sizes, and is not re-read soon.
+
+  - id: simd_compiler_pitfalls
+    name: Compiler pitfalls that silently cost the vector code
+    stage: device_specific
+    applies_to: [cpu, simd, clang, gcc, openmp, vectorization]
+    description: |
+      - Short lane loops (trip count = VL) get fully unrolled before the loop vectorizer runs,
+        leaving poor SLP code: put `#pragma clang loop unroll(disable)` on the lane loop.
+        Conversely fully unroll fixed-trip outer loops (`unroll(full)`) so table indices fold.
+      - No stack realignment for wide spills inside OpenMP outlined regions: misaligned spill
+        slots split cache lines and give large timing differences between identical variants.
+        Move the batch body into a `noinline` function with an `alignas(64)` local kept alive
+        (`asm volatile("" :: "r"(ptr))`).
+      - `omp simd` lane loops must not store into escaped memory (a buffer passed to
+        `asm volatile`, a function parameter): compute into a local and copy out in a
+        separate loop.
+      - Compile-time loops via lambdas (`static_for`): force them inline in intrinsics code
+        (`always_inline`), but leave normal inlining in plain-C `omp simd` loops, where forcing
+        it can break vectorization ("too many memory checks").
+      - Index macros must parenthesize their arguments; pass a plain variable, not `e0 + l`.
+      - `__restrict__` (C/C++) or Fortran's no-alias dummies remove runtime alias checks.
+    rationale: |
+      Check the vectorization report after every change: GCC `-fopt-info-vec-all`, Clang
+      `-Rpass=loop-vectorize -Rpass-missed=loop-vectorize -Rpass-analysis=loop-vectorize`,
+      icx/ifx `-qopt-report=3`, NVHPC `-Minfo=vect`; and the assembly (`-S`) of the hot loop:
+      vector registers of the full width (zmm, z, v), FMAs, no spills, no unexpected gathers.
+
+  - id: simd_emulation_off_target
+    name: Run the ISA path you do not have under an emulator, measure it on the target
+    stage: device_specific
+    applies_to: [cpu, simd, avx512, sve, emulation, testing]
+    description: |
+      - x86: Intel SDE runs AVX-512/AMX code on any x86 host:
+        `sde64 -spr -- ./exe` (`-skx`, `-icx`, `-gnr` for other generations).
+      - Arm SVE: QEMU user mode with a chosen vector length,
+        `qemu-aarch64 -cpu max,sve512=on ./exe` (or `sve256=on`); test more than one length
+        when the code is vector-length agnostic.
+      Emulation checks correctness only; timings come from the target.
+
+  - id: simd_flop_and_traffic_counters
+    name: Count hardware FLOPs, vector share and DRAM bytes per ISA
+    stage: analysis
+    applies_to: [cpu, perf, pmu, flops, avx512, sve, neon, amd, intel, arm]
+    description: |
+      `perf list` on the run's host is the source of truth for names. Starting points:
+        - Intel: `fp_arith_inst_retired.{scalar,128b_packed,256b_packed,512b_packed}_double`
+          (FLOPs = 1, 2, 4, 8 per instruction; an FMA counts twice already), `_single` alike.
+          DRAM bytes: `uncore_imc/cas_count_read/`, `uncore_imc/cas_count_write/` (system-wide).
+        - AMD Zen: `fp_ret_sse_avx_ops.all` (retired FLOPs); DRAM traffic from the data-fabric
+          or UMC PMU where the kernel exposes it.
+        - Arm Neoverse: `FP_SCALE_OPS_SPEC` (SVE operations, scaled by the vector length) and
+          `FP_FIXED_OPS_SPEC` (NEON and scalar); `INST_SPEC` with `ASE_SPEC`/`SVE_INST_SPEC`
+          for the vector share; memory traffic from the interconnect or memory-controller PMU
+          (CMN, DMC), which differs by system.
+      Subtract a run of 1x the repetitions from one of 3x and divide by the extra
+      repetitions to remove setup. Measure the DRAM peak the same way with a STREAM triad
+      many times the LLC (the calibration's `triad_gbs`): a triad only a few times the LLC
+      can overstate it by ~30%.
+    rationale: |
+      A nominal/hardware FLOP ratio above 1 means the formula overstates the work; a low
+      vector share means the hot loop did not vectorize; real bytes far above nominal mean
+      re-reads, near zero mean the data was cache resident.

@@ -1,0 +1,38 @@
+# SYCL on Intel GPUs for HPC kernels (stencils, sparse, reductions in float64). The
+# cross-device layout rules are in common/data_layout_simd.yaml.
+
+patterns:
+  - id: sycl_subgroup_coalescing
+    name: Map the sub-group's lanes to the contiguous index
+    stage: memory_access
+    applies_to: [xpu, sycl, coalescing, subgroup, stencil, hpc]
+    description: |
+      Work-items of one sub-group execute as SIMD lanes. Make the fastest-varying global id
+      (dimension 2 of a 3D `nd_range`, the last one) the contiguous index of every array,
+      so a sub-group's loads coalesce. Where each work-item must read a contiguous chunk,
+      use sub-group block reads (`sycl::ext::oneapi::experimental::group_load`, or the
+      `intel_sub_group_block_read` family) with the alignment and extent they require.
+    pattern_before: "out[gid0 * ny + gid1]   // gid0 fastest: lanes stride ny"
+    pattern_after: "out[gid1 * nx + gid0] with gid0 the last nd_range dimension"
+
+  - id: sycl_slm_stencil_tiles
+    name: Stencils -- a work-group tile with its halo in shared local memory
+    stage: memory_access
+    applies_to: [xpu, sycl, stencil, slm, blocking, hpc]
+    description: |
+      Load a work-group's tile plus halo into a `local_accessor` (or `group_local_memory`)
+      once, barrier, and compute every point of the tile from it; stream the third dimension
+      through registers (each work-item walks k, keeping k-1, k, k+1 in registers). Neighbour
+      values across lanes can also come from sub-group shuffles (`shift_group_left/right`)
+      without local memory. Size the tile against the local memory per Xe-core and measure
+      at least two tile shapes.
+
+  - id: sycl_group_reductions
+    name: Reductions with group algorithms or the reduction interface
+    stage: algorithmic
+    applies_to: [xpu, sycl, reduction, float64, hpc]
+    description: |
+      `sycl::reduction` in `parallel_for`, or `reduce_over_group` on the sub-group and then the
+      work-group with one atomic or one partial per work-group, instead of an atomic per
+      work-item. `atomic_ref<double>` needs the device's `aspect::atomic64`; float64 atomics
+      are native on data-center parts.

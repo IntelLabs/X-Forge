@@ -830,6 +830,9 @@ def _precision_problems(run: dict, named: bool = False, ops: list = ()) -> list[
     # GEMMs whose weights the scheme itself stores wider (a tied head kept at the checkpoint's
     # dtype, as K-quant mixes do) are the namer's claim: the bound is on the others.
     kept = (run.get("model_facts") or {}).get("weights_kept_wide") or []
+    if not isinstance(kept, list) or not all(isinstance(k, str) for k in kept):
+        problems.append(f"model.weights_kept_wide: {kept!r} is not a list of op keys")
+        kept = []
     if kept and seen.get("gemm_w_bytes"):
         w_bytes = _mean_bytes((b * us, us) for k, (b, us) in seen["gemm_w_bytes"].items()
                               if k not in kept)  # fmt: skip
@@ -858,11 +861,15 @@ def _precision_problems(run: dict, named: bool = False, ops: list = ()) -> list[
         own = (seen.get("gemm_w_bytes") or {}).get(k)
         if not mine:
             problems.append(f"model.weights_kept_wide {k!r}: no such op ran")
-        elif any(a is not None and a.dtype == w_dtype for o in mine for a in o.args):
+        elif own is None:
+            problems.append(
+                f"model.weights_kept_wide {k!r}: not a GEMM whose weights were captured"
+            )
+        elif any(d == w_dtype for o in mine for d in _weight_dtypes(o)):
             problems.append(f"model.weights_kept_wide {k!r} reads {w_dtype}: it is not kept wide")
-        elif own and own[0] < stored and w_dtype != "uint8":  # uint8: a packed container
+        elif own[0] <= stored and w_dtype != "uint8":  # uint8: a packed container
             problems.append(f"model.weights_kept_wide {k!r} reads {own[0]:.4g} B per weight "
-                            f"element, narrower than {w_dtype}: it is not kept wide")  # fmt: skip
+                            f"element, no wider than {w_dtype}: it is not kept wide")  # fmt: skip
     if named and claim:  # every claim is checked, needed or not
         reads = any(o.framework_meta.get("name_key", o.framework_op) == claim
                     and any(a is not None and a.dtype == w_dtype for a in o.args) for o in ops)  # fmt: skip
@@ -941,6 +948,19 @@ def precision_record(capture: ir.CaptureRun) -> dict:
             "w_bytes": _mean_bytes(by_op.values()),
             "gemm_w_bytes": {k: [b / us, us] for k, (b, us) in by_op.items() if us},  # unrounded
             "kv_args": {f"{k}.{a}": sorted(ds) for (k, a), ds in kv_args(capture.ops).items()}}  # fmt: skip
+
+
+def _weight_dtypes(op) -> set[str]:
+    """The dtypes of ``op``'s GEMM weight arguments as its naming gives them (``gemm``'s
+    weight and weight_side); all its arguments' when it names none."""
+    from x_forge.frontend.canonical import arg_label
+
+    spec = (op.framework_meta.get("named") or {}).get("gemm")
+    labels = set()
+    for g in spec if isinstance(spec, list) else [spec] if isinstance(spec, dict) else []:
+        labels |= {g.get("weight"), *(g.get("weight_side") or [])} - {None}
+    return {a.dtype for i, a in enumerate(op.args)
+            if a is not None and a.dtype and (not labels or arg_label(op, i) in labels)}  # fmt: skip
 
 
 def _mean_bytes(parts) -> float | None:

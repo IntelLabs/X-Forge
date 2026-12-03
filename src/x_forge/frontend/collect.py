@@ -129,7 +129,8 @@ def collect(run_dir: Path, manifest: dict, runs: list[tuple[str, str]]) -> Path:
     if run.get("precision"):  # what was declared and what ran
         rt, seen = run.get("runtime") or {}, run["precision"]
         wide = (run.get("model_facts") or {}).get("weights_kept_wide")
-        kept = f"; kept wide by the scheme: {', '.join(wide)}" if wide else ""
+        ok = isinstance(wide, list) and all(isinstance(k, str) for k in wide)
+        kept = f"; kept wide by the scheme: {', '.join(wide)}" if wide and ok else ""
         lines[1:1] = ["", f"Precision: compute {rt.get('precision')} ({seen.get('compute')} ran); "
                       f"quantization {rt.get('quantization')} ({seen.get('w_bytes')} B per GEMM weight "
                       f"element read{kept})."]  # fmt: skip

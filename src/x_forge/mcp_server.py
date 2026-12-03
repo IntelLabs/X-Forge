@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -178,7 +179,7 @@ class Jobs:
     def __init__(self, log_dir: Path | None = None) -> None:
         self._log_dir = log_dir
         self._jobs: dict[str, Job] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @property
     def log_dir(self) -> Path:
@@ -242,6 +243,11 @@ class Jobs:
             job.proc, job.pidfile, grace=10
         )  # the agent and its workers run in their own sessions
         return "cancelled"
+
+    def stop_all(self) -> None:
+        """Cancel every running job: the server is going away and nothing would collect them."""
+        for job in list(self._jobs.values()):
+            self.cancel(job.id)
 
     def describe(self, job: Job) -> dict:
         end = job.ended or time.time()
@@ -363,12 +369,14 @@ def optimize_kernel(
 def kernel_result(job: Job, src: Path, out: Path) -> dict:
     """What an optimization job produced: the file, the diff and the speedup its log reports."""
     text = job.log.read_text(errors="replace") if job.log.is_file() else ""
-    speedup = re.findall(r"Total Speedup:\s*([0-9.]+)x", text)
+    # The CLI's own closing line, at the start of a line: the log also holds the agent's output.
+    speedup = re.findall(r"^Total Speedup:\s*([0-9.]+)x\s*$", text, re.M)
     result: dict[str, Any] = {
         "success": job.exit_code == 0,
         "speedup": float(speedup[-1]) if speedup else None,
     }
-    if out.is_file() and src.is_file():
+    # A file older than the job is a previous run's (a reused workspace), not this one's.
+    if out.is_file() and src.is_file() and out.stat().st_mtime >= job.started - 1:
         result["optimized_file"] = str(out)
         result["patch"] = "".join(difflib.unified_diff(
             src.read_text().splitlines(True), out.read_text().splitlines(True),
@@ -469,8 +477,19 @@ def main() -> int:
     from x_forge import load_env
 
     load_env()
-    # stdout is the protocol; child tools' output never reaches it (captured or logged).
-    build_server().run(transport=os.environ.get("X_FORGE_MCP_TRANSPORT", "stdio"))
+
+    def _terminate(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    # The client closing stdin ends run(); a TERM or HUP (the editor reloading) is turned into
+    # the same exit. Jobs live in sessions of their own, so they are stopped on the way out.
+    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGHUP, _terminate)
+    try:
+        # stdout is the protocol; child tools' output never reaches it (captured or logged).
+        build_server().run(transport=os.environ.get("X_FORGE_MCP_TRANSPORT", "stdio"))
+    finally:
+        JOBS.stop_all()
     return 0
 
 

@@ -15,6 +15,15 @@ import time
 from pathlib import Path
 
 
+def scrubbed(env: dict[str, str], extra_prefixes: tuple[str, ...] = ()) -> dict[str, str]:
+    """``env`` without the credentials of the agent that launched it: the LLM keys and the
+    GitHub tokens the copilot CLI signs in with. A repo-scoped token must not reach builds,
+    launchers or model code."""
+    exact = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+    drop = ("ANTHROPIC_", "OPENAI_", *extra_prefixes)
+    return {k: v for k, v in env.items() if k not in exact and not k.startswith(drop)}
+
+
 def descendants(pid: int) -> list[int]:
     """Every process below ``pid``, whatever session it moved to."""
     try:

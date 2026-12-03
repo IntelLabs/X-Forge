@@ -5,7 +5,7 @@ other venv, no system package, no file outside it and this directory changes.
 it, never use uv. Anything missing goes into a venv you create here, layered over it (a .pth
 calling site.addsitedir on its site-packages, after the venv's own).
 {% endif %}Run builds and exports
-with the ANTHROPIC_* and OPENAI_* variables unset, so no log carries them, and never print
+with the ANTHROPIC_*, OPENAI_*, COPILOT_GITHUB_TOKEN, GH_TOKEN and GITHUB_TOKEN variables unset, so no log carries them, and never print
 the environment or any credential. Long builds and exports are expected: this session ends
 when you stop and anything still running is killed, so wait for all of it, and stop only
 once {{ answer }} is written.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import subprocess
 import threading
 import time
@@ -187,6 +188,17 @@ class ClaudeEngine(BaseEngine):
         assert proc.stdout is not None
         timer = threading.Timer(max(1.0, deadline - time.monotonic()), self._kill, (proc,))
         timer.start()
+        # The agent is in a session of its own, so a TERM or HUP to X-Forge (timeout(1), a
+        # scheduler, a parent's killpg) no longer reaches it: turn them into the same
+        # unwinding as Ctrl+C, which stops its tree.
+        restore = {}
+        if threading.current_thread() is threading.main_thread():
+
+            def _stop_session(signum, _frame):
+                raise SystemExit(128 + signum)
+
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                restore[sig] = signal.signal(sig, _stop_session)
         try:
             for line in proc.stdout:
                 # Teed rather than redirected: an unattended run needs the
@@ -200,6 +212,8 @@ class ClaudeEngine(BaseEngine):
             raise
         finally:
             timer.cancel()
+            for sig, handler in restore.items():
+                signal.signal(sig, handler)
         return returncode, getattr(proc, "xf_timed_out", False)
 
     @staticmethod

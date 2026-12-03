@@ -1,5 +1,8 @@
+import os
 import sys
 import time
+
+import pytest
 
 from x_forge import mcp_server as m
 from x_forge.procs import alive
@@ -214,6 +217,59 @@ def test_an_interrupted_session_stops_its_agent(tmp_path, monkeypatch):
     else:
         raise AssertionError("the interrupt was swallowed")
     assert _gone(int(pidfile.read_text()))
+
+
+def test_a_sigterm_to_xforge_stops_the_agent(tmp_path, monkeypatch):
+    import signal as sg
+
+    pidfile = tmp_path / "pid"
+    code = DETACHED.replace(
+        "print(c.pid,flush=True)", f"open({str(pidfile)!r},'w').write(str(c.pid))"
+    )
+    real = m.subprocess.Popen
+
+    class Terminated(real):
+        def wait(self, *a, **k):
+            if not hasattr(self, "xf_seen"):
+                self.xf_seen = True
+                end = time.time() + 10
+                while time.time() < end and not pidfile.exists():
+                    time.sleep(0.05)
+                os.kill(os.getpid(), sg.SIGTERM)
+                time.sleep(5)
+            return super().wait(*a, **k)
+
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "Popen", Terminated)
+    before = sg.getsignal(sg.SIGTERM)
+    with pytest.raises(SystemExit):
+        _session(tmp_path, code, time.monotonic() + 600)
+    assert _gone(int(pidfile.read_text())) and sg.getsignal(sg.SIGTERM) is before
+
+
+def test_stopping_the_server_cancels_running_jobs(tmp_path):
+    jobs = m.Jobs(tmp_path)
+    job = jobs.start("t", [sys.executable, "-c", DETACHED])
+    end = time.time() + 10
+    while time.time() < end and not job.log.read_text().strip():
+        time.sleep(0.05)
+    child = int(job.log.read_text().split()[0])
+    jobs.stop_all()
+    assert job.state == "cancelled" and _gone(child)
+
+
+def test_kernel_result_ignores_agent_text_and_a_stale_file(tmp_path):
+    src, out = tmp_path / "k.py", tmp_path / "k_opt.py"
+    src.write_text("a = 1\n")
+    out.write_text("a = 2\n")
+    os.utime(out, (1, 1))  # left by an earlier run
+    jobs = m.Jobs(tmp_path)
+    code = "print('the agent says Total Speedup: 9.99x'); print('Total Speedup: 1.20x')"
+    job = jobs.start("t", [sys.executable, "-c", code])
+    _wait(jobs, job, "running")
+    got = m.kernel_result(job, src, out)
+    assert got["speedup"] == 1.2 and "optimized_file" not in got
 
 
 def test_stopping_a_remote_job_stops_the_remote_tree(tmp_path, monkeypatch):

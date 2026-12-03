@@ -310,9 +310,35 @@ class Copilot(Codex):
         failed = returncode != 0 or code != 0
         return (sessions[-1] if sessions else None), failed, f"exit {code}"
 
+    _AUTH = re.compile(r"\b40[13]\b|unauthori[sz]ed|not (logged|signed) in|copilot login"
+                       r"|no copilot (access|subscription)", re.I)
+
     def auth_failed(self, line: str) -> bool:
-        return re.search(r"\b40[13]\b|unauthori[sz]ed|not (logged|signed) in|copilot login"
-                         r"|no copilot (access|subscription)", line, re.I) is not None  # fmt: skip
+        """A refusal: in a failed event's text, or in a line the CLI printed outside the JSON
+        stream. A 401 in an answer, a tool's output or a duration says nothing about the key."""
+        line = line.strip()
+        try:
+            event = json.loads(line) if line.startswith("{") else None
+        except json.JSONDecodeError:
+            event = None
+        if event is None:
+            return self._AUTH.search(line) is not None
+        kind = str(event.get("type", ""))
+        if "error" not in kind and not (kind == "result" and event.get("exitCode", 0) != 0):
+            return False
+        return any(self._AUTH.search(s) for s in _strings(event))
+
+
+def _strings(node):
+    """Every string in a parsed JSON value; numbers (a duration of 401 ms) are not text."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings(value)
 
 
 BACKENDS = {b.name: b for b in (Claude(), Codex(), Copilot())}

@@ -3880,6 +3880,11 @@ def test_copilot_backend_argv_and_answers(tmp_path):
     assert cp.parse(log, 0) == ("s-1", False, "exit 0")
     assert cp.parse(log.replace('"exitCode":0', '"exitCode":1'), 0)[1]
     assert cp.auth_failed("Error: not logged in, run copilot login")
+    # Only a failed event's text, or a line outside the JSON stream, is a refusal.
+    assert cp.auth_failed('{"type":"error","data":{"message":"HTTP 401 Unauthorized"}}')
+    assert not cp.auth_failed('{"type":"result","exitCode":0,"usage":{"sessionDurationMs":403}}')
+    assert not cp.auth_failed('{"type":"assistant.message","data":{"content":"I saw a 401"}}')
+    assert not cp.auth_failed('{"type":"tool.execution_complete","data":{"result":"HTTP 403 Forbidden"}}')
 
     schema = tmp_path / "schema.json"
     schema.write_text("{}")

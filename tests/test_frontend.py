@@ -1609,6 +1609,24 @@ def test_run_stops_on_a_precision_the_device_has_no_kernel_for(tmp_path, monkeyp
     assert steps == ["capture"]
 
 
+@pytest.mark.parametrize("kv_cache, says", [
+    ("auto", "key/value cache is bfloat16 too"),
+    ("float8_e4m3fn", "key/value cache is float8_e4m3fn, as the run declares it separately"),
+])  # fmt: skip
+def test_a_declared_compute_precision_leaves_a_declared_kv_cache_its_own(kv_cache, says):
+    from x_forge.claude.generator import render
+    from x_forge.frontend import cli
+
+    kb, facts = cli.framework_kb("native")
+    text = render("frontend-patch.md.j2", framework="native", model="m", what="bfloat16",
+                  reason="r", framework_kb=str(kb), framework_facts=facts, framework_notes=[],
+                  repos="/r", python="/p", workload="text", batch=1, input_len=4,
+                  output_len=2, inputs={}, cache="/c", quantization="auto", on_host=True,
+                  patched=[], venv=None, answer="patched.json", precision="bfloat16",
+                  kv_cache=kv_cache)  # fmt: skip
+    assert says in " ".join(text.split())
+
+
 def test_a_framework_without_upstream_patches_a_precision_it_lacks(tmp_path, monkeypatch):
     """Its engine is the patch agent's own code: a compute format it lacks is added, not a stop."""
     from x_forge.frontend import cli

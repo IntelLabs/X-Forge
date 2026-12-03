@@ -833,9 +833,12 @@ def _precision_problems(run: dict, named: bool = False, ops: list = ()) -> list[
     if kept and seen.get("gemm_w_bytes"):
         w_bytes = _mean_bytes((b * us, us) for k, (b, us) in seen["gemm_w_bytes"].items()
                               if k not in kept)  # fmt: skip
-    if named and w_dtype and w_bytes is None:
+    if named and w_dtype and seen["w_bytes"] is None:
         problems.append(f"declared weights {w_dtype}, but no GEMM's weight was captured: "
                         f"the launcher must record each node's weights among its args")  # fmt: skip
+    elif named and w_dtype and w_bytes is None:
+        problems.append(f"declared weights {w_dtype}, but every GEMM is kept wide "
+                        f"({', '.join(kept)}): none reads them")  # fmt: skip
     ratio = round(w_bytes / STORAGE_BYTES[w_dtype], 3) if w_bytes is not None else 1
     # uint8 is also the byte container of packed sub-byte formats: no lower bound for it.
     if ratio < 1.0 and w_dtype != "uint8":
@@ -932,7 +935,7 @@ def precision_record(capture: ir.CaptureRun) -> dict:
     shares = observed(capture.ops)
     return {"compute": compute_dtype(list(shares)), "dtypes": shares,
             "w_bytes": _mean_bytes(by_op.values()),
-            "gemm_w_bytes": {k: [round(b / us, 4), round(us, 1)] for k, (b, us) in by_op.items() if us},
+            "gemm_w_bytes": {k: [b / us, us] for k, (b, us) in by_op.items() if us},  # unrounded
             "kv_args": {f"{k}.{a}": sorted(ds) for (k, a), ds in kv_args(capture.ops).items()}}  # fmt: skip
 
 

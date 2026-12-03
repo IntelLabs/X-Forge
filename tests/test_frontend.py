@@ -1918,6 +1918,7 @@ def test_weights_widened_on_the_fly_are_the_namers_claim_the_tool_verifies(claim
     (["head"], True),  # the scheme keeps it wide: the bound is on the q2 GEMMs alone
     (["q2"], False),  # an op reading the declared weights is not kept wide
     (["nope"], False),  # nor is one that never ran
+    (["q2", "head"], False),  # every GEMM kept wide: none reads the declared weights
 ])  # fmt: skip
 def test_a_head_the_scheme_keeps_wide_is_the_namers_claim_the_tool_verifies(kept, ok):
     from x_forge.frontend.ir import CapturedOp, TensorArg
@@ -1935,13 +1936,51 @@ def test_a_head_the_scheme_keeps_wide_is_the_namers_claim_the_tool_verifies(kept
     assert (not _precision_problems(run, named=True, ops=ops)) is ok
 
 
+def test_the_kept_wide_bound_is_on_the_unrounded_per_op_bytes():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems, precision_record
+
+    def op(name, dtype):
+        return CapturedOp(id=name, framework_op=name, args=[TensorArg([16, 8], dtype)],
+                          framework_meta={"name_key": name})  # fmt: skip
+
+    def gemm(name, w_bytes, us):
+        return SimpleNamespace(attrs={"w_bytes": w_bytes}, device_us=us, ops=[name])
+
+    # 0.328 B over 19.04 us and 0.5 B over 7.158 us average to 0.375: on int2's bound, not over.
+    ops = [op("q2", "int2"), op("q4", "int2"), op("head", "bfloat16")]
+    cap = SimpleNamespace(ops=ops, workloads=[gemm("q2", 0.328, 19.04), gemm("q4", 0.5, 7.158),
+                                              gemm("head", 2.0, 0.6)])  # fmt: skip
+    run = {
+        "runtime": {"precision": "fp32", "quantization": "q2_k:int2"},
+        "model_facts": {"weights_kept_wide": ["head"]},
+        "precision": precision_record(cap),
+    }
+    assert not [p for p in _precision_problems(run, named=True, ops=ops) if "B per weight" in p]
+
+
+def test_every_gemm_kept_wide_is_not_a_missing_capture():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    head = CapturedOp(id="head", framework_op="head", args=[TensorArg([16, 8], "bfloat16")],
+                      framework_meta={"name_key": "head"})  # fmt: skip
+    run = {"runtime": {"precision": "fp32", "quantization": "q2_k:int2"},
+           "model_facts": {"weights_kept_wide": ["head"]},
+           "precision": {"compute": "float32", "dtypes": {"float32": 1.0}, "w_bytes": 2.0,
+                         "gemm_w_bytes": {"head": [2.0, 0.6]}}}  # fmt: skip
+    got = _precision_problems(run, named=True, ops=[head])
+    assert any("every GEMM is kept wide" in p for p in got)
+    assert not any("no GEMM's weight was captured" in p for p in got)
+
+
 def test_the_namer_names_kept_wide_weights_by_ops_json_keys():
     from x_forge.frontend import naming
 
     listing = {"head": {"args": []}}
     assert not [p for p in naming.validate({"ops": {}, "model": {"weights_kept_wide": ["head"]}},
                                            listing, None) if "kept_wide" in p]  # fmt: skip
-    for bad in (["nope"], "head"):
+    for bad in (["nope"], "head", [["head"]], [{}]):  # never a crash on a malformed answer
         got = naming.validate({"ops": {}, "model": {"weights_kept_wide": bad}}, listing, None)
         assert any("weights_kept_wide" in p for p in got)
 

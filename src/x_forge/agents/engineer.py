@@ -9,10 +9,15 @@ fast; the skills record that, and the engine reads it back from the trial tree.
 from __future__ import annotations
 
 import logging
+import re
+import time
 
 import dspy
 
 logger = logging.getLogger(__name__)
+
+# A provider's per-minute token limit is waited out, not ended on: these attempts in a row.
+RATE_LIMIT_ATTEMPTS = 120
 
 # How the workspace's Claude Code vocabulary maps onto this agent's tools.
 TOOL_MAPPING = """\
@@ -78,6 +83,15 @@ class _CompactHistory(dspy.Module):
         super().__init__()
         self.inner, self.keep, self.block, self.limit = inner, keep, block, limit
 
+    @property
+    def signature(self):
+        # dspy >= 3.5's ReActV2 reads its predictor's signature.
+        return self.inner.signature
+
+    @signature.setter
+    def signature(self, value):
+        self.inner.signature = value
+
     def forward(self, history: dspy.History, **kwargs):
         messages = history.messages
         cut = max(0, len(messages) - self.keep) // self.block * self.block
@@ -85,7 +99,23 @@ class _CompactHistory(dspy.Module):
             history = dspy.History(
                 messages=[_compact_event(m, self.limit) for m in messages[:cut]] + messages[cut:]
             )
-        return self.inner(history=history, **kwargs)
+        for attempt in range(RATE_LIMIT_ATTEMPTS):
+            try:
+                return self.inner(history=history, **kwargs)
+            except Exception as exc:
+                text = str(exc)
+                config = kwargs.get("config") or {}
+                if "tool_choice" in config and "tool_choice" in text:
+                    # Some models refuse a forced tool; the final turn then asks unforced.
+                    kwargs["config"] = {k: v for k, v in config.items() if k != "tool_choice"}
+                    continue
+                if "rate limit" not in text.lower() or attempt == RATE_LIMIT_ATTEMPTS - 1:
+                    raise
+                wait = re.search(r"wait (\d+) seconds", text)
+                delay = int(wait.group(1)) + 1 if wait else 30
+                logger.warning("LLM rate limit; waiting %ds (attempt %d)", delay, attempt + 1)
+                time.sleep(delay)
+        raise RuntimeError(f"no LLM attempt left after {RATE_LIMIT_ATTEMPTS}")
 
 
 class EngineerSignature(dspy.Signature):
@@ -129,7 +159,8 @@ class EngineerAgent(dspy.Module):
         for _ in range(self.resumes if self.unfinished else 0):
             remaining = self.max_iters - len(result.history.messages)
             reason = self.unfinished()
-            if reason is None or remaining <= 0 or result.termination_reason != "submit":
+            submitted = result.termination_reason in ("submit", "forced_submit")
+            if reason is None or remaining <= 0 or not submitted:
                 break
             logger.info("EngineerAgent resumed: %s", reason)
             result = self.loop(

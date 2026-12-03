@@ -20,6 +20,11 @@ def is_bedrock(model: str) -> bool:
     return model.startswith("bedrock/")
 
 
+def is_messages_api(model: str) -> bool:
+    """Return True if ``model`` is served through Anthropic's Messages API."""
+    return model.startswith(("anthropic/", "azure_ai/"))
+
+
 def configure_dspy(llm_config) -> None:
     """Build the DSPy LM from an LLM config section and register it globally.
 
@@ -51,14 +56,22 @@ def configure_dspy(llm_config) -> None:
             os.environ["OPENAI_API_BASE"] = llm_config.api_base
         if llm_config.api_key:
             os.environ["OPENAI_API_KEY"] = llm_config.api_key
+        extra = {}
+        if is_messages_api(llm_config.model):
+            from dspy.lm15 import CacheConfig
+
+            # Mark the growing history: each agent step then pays only its new tokens.
+            extra["prompt_cache"] = CacheConfig(mode="auto", prefix="history")
         lm = dspy.LM(
             model=llm_config.model,
             api_base=llm_config.api_base,
-            model_type="responses",
+            # Anthropic-style endpoints (Anthropic, Azure AI Foundry) have no Responses API.
+            model_type="chat" if is_messages_api(llm_config.model) else "responses",
             api_key=llm_config.api_key or "",
             temperature=llm_config.temperature,
             max_tokens=llm_config.max_tokens,
             cache=False,
+            **extra,
         )
 
     dspy.configure(lm=lm, warn_on_type_mismatch=False)

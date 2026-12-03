@@ -58,6 +58,13 @@ Practice for `x-forge run` on a real model, beyond the flags themselves
   yourself (for example `numactl` on one socket, one hardware thread per physical core), set
   the thread count, and say both in `--framework-note` so the capture agent runs the model
   the same way.
+- **Restrict, don't pin, through the job's environment.** Restricting the job to a set of
+  cores (`numactl --physcpubind`, `taskset`) carries to every process it starts. Pinning
+  threads with `OMP_PROC_BIND` / `OMP_PLACES` in the job's environment does not: x-forge
+  starts the engine in child processes (builds, benchmarks, scoring), and a child started
+  from a parent whose OpenMP master is pinned inherits that one core, so its whole team runs
+  there and every time it measures is one core's. The symptom is a process with many threads
+  and about one CPU of usage (`ps -o nlwp,pcpu`).
 - **Keep an OpenMP team awake between calls** (`OMP_WAIT_POLICY=ACTIVE` in the job). Inside
   the model a kernel's threads go from one call to the next; timed on its own, with other
   work between samples, a sleeping team is woken on every call. For a decode-size call that

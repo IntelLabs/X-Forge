@@ -38,6 +38,9 @@ uv sync --extra intel        # or --extra nvidia
 cp .env.example .env         # the LLM endpoint and engine
 ```
 
+In `.env`, `LLM_MODEL` is the agents' model; `LLM_FAST_MODEL`, when set, is a cheaper one for
+the helper agents that run tools and find code ([KERNEL.md](docs/KERNEL.md#engines)).
+
 ## Example
 
 ```sh

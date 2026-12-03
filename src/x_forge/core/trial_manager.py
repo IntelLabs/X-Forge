@@ -524,6 +524,14 @@ class TrialManager:
         best_id = _best_id(self._candidates(kernel_name, state), measured_only=True)
         return None if best_id is None else self.get_trial(kernel_name, best_id)
 
+    def progress(self, kernel_name: str) -> tuple[int, int]:
+        """(trials saved, trials saved after the best measured one): the second is how long
+        the search has gone without a measured improvement."""
+        ids = sorted(int(t[1:]) for t in self._load_state(kernel_name)["trials"])
+        best = self.best_measured(kernel_name)
+        after = [i for i in ids if best is None or i > int(best["id"][1:])]
+        return len(ids), len(after)
+
     def get_baseline_us(self, kernel_name: str) -> list[float] | None:
         """Return cached baseline time(s) or None."""
         state = self._load_state(kernel_name)

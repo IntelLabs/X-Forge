@@ -14,6 +14,8 @@ from x_forge.engines.claude_engine import ClaudeEngine
 logger = logging.getLogger(__name__)
 
 LOG_NAME = "agent-session.log"
+# Trials in a row after the best one, none measured faster, that end a search early.
+PLATEAU = 3
 
 
 class _ToolTrace(BaseCallback):
@@ -50,6 +52,7 @@ class AgentEngine(ClaudeEngine):
         from x_forge.agents.workspace_tools import WorkspacePolicy, make_workspace_tools
         from x_forge.cli import _setup_dspy
         from x_forge.core.lessons import load_lessons_log
+        from x_forge.knowledge.loader import _collect_yaml_files
 
         _setup_dspy(self.config)
         external = self.config.external
@@ -67,6 +70,20 @@ class AgentEngine(ClaudeEngine):
         files = sorted(
             str(p.relative_to(workspace)) for p in (workspace / "test_kernels").glob("*")
         )
+        kb_root = workspace / "knowledge_base"
+        device = self.config.device_config
+        # Inlined: agents given only the paths did not read them.
+        kb = "".join(
+            f"\n## knowledge_base/{p.relative_to(kb_root)}\n```yaml\n{p.read_text()}```\n"
+            for p in _collect_yaml_files(kb_root, device.dsl, device.device)
+        )
+        if kb:
+            instructions += (
+                f"\n\n# KNOWLEDGE BASE ({device.dsl}/{device.device})\n"
+                "Already read for you; do not read these files again. Take each trial's idea "
+                "from an entry here that fits the kernel's measured regime, and name the "
+                "entry's id in the trial strategy.\n" + kb
+            )
         brief = "\n".join(
             [
                 f"kernel_name: {kernel_name}",
@@ -86,6 +103,7 @@ class AgentEngine(ClaudeEngine):
                 instructions,
                 max_iters,
                 unfinished=lambda: self._unfinished(workspace, kernel_name),
+                resumes=self.config.trial.max_trials,
             )
             try:
                 with dspy.context(callbacks=[_ToolTrace(log)]), dspy.track_usage() as usage:
@@ -102,15 +120,26 @@ class AgentEngine(ClaudeEngine):
         return 0, None
 
     def _unfinished(self, workspace: Path, kernel_name: str) -> str | None:
-        """Why a session that submitted is not done: nothing but the baseline was measured."""
+        """Why a session that submitted is not done, from the trial tree: nothing but the
+        baseline measured, or neither max_trials nor a plateau reached."""
         from x_forge.core.trial_manager import TrialManager
 
         mgr = TrialManager(self._trials_dir(workspace))
         if not mgr.exists(kernel_name):
             return "the trial tree was never initialized (`trial init`)."
-        if mgr.has_measured_attempt(kernel_name):
-            return None
-        return (
-            "no trial other than a copy of the baseline has a correct result recorded by "
-            "`benchmark --trial-id` yet. A failed profile is not a halting verdict."
-        )
+        if not mgr.has_measured_attempt(kernel_name):
+            return (
+                "no trial other than a copy of the baseline has a correct result recorded by "
+                "`benchmark --trial-id` yet. A failed profile is not a halting verdict."
+            )
+        saved, stale = mgr.progress(kernel_name)
+        budget = self.config.trial.max_trials
+        if saved < budget and stale < PLATEAU:
+            return (
+                f"{saved} of max_trials={budget} trials are used and the last {stale} after "
+                f"the best brought no measured improvement, so no stopping condition has "
+                f"fired (a plateau is {PLATEAU} trials in a row without one). Take the next "
+                "idea from the knowledge base for this kernel's regime -- data layout, "
+                "algorithm, vectorization, memory traffic -- as a new trial."
+            )
+        return None

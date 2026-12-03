@@ -39,10 +39,13 @@ unitrace_enabled, vtune_enabled). Follow the CLAUDE.md workflow exactly — ever
 3. Read relevant `knowledge_base/` files. Ignore their `expected_speedup` fields; `benchmark`
    on this part is what settles whether a pattern is worth anything.
 4. Complete the baseline correctness gate in CLAUDE.md Step 2 before initializing:
-   `x-forge-skill trial init <kernel_name> <baseline_file>{% if require_profiles %} --require-profiles {{ required_groups }}{% endif %}`.
+   `x-forge-skill trial init <kernel_name> <baseline_file>{% if require_profiles %} --require-profiles {{ required_groups }}{% endif %} --require-plan`,
+   then write the plan from the knowledge-base entries that fit this kernel:
+   `x-forge-skill trial plan <kernel_name> --item "<id>: <step>" ...`.
 5. Run trials. For EACH trial you MUST:
    - Validate with `x-forge-skill validate --dsl {{ dsl }}`
-   - Save with `x-forge-skill trial save`
+   - Save with `x-forge-skill trial save ... --plan-item <id>` (or `--tuning` for a parameter or
+     a local rewrite; only two of those while a plan item has no trial)
    - Benchmark the saved trial with `x-forge-skill benchmark <baseline> <optimized> {{ benchmark_options }} --kernel-name <kernel_name> --trial-id <trial_id>`,
      which records the result — NEVER create custom test scripts, and never type a
      measurement into `trial result`

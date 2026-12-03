@@ -89,9 +89,10 @@ class AgentEngine(ClaudeEngine):
         if kb:
             instructions += (
                 f"\n\n# KNOWLEDGE BASE ({device.dsl}/{device.device})\n"
-                "Already read for you; do not read these files again. Take each trial's idea "
-                "from an entry here that fits the kernel's measured regime, and name the "
-                "entry's id in the trial strategy.\n" + kb
+                "Already read for you; do not read these files again. Your plan (`trial "
+                "plan`) lists, step by step, the entries here that fit this kernel, most "
+                "promising first; each trial implements one plan item, and its strategy names "
+                "the entry's id.\n" + kb
             )
         brief = "\n".join(
             [
@@ -154,6 +155,12 @@ class AgentEngine(ClaudeEngine):
     def _why_unfinished(self, mgr, kernel_name: str) -> str | None:
         if not mgr.exists(kernel_name):
             return "the trial tree was never initialized (`trial init`)."
+        if mgr.plan_missing(kernel_name):
+            return (
+                f"no plan is written, and `trial save` refuses every trial until one is: run "
+                f'`trial plan {kernel_name} --item "<id>: <step>" ...` with one item per step '
+                "of each knowledge-base entry that fits this kernel, most promising first."
+            )
         if not mgr.has_measured_attempt(kernel_name):
             return (
                 "no trial other than a copy of the baseline has a correct result recorded by "
@@ -163,6 +170,13 @@ class AgentEngine(ClaudeEngine):
         budget = self.config.trial.max_trials
         if saved >= budget:
             return None
+        if untried := mgr.untried_plan_items(kernel_name):
+            items = "; ".join(f"{i['id']}: {i['text']}" for i in untried)
+            return (
+                f"{saved} of max_trials={budget} trials are used and these plan items have no "
+                f"trial yet: {items}. Implement the most promising of them next "
+                "(`trial save ... --plan-item <id>`)."
+            )
         if stale < PLATEAU:
             return (
                 f"{saved} of max_trials={budget} trials are used and the last {stale} after "
@@ -178,7 +192,8 @@ class AgentEngine(ClaudeEngine):
                 f"different approach to have failed too, and {budget - saved} trials remain. "
                 "Take the most promising structural idea that no trial has tried yet -- first "
                 "the ones your trial strategies and lessons list as not tried, then an entry "
-                "of the knowledge base for this kernel's shape that no strategy names. A "
-                "schedule, thread-count, tile-size or prefetch-distance change does not count."
+                "of the knowledge base for this kernel's shape that no strategy names -- add "
+                "it to the plan (`trial plan --item`) and implement it. A schedule, "
+                "thread-count, tile-size or prefetch-distance change does not count."
             )
         return None

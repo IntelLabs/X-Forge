@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 # A provider's per-minute token limit is waited out, not ended on: these attempts in a row.
 RATE_LIMIT_ATTEMPTS = 120
+# An empty completion is asked again, this many times in a row, before it ends the session.
+EMPTY_RESPONSE_ATTEMPTS = 4
 
 # How the workspace's Claude Code vocabulary maps onto this agent's tools.
 TOOL_MAPPING = """\
@@ -99,6 +101,7 @@ class _CompactHistory(dspy.Module):
             history = dspy.History(
                 messages=[_compact_event(m, self.limit) for m in messages[:cut]] + messages[cut:]
             )
+        empty = 0
         for attempt in range(RATE_LIMIT_ATTEMPTS):
             try:
                 return self.inner(history=history, **kwargs)
@@ -108,6 +111,11 @@ class _CompactHistory(dspy.Module):
                 if "tool_choice" in config and "tool_choice" in text:
                     # Some models refuse a forced tool; the final turn then asks unforced.
                     kwargs["config"] = {k: v for k, v in config.items() if k != "tool_choice"}
+                    continue
+                if "empty or null response" in text and empty < EMPTY_RESPONSE_ATTEMPTS:
+                    empty += 1
+                    logger.warning("LLM returned nothing; asking again (attempt %d)", empty)
+                    time.sleep(5 * empty)
                     continue
                 if "rate limit" not in text.lower() or attempt == RATE_LIMIT_ATTEMPTS - 1:
                     raise

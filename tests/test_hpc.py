@@ -76,6 +76,71 @@ def test_the_agent_waits_out_rate_limits_and_asks_unforced_where_forcing_is_refu
         )
 
 
+def test_an_empty_completion_is_asked_again_a_few_times(monkeypatch):
+    import dspy
+
+    from x_forge.agents import engineer
+
+    calls = []
+
+    def inner(history, **kwargs):
+        calls.append(1)
+        if len(calls) < 3:
+            raise RuntimeError("The LM returned an empty or null response.")
+        return "ok"
+
+    slept = []
+    monkeypatch.setattr(engineer.time, "sleep", slept.append)
+    assert engineer._CompactHistory(inner)(history=dspy.History(messages=[])) == "ok"
+    assert slept == [5, 10]
+
+    def never(history, **kwargs):
+        raise RuntimeError("The LM returned an empty or null response.")
+
+    with pytest.raises(RuntimeError, match="empty"):
+        engineer._CompactHistory(never)(history=dspy.History(messages=[]))
+    assert len(slept) == 2 + engineer.EMPTY_RESPONSE_ATTEMPTS
+
+
+def test_a_plan_comes_first_and_holds_tuning_trials_back(tmp_path):
+    from x_forge.config import Config
+    from x_forge.core.trial_manager import TUNING_BEFORE_PLAN, TrialManager
+    from x_forge.engines.agent_engine import AgentEngine
+
+    config = Config()
+    config.trial.trials_dir, config.trial.max_trials = str(tmp_path / "trials"), 20
+    mgr = TrialManager(tmp_path / "trials")
+    (tmp_path / "base.py").write_text("base\n")
+    mgr.init("k", str(tmp_path / "base.py"), require_plan=True)
+    src = tmp_path / "t.py"
+    src.write_text("trial\n")
+
+    with pytest.raises(ValueError, match="no plan yet"):
+        mgr.save_trial("k", src, tuning=True)
+    assert "no plan is written" in AgentEngine(config)._unfinished(tmp_path, "k")
+
+    mgr.add_plan_items("k", [("split", "donor once vs its 2x2x2 targets"),
+                             ("lanes", "8 donors in SIMD lanes")])  # fmt: skip
+    with pytest.raises(ValueError, match="--plan-item"):
+        mgr.save_trial("k", src)
+    with pytest.raises(ValueError, match="not in the plan"):
+        mgr.save_trial("k", src, plan_item="schedule")
+    for _ in range(TUNING_BEFORE_PLAN):
+        mgr.save_trial("k", src, tuning=True)
+    with pytest.raises(ValueError, match="split, lanes"):
+        mgr.save_trial("k", src, tuning=True)
+
+    tid = mgr.save_trial("k", src, plan_item="split")
+    mgr.record_result("k", tid, correctness="pass", speedup=2.0, baseline_us=10.0,
+                      triton_us=5.0, source="measured")  # fmt: skip
+    assert [i["id"] for i in mgr.untried_plan_items("k")] == ["lanes"]
+    assert [i["trials"] for i in mgr.plan_status("k")] == [[tid], []]
+    reason = AgentEngine(config)._unfinished(tmp_path, "k")
+    assert "lanes: 8 donors in SIMD lanes" in reason
+    mgr.save_trial("k", src, plan_item="lanes")
+    mgr.save_trial("k", src, tuning=True)  # every item has a trial: tuning is open again
+
+
 def test_a_session_is_unfinished_until_max_trials_or_a_plateau(tmp_path):
     from x_forge.core.trial_manager import TrialManager
 

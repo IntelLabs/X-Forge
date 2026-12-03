@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 
 PROFILE_ATTEMPTS = 2
+# Tuning trials (a parameter or a local rewrite) allowed while a plan item has no trial.
+TUNING_BEFORE_PLAN = 2
 
 
 def profile_final(profile: dict) -> bool:
@@ -127,8 +129,10 @@ class TrialManager:
         *,
         triton_baseline: bool = False,
         required_profile_groups: tuple[str, ...] = (),
+        require_plan: bool = False,
     ) -> None:
-        """Initialize a new trial tree for *kernel_name*."""
+        """Initialize a new trial tree for *kernel_name*. With *require_plan*, no trial is
+        saved before a plan is written (:meth:`add_plan_items`)."""
         trial_dir = self._trial_dir(kernel_name)
         if set(required_profile_groups) - set(PROFILE_GROUPS):
             raise ValueError("Unsupported required profile group")
@@ -146,6 +150,8 @@ class TrialManager:
             "baseline_us": None,
             "required_profile_groups": list(required_profile_groups),
             "baseline_sha256": _digest(Path(baseline_file)),
+            "require_plan": require_plan,
+            "plan": [],
         }
         self._save_state(kernel_name, state)
         logger.info("Initialized trial tree for '%s'", kernel_name)
@@ -157,8 +163,14 @@ class TrialManager:
         *,
         parent: str | None = None,
         strategy: str = "",
+        plan_item: str | None = None,
+        tuning: bool = False,
     ) -> str:
         """Save a trial by copying the kernel into the trial directory.
+
+        Once a plan is written, a trial implements one of its items (*plan_item*) or is a
+        tuning trial (*tuning*: a parameter or a local rewrite of what is there); a tuning
+        trial beyond :data:`TUNING_BEFORE_PLAN` is refused while a plan item has no trial.
 
         *trial_file* is a single source file, or a directory of them. A kernel split
         across files -- a header, a few translation units, a wrapper -- is one trial and
@@ -184,6 +196,7 @@ class TrialManager:
                 )
 
         self._require_profiles(kernel_name, state)
+        kind = self._check_plan(kernel_name, state, plan_item, tuning)
         if (
             state.get("required_profile_groups")
             and not strategy.strip()
@@ -217,6 +230,8 @@ class TrialManager:
             "parent": parent,
             "file": dest.name,
             "strategy": strategy,
+            "kind": kind,
+            "plan_item": plan_item,
             "validation": None,
             "correctness": None,
             "speedup": None,
@@ -403,6 +418,81 @@ class TrialManager:
 
         self._save_state(kernel_name, state)
         return trial
+
+    def _check_plan(
+        self, kernel_name: str, state: dict, plan_item: str | None, tuning: bool
+    ) -> str | None:
+        """The trial's kind under the plan ("plan", "tuning", or None without a plan);
+        ValueError when the plan refuses it."""
+        plan = state.get("plan") or []
+        if not plan:
+            if state.get("require_plan"):
+                raise ValueError(
+                    f"no plan yet: write it first with `trial plan {kernel_name} --item "
+                    '"<id>: <step>" ...`, one item per step of each knowledge-base entry '
+                    "that matches this kernel"
+                )
+            if plan_item:
+                raise ValueError(f"--plan-item {plan_item}: {kernel_name} has no plan")
+            return "tuning" if tuning else None
+        ids = [item["id"] for item in plan]
+        if bool(plan_item) == bool(tuning):
+            raise ValueError(
+                "name the plan item this trial implements (--plan-item, one of "
+                f"{', '.join(ids)}) or mark it --tuning, not both"
+            )
+        if plan_item:
+            if plan_item not in ids:
+                raise ValueError(f"--plan-item {plan_item} is not in the plan: {', '.join(ids)}")
+            return "plan"
+        untried = [i["id"] for i in self._untried(state)]
+        used = sum(t.get("kind") == "tuning" for t in state["trials"].values())
+        if untried and used >= TUNING_BEFORE_PLAN:
+            raise ValueError(
+                f"{used} tuning trials are saved and the plan's items {', '.join(untried)} "
+                "have no trial yet: implement one of them (--plan-item) first"
+            )
+        return "tuning"
+
+    @staticmethod
+    def _untried(state: dict) -> list[dict]:
+        tried = {t.get("plan_item") for t in state["trials"].values()}
+        return [item for item in state.get("plan") or [] if item["id"] not in tried]
+
+    def add_plan_items(self, kernel_name: str, items: list[tuple[str, str]]) -> list[dict]:
+        """Add (id, step) items to the plan, a known id's text replaced; the whole plan."""
+        state = self._load_state(kernel_name)
+        plan = state.setdefault("plan", [])
+        for item_id, text in items:
+            if not item_id or not text:
+                raise ValueError(f"a plan item needs an id and a step: {item_id!r}: {text!r}")
+            known = next((i for i in plan if i["id"] == item_id), None)
+            if known:
+                known["text"] = text
+            else:
+                plan.append({"id": item_id, "text": text})
+        self._save_state(kernel_name, state)
+        return plan
+
+    def plan_status(self, kernel_name: str) -> list[dict]:
+        """Each plan item with the trials that implement it."""
+        state = self._load_state(kernel_name)
+        trials = state["trials"]
+        return [
+            {
+                **item,
+                "trials": [tid for tid, t in trials.items() if t.get("plan_item") == item["id"]],
+            }
+            for item in state.get("plan") or []
+        ]
+
+    def untried_plan_items(self, kernel_name: str) -> list[dict]:
+        return self._untried(self._load_state(kernel_name))
+
+    def plan_missing(self, kernel_name: str) -> bool:
+        """Whether the tree requires a plan and none is written."""
+        state = self._load_state(kernel_name)
+        return bool(state.get("require_plan")) and not state.get("plan")
 
     def get_status(self, kernel_name: str) -> str:
         """Return an ASCII tree visualization of the trial state."""

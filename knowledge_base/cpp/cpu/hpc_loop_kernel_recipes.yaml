@@ -291,13 +291,19 @@ patterns:
       Recognize: each donor cell (e.g. a hex as 24 triangular facets) is intersected with
       each of several target boxes it overlaps, every facet clipped against six planes per
       target (RAJAPerf INTSC_HEXRECT: 8 records per donor, its 2x2x2 targets). Hoisting the
-      vertex transforms and changing the schedule gave 1.1-1.2x; "SIMD needs a large
-      rewrite" was the reason the rest was not tried -- that rewrite is the gain.
+      vertex transforms, schedules, prefetch and local rewrites of the clipping loop gave
+      1.1-1.3x over 14 trials of one run; "SIMD needs a large rewrite" was the reason the
+      rest was not tried -- that rewrite is the gain. Plan these steps first, in this order.
         1. Share work across outputs: process each donor once against its 2x2x2 block.
            Split every facet once by the shared x, y and z planes (one intersection vertex
            shared by both halves) so each piece belongs to exactly one target; pass a facet
            through uncopied when it lies on one side. Clip into ping-pong buffers that keep
            only the kept side. 2.3-3x on its own.
+        1b. Skip a facet whose projected area in the integration plane is exactly zero
+           (the vertical faces of a hex): its column integral, and every moment of it, is
+           zero for any input, so this is an exact identity, not a specialization on the
+           data (no_shortcuts_around_the_kernels_work allows it). Test the area per facet,
+           not per mesh. On top of step 1 it measured 4.6x -> 12.3x in one run.
         2. SIMD across donors: 8 neighbouring donors, one per lane, on one shared control
            path. Every decision (which side of a plane each vertex lies on, bounding tests)
            becomes a lane mask; continue only when the mask is all-true or all-false. On a

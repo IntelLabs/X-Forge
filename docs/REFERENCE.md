@@ -186,8 +186,9 @@ Correctness and timing of a trial against the baseline.
 
 | Subcommand | Arguments and flags | What it does |
 |---|---|---|
-| `init` | `KERNEL_NAME BASELINE_FILE [--triton-baseline] [--require-profiles {ComputeBasic,EuStallSampling,VTune} ...]` | Start a trial tree; `--require-profiles` names profiles every correct trial must attempt before the next save or finalize |
-| `save` | `KERNEL_NAME TRIAL_FILE [--parent ID] [--strategy TEXT]` | Save a trial (a file or a directory of sources) |
+| `init` | `KERNEL_NAME BASELINE_FILE [--triton-baseline] [--require-profiles {ComputeBasic,EuStallSampling,VTune} ...] [--require-plan]` | Start a trial tree; `--require-profiles` names profiles every correct trial must attempt before the next save or finalize; `--require-plan` refuses every save until a plan is written |
+| `plan` | `KERNEL_NAME [--item "ID: STEP" ...]` | Add items to the optimization plan (a known ID's step is replaced) and show each item with the trials that implement it |
+| `save` | `KERNEL_NAME TRIAL_FILE [--parent ID] [--strategy TEXT] [--plan-item ID \| --tuning]` | Save a trial (a file or a directory of sources). Once a plan exists a trial names its plan item or is `--tuning` (a parameter or a local rewrite); a third tuning trial is refused while a plan item has no trial |
 | `result` | `KERNEL_NAME TRIAL_ID [--validation pass\|fail] [--correctness pass\|fail] [--speedup X] [--baseline-us US] [--kernel-us US] [--verdict TEXT]` | Record a trial's results; `--triton-us` is an alias of `--kernel-us`; `--verdict` records why a host withheld `--speedup` |
 | `status` | `KERNEL_NAME` | Show the tree |
 | `best` | `KERNEL_NAME` | Show the best trial |

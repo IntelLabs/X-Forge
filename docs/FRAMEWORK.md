@@ -21,6 +21,12 @@ it, reading its source, choosing shapes. Code measures and checks what they prod
 `x-forge-skill` tools whose exit code is the verdict. `--framework` is free text handed to the
 agents; nothing in the code names a framework.
 
+Each agent step can ask a `code-explorer` agent where something lives in a codebase (the
+framework's, the kernel library's, the model's); it clones a repository it lacks under
+`explore/` in the step's directory, edits nothing, and answers with file:line ranges, so
+the step reads only those. It runs on `LLM_FAST_MODEL` when set (see
+[KERNEL.md](KERNEL.md#engines) for the setting), else on `LLM_MODEL`.
+
 ## Workloads
 
 | `--workload` | One measured run | Inputs |
@@ -131,7 +137,7 @@ setup (`frontend/cli.py`: `_setup_environ`, `_session_env`).
 | `x-forge-skill bound capture.json` | each workload's efficiency against the stricter known bound |
 | `x-forge-skill inputs check inputs.json --manifest kernels.yaml` | each chosen shape's captured share beside its weight |
 | `x-forge-skill fuse check fusions.json --capture capture.json` | the fusions' ops, references and ranking |
-| `x-forge calibrate` | the device's read bandwidth and matmul throughput per dtype, for `--calibration` |
+| `x-forge calibrate` | the device's read and triad bandwidth and matmul throughput per dtype, for `--calibration` |
 
 Counters, sampling interval and the libraries unitrace needs: [PROFILING.md](PROFILING.md).
 

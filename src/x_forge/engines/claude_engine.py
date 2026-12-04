@@ -11,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+from x_forge.agent_cli import bare
 from x_forge.engines.base import BaseEngine
 from x_forge.models import OptimizationResult, OptimizationStage
 from x_forge.procs import kill_tree
@@ -40,9 +41,7 @@ def claude_env(config) -> dict[str, str]:
     if llm.api_key:
         env.setdefault("ANTHROPIC_AUTH_TOKEN", llm.api_key)
     if llm.model:
-        # litellm prefixes a provider ("openai/gpt-4o"); the CLI wants the
-        # bare model id.
-        env.setdefault("ANTHROPIC_MODEL", llm.model.split("/")[-1])
+        env.setdefault("ANTHROPIC_MODEL", bare(llm.model))
     env.setdefault("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1")
     # Headless claude stops a backgrounded command at its own ceiling, before a build or
     # the benchmark's watchdog (EXTERNAL_TIMEOUT per shape) can report; every session,
@@ -102,7 +101,7 @@ class ClaudeEngine(BaseEngine):
             print(f"\n{self.backend.name} workspace ready at: {workspace}")
             print("Run:")
             print(f"  cd {workspace}")
-            print(f"  {self.backend.interactive(kernel_name)}")
+            print(f"  {self.backend.interactive(kernel_name, workspace)}")
 
         if not (self.always_launch or self.config.engine.auto_launch):
             # Nothing was attempted, so there is nothing to report as done.
@@ -198,7 +197,8 @@ class ClaudeEngine(BaseEngine):
                 raise SystemExit(128 + signum)
 
             for sig in (signal.SIGTERM, signal.SIGHUP):
-                restore[sig] = signal.signal(sig, _stop_session)
+                if signal.getsignal(sig) is not signal.SIG_IGN:  # nohup: HUP stays ignored
+                    restore[sig] = signal.signal(sig, _stop_session)
         try:
             for line in proc.stdout:
                 # Teed rather than redirected: an unattended run needs the
@@ -207,6 +207,8 @@ class ClaudeEngine(BaseEngine):
                 log.write(line)
             returncode = proc.wait()
         except BaseException:  # Ctrl+C reaches X-Forge, not the agent in its own session
+            for sig in restore:  # a second signal must not cut the stop short
+                signal.signal(sig, signal.SIG_IGN)
             kill_tree(proc.pid)
             proc.wait()
             raise
@@ -265,7 +267,8 @@ class ClaudeEngine(BaseEngine):
 
         max_turns = self.config.engine.max_turns
         log_path = workspace / self.log_name
-        cmd = backend.start(backend.task(workspace, kernel_name), max_turns, self.config)
+        cmd = backend.start(backend.task(workspace, kernel_name), max_turns, self.config,
+                            backend.agent_args(workspace), agents.KERNEL_SESSION)  # fmt: skip
 
         print(f"\nLaunching {backend.name} in {workspace} (max {max_turns} turns)...")
         print(f"  session log: {log_path}")

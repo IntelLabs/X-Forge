@@ -1116,3 +1116,87 @@ def test_a_spec_with_its_own_inputs_is_timed_on_the_host_as_a_reference_is(tmp_p
     assert benchmark.parse_outcome(text)["verdict"] == "INDISTINGUISHABLE"  # equal timings
     rounds = seen[2:]  # after the two execute() runs, which build their own inputs
     assert rounds and all(x is rounds[0] for x in rounds)  # one set of tensors for both arms
+
+
+def test_a_host_benchmark_may_take_its_per_shape_timeout_at_every_shape(monkeypatch):
+    """The host times every weighted shape in one run: its limit is per shape times all of
+    them, also when called for one variant, as the weighted loop does."""
+    import x_forge.external as external
+
+    got = {}
+    monkeypatch.setenv("X_FORGE_BENCHMARK_TIMEOUT", "7")
+    monkeypatch.setattr(benchmark, "_weights",
+                        lambda args: {} if args.variant else {"a": 0.5, "b": 0.3, "c": 0.2})  # fmt: skip
+    monkeypatch.setattr(external, "run_external",
+                        lambda template, **kw: got.update(kw) or external.ExternalResult(
+                            correctness=True, speedup=1.0, baseline_us=1.0, trial_us=1.0))  # fmt: skip
+    benchmark._run_external(_args(variant="a"), "host-bench {trial}")
+    assert got["timeout"] == 21
+
+
+def test_the_in_model_timing_takes_the_benchmark_timeout_per_shape(monkeypatch, tmp_path):
+    """X_FORGE_BENCHMARK_TIMEOUT reaches the in-model worker, per shape."""
+    import subprocess
+
+    import x_forge.external as external
+    from x_forge.frontend import inmodel
+
+    got = []
+    monkeypatch.setenv("X_FORGE_BENCHMARK_TIMEOUT", "7")
+    monkeypatch.setattr(external, "run_group", lambda argv, timeout: got.append(timeout)
+                        or subprocess.CompletedProcess(argv, 1, "", ""))  # fmt: skip
+    facts = {"meta": {"package": "p", "kernel_check": "m"}}
+    assert inmodel._standalone(facts, "time", [], "k", [{}, {}], tmp_path)[0] is None
+    assert got == [14]
+
+
+@pytest.mark.parametrize("parent", ["waits", "exits", "clears"])
+def test_a_timed_out_host_command_takes_its_children_with_it(tmp_path, parent):
+    """A timeout kills the command and every process it started: one in a session of its
+    own (a nested worker), one its parent left behind, one with an environment of its own."""
+    import os
+    import subprocess
+    import time
+    from pathlib import Path
+
+    import x_forge.external as external
+
+    pid = tmp_path / "child.pid"
+    script = ("import subprocess, sys, time\n"
+              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+              f"                     start_new_session=True, env={{}} if {parent == 'clears'} else None)\n"
+              f"open({str(pid)!r}, 'w').write(str(p.pid))\n"
+              + ("" if parent == "exits" else "time.sleep(60)\n"))  # fmt: skip
+    start = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        external.run_group([sys.executable, "-c", script], timeout=3)
+    assert time.monotonic() - start < 30  # not held until the child ends on its own
+    child = int(pid.read_text())
+
+    def alive():  # a zombie still answers kill(0): it is dead for this
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return False
+        try:
+            return "\nState:\tZ" not in Path(f"/proc/{child}/status").read_text()
+        except OSError:  # gone between the two
+            return False
+
+    for _ in range(50):
+        if not alive():
+            return
+        time.sleep(0.1)
+    pytest.fail("the command's child outlived the timeout")
+
+
+def test_a_command_given_an_empty_environment_gets_only_the_marker(monkeypatch):
+    """``env={}`` is an empty environment, not the parent's."""
+    import x_forge.external as external
+
+    monkeypatch.setenv("X_FORGE_PARENT_ONLY", "1")
+    got = external.run_group([sys.executable, "-c", "import json, os; print(json.dumps(sorted(os.environ)))"],
+                             timeout=30, env={})  # fmt: skip
+    names = __import__("json").loads(got.stdout)
+    assert "X_FORGE_PARENT_ONLY" not in names
+    assert [n for n in names if n.startswith("X_FORGE_RUN_GROUP_")]

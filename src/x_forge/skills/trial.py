@@ -3,6 +3,11 @@
 import sys
 
 
+def _plan_item(text: str) -> tuple[str, str]:
+    item_id, _, step = text.partition(":")
+    return item_id.strip(), step.strip()
+
+
 def run(args):
     from x_forge.core.trial_manager import TrialManager
 
@@ -15,17 +20,39 @@ def run(args):
                 args.baseline_file,
                 triton_baseline=args.triton_baseline,
                 required_profile_groups=tuple(getattr(args, "require_profiles", None) or ()),
+                require_plan=getattr(args, "require_plan", False),
             )
             print(f"Initialized trial tree for '{args.kernel_name}'")
 
         case "save":
-            trial_id = mgr.save_trial(
-                args.kernel_name,
-                args.trial_file,
-                parent=args.parent,
-                strategy=args.strategy,
-            )
+            try:
+                trial_id = mgr.save_trial(
+                    args.kernel_name,
+                    args.trial_file,
+                    parent=args.parent,
+                    strategy=args.strategy,
+                    plan_item=getattr(args, "plan_item", None),
+                    tuning=getattr(args, "tuning", False),
+                )
+            except ValueError as exc:
+                print(f"Not saved: {exc}", file=sys.stderr)
+                sys.exit(1)
             print(f"Saved trial {trial_id}")
+
+        case "plan":
+            try:
+                items = [_plan_item(text) for text in args.item]
+                if items:
+                    mgr.add_plan_items(args.kernel_name, items)
+            except ValueError as exc:
+                print(f"Plan not changed: {exc}", file=sys.stderr)
+                sys.exit(1)
+            plan = mgr.plan_status(args.kernel_name)
+            if not plan:
+                print("No plan yet.")
+            for item in plan:
+                trials = f" ({', '.join(item['trials'])})" if item["trials"] else ""
+                print(f"[{item['status']}] {item['id']}: {item['text']}{trials}")
 
         case "result":
             trial = mgr.record_result(

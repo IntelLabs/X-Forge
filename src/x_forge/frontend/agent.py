@@ -8,10 +8,15 @@ import os
 import signal
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 TIMEOUT = int(os.environ.get("X_FORGE_AGENT_TIMEOUT", 6 * 3600))
 RESUMES = int(os.environ.get("X_FORGE_AGENT_RESUMES", 5))
+
+
+class AgentTimeout(RuntimeError):
+    """The session outlived TIMEOUT: it says nothing about the work it was given."""
 
 
 def run(template: str, context: dict, cwd: Path, answer: str, python: str, max_turns: int) -> dict:
@@ -27,12 +32,20 @@ def run(template: str, context: dict, cwd: Path, answer: str, python: str, max_t
     path.unlink(missing_ok=True)
     (cwd / "session.log").unlink(missing_ok=True)
     env = backend.env(config)  # lifts headless claude's background ceiling to TIMEOUT
+    # The agent that finds code for this session, so the code it reads stays out of it.
+    extra = backend.session_agents(
+        cwd, [render("code-explorer.md.j2", models=agents.agent_models(config))]
+    )
+    # Every process the session starts inherits it, also one it detached (setsid) out of
+    # its process group.
+    env["X_FORGE_AGENT_SESSION"] = uuid.uuid4().hex
+    mark = f"X_FORGE_AGENT_SESSION={env['X_FORGE_AGENT_SESSION']}"
     prompt = render(template, **{"python": python, "answer": answer, **context}) + render(
         "frontend-rules.md.j2", python=python, answer=answer, venv=context.get("venv")
     )
     (cwd / "prompt.md").write_text(prompt)
     log_path, deadline = cwd / "session.log", time.monotonic() + TIMEOUT
-    cmd = backend.start(prompt, max_turns, config)
+    cmd = backend.start(prompt, max_turns, config, extra, agents.SESSION)
     groups: list[int] = []  # every session's process group, for the work it detached
     try:
         for _ in range(1 + RESUMES):
@@ -50,7 +63,7 @@ def run(template: str, context: dict, cwd: Path, answer: str, python: str, max_t
                 except subprocess.TimeoutExpired:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
-                    raise RuntimeError(f"agent timed out after {TIMEOUT} s (see {cwd})") from None
+                    raise AgentTimeout(f"agent timed out after {TIMEOUT} s (see {cwd})") from None
             if path.is_file():
                 break
             # st_size is a byte offset: slice the bytes, then decode.
@@ -60,11 +73,11 @@ def run(template: str, context: dict, cwd: Path, answer: str, python: str, max_t
             if failed or not session:
                 raise RuntimeError(f"agent stopped: {why[:300]} (see {log_path})")
             resume = render("frontend-resume.md.j2", answer=answer)
-            cmd = backend.resume(session, resume, max_turns, config)
+            cmd = backend.resume(session, resume, max_turns, config, extra, agents.SESSION)
     finally:
         # Detached work must outlive a resume, but not the step: left running, an export or
         # build holds the device memory the capture that follows needs.
-        _kill_groups(groups)
+        _kill_groups(groups + _marked_groups(mark))
     got = json.loads(path.read_text()) if path.is_file() else {}
     if not isinstance(got, dict):
         raise RuntimeError(f"agent: {answer} is not a JSON object (see {cwd})")
@@ -112,6 +125,19 @@ def oneshot(prompt: str, inputs: dict[str, str], schema: dict, profile: dict | N
             raise agents.AgentError(f"{backend.name} exited {proc.returncode}: "
                                     f"{(stderr or stdout)[-300:]}")  # fmt: skip
         return backend.oneshot_answer(stdout, answer)
+
+
+def _marked_groups(mark: str) -> list[int]:
+    """The process groups of the processes whose environment holds ``mark``."""
+    needle, found = f"\0{mark}\0".encode(), set()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if needle in b"\0" + (proc / "environ").read_bytes():
+                found.add(os.getpgid(int(proc.name)))
+        except OSError:  # gone, or not this user's
+            continue
+    found.discard(os.getpgrp())
+    return sorted(found)
 
 
 def _kill_groups(groups: list[int], grace: float = 10.0) -> None:

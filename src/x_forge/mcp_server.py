@@ -483,8 +483,9 @@ def main() -> int:
 
     # The client closing stdin ends run(); a TERM or HUP (the editor reloading) is turned into
     # the same exit. Jobs live in sessions of their own, so they are stopped on the way out.
-    signal.signal(signal.SIGTERM, _terminate)
-    signal.signal(signal.SIGHUP, _terminate)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(sig) is not signal.SIG_IGN:  # nohup: HUP stays ignored
+            signal.signal(sig, _terminate)
     try:
         # stdout is the protocol; child tools' output never reaches it (captured or logged).
         build_server().run(transport=os.environ.get("X_FORGE_MCP_TRANSPORT", "stdio"))

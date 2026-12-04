@@ -607,7 +607,8 @@ if "--resume" not in argv:
     out({{"type": "assistant", "text": "build \\u2014 caf\\u00e9 \\u2014 " * 200}})
     out({{"type": "result", "subtype": "error_max_turns", "session_id": "s-1"}})
     sys.exit(1)
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                         start_new_session={detach})
 open("{pidfile}", "w").write(str(child.pid))
 open("answer.json", "w").write(json.dumps({{"ok": True}}))
 out({{"type": "result", "subtype": "success", "session_id": "s-1"}})
@@ -627,7 +628,8 @@ if "resume" not in argv:
     out({{"type": "turn.completed", "usage": {{}}}})
     sys.exit(0)
 assert argv[argv.index("resume") + 1] == "t-1", argv
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                         start_new_session={detach})
 open("{pidfile}", "w").write(str(child.pid))
 open("answer.json", "w").write(json.dumps({{"ok": True}}))
 out({{"type": "turn.completed", "usage": {{}}}})
@@ -656,13 +658,15 @@ def _alive(pid: int) -> bool:
     return not (status.is_file() and "\nState:\tZ" in status.read_text())
 
 
+@pytest.mark.parametrize("detach", [False, True], ids=["in-group", "setsid"])
 @pytest.mark.parametrize("backend", ["claude", "codex"])
-def test_agent_resumes_after_non_ascii_and_kills_detached_work(tmp_path, monkeypatch, backend):
+def test_agent_resumes_after_non_ascii_and_kills_detached_work(tmp_path, monkeypatch, backend,
+                                                               detach):  # fmt: skip
     from x_forge.frontend import agent
 
     pidfile = tmp_path / "child.pid"
     _stub_cli(tmp_path, monkeypatch, backend,
-              STUBS[backend].format(python=sys.executable, pidfile=pidfile))  # fmt: skip
+              STUBS[backend].format(python=sys.executable, pidfile=pidfile, detach=detach))  # fmt: skip
     monkeypatch.setattr(agent, "RESUMES", 1)
 
     got = agent.run("frontend-resume.md.j2", {}, tmp_path / "work", "answer.json", "python", 5)
@@ -673,6 +677,14 @@ def test_agent_resumes_after_non_ascii_and_kills_detached_work(tmp_path, monkeyp
     while _alive(pid) and time.monotonic() < deadline:
         time.sleep(0.2)
     assert not _alive(pid), "the session's detached work outlived the step"
+    # Every session can hand code-finding to code-explorer, in its CLI's own form, and only
+    # that session: no .claude/agents/ that sessions under its directory would load as well.
+    assert not (tmp_path / "work/.claude").exists()
+    assert (tmp_path / "work/.codex/agents/code-explorer.toml").is_file() == (backend == "codex")
+    if backend == "claude":
+        agents = json.loads((tmp_path / "work/session-agents.json").read_text())
+        assert set(agents) == {"code-explorer"} and agents["code-explorer"]["tools"] == [
+            "Bash", "Glob", "Grep", "Read"]  # fmt: skip
 
 
 ONESHOT_STUB = """\
@@ -1561,6 +1573,35 @@ def test_run_establishes_a_patch_then_captures_on_it(tmp_path, monkeypatch):
     assert saved == list(checks[0][3:]) and saved[0] == "--repos"
 
 
+def test_the_places_capture_found_reach_the_patch_agent_as_hints(tmp_path, monkeypatch):
+    from x_forge.claude.render import render
+    from x_forge.frontend import cli
+
+    where = ["models/llama.py:40 -- closest model", "registry.py:12 -- where models register"]
+    answers = iter([{"unsupported": "model", "what": "Toy", "reason": "registry.py:1",
+                     "where": where}, {"notes": "patched"}, {"launcher": "launcher/run.sh"}])  # fmt: skip
+    contexts = {}
+
+    def agent(step, template, ctx, cwd, answer, python, turns):
+        contexts.setdefault(step, ctx)
+        if step == "patch":
+            cwd.mkdir(parents=True, exist_ok=True)
+            (cwd / "patch.json").write_text('{"python": "/patched/python"}')
+        return next(answers)
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    monkeypatch.setattr(cli, "_tool", lambda py, *argv, **env: 0)
+    a = SimpleNamespace(model="m", framework="fw", workload="text", batch=1, input_len=4,
+                        output_len=2, reference_python="/ref/python")  # fmt: skip
+    cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")
+    assert contexts["patch"]["where"] == where
+    assert json.loads((tmp_path / "patch-1/request.json").read_text())["where"] == where
+    ctx = {**contexts["patch"], "python": "py", "answer": "patched.json"}
+    text = render("frontend-patch.md.j2", **ctx)
+    assert all(f" - {w}" in text for w in where) and "verify each" in text
+    assert "verify each" not in render("frontend-patch.md.j2", **{**ctx, "where": []})
+
+
 @pytest.mark.parametrize("framework, gated", [("native", True), ("fw", False)])
 def test_run_gates_the_quantized_tokens_of_a_framework_that_quantizes_itself(
     tmp_path, monkeypatch, framework, gated
@@ -1603,6 +1644,49 @@ def test_run_stops_on_a_precision_the_device_has_no_kernel_for(tmp_path, monkeyp
     )
     assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos") == (3, "/fw/python")
     assert steps == ["capture"]
+
+
+@pytest.mark.parametrize("kv_cache, says", [
+    ("auto", "key/value cache is bfloat16 too"),
+    ("float8_e4m3fn", "key/value cache is float8_e4m3fn, as the run declares it separately"),
+])  # fmt: skip
+def test_a_declared_compute_precision_leaves_a_declared_kv_cache_its_own(kv_cache, says):
+    from x_forge.claude.generator import render
+    from x_forge.frontend import cli
+
+    kb, facts = cli.framework_kb("native")
+    text = render("frontend-patch.md.j2", framework="native", model="m", what="bfloat16",
+                  reason="r", framework_kb=str(kb), framework_facts=facts, framework_notes=[],
+                  repos="/r", python="/p", workload="text", batch=1, input_len=4,
+                  output_len=2, inputs={}, cache="/c", quantization="auto", on_host=True,
+                  patched=[], venv=None, answer="patched.json", precision="bfloat16",
+                  kv_cache=kv_cache)  # fmt: skip
+    assert says in " ".join(text.split())
+
+
+def test_a_framework_without_upstream_patches_a_precision_it_lacks(tmp_path, monkeypatch):
+    """Its engine is the patch agent's own code: a compute format it lacks is added, not a stop."""
+    from x_forge.frontend import cli
+
+    answers = iter([{"unsupported": "precision", "what": "bfloat16", "reason": "fp32 only"},
+                    {"notes": "a bf16 path"}, {"launcher": "launcher/run.sh"}])  # fmt: skip
+    steps, checks = [], []
+
+    def agent(step, template, ctx, cwd, answer, python, turns):
+        steps.append(step)
+        if step == "patch":
+            cwd.mkdir(parents=True, exist_ok=True)
+            (cwd / "patch.json").write_text('{"python": "/patched/python"}')
+        return next(answers)
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    monkeypatch.setattr(cli, "_tool", lambda py, *argv, **env: (argv[0] == "patch"
+                        and checks.append(argv)) or 0)  # fmt: skip
+    a = SimpleNamespace(model="m", framework="native", workload="text", batch=1, input_len=4,
+                        output_len=2, precision="bfloat16")  # fmt: skip
+    assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")[0] == 0
+    assert steps == ["capture", "patch", "capture"]
+    assert checks and "--precision" in checks[0] and "bfloat16" in checks[0]
 
 
 @pytest.mark.parametrize("refusals,recapture,code,captures", [
@@ -1909,6 +1993,150 @@ def test_weights_widened_on_the_fly_are_the_namers_claim_the_tool_verifies(claim
     assert (not _precision_problems(run, named=True, ops=ops)) is ok
 
 
+@pytest.mark.parametrize("kept, ok", [
+    (None, False),  # the bf16 head lifts the mean over int2's bound
+    (["head"], True),  # the scheme keeps it wide: the bound is on the q2 GEMMs alone
+    (["q2"], False),  # an op reading the declared weights is not kept wide
+    (["nope"], False),  # nor is one that never ran
+    (["q2", "head"], False),  # every GEMM kept wide: none reads the declared weights
+    (["head", "nope"], False),  # with the bound met, an op that never ran is still refused
+    (["head", "q2b"], False),  # with the bound met, one reading the declared weights too
+])  # fmt: skip
+def test_a_head_the_scheme_keeps_wide_is_the_namers_claim_the_tool_verifies(kept, ok):
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    def op(name, dtype):
+        return CapturedOp(id=name, framework_op=name, args=[TensorArg([16, 8], dtype)],
+                          framework_meta={"name_key": name})  # fmt: skip
+
+    run = {"runtime": {"precision": "fp32", "quantization": "q2_k:int2"},
+           "model_facts": {"weights_kept_wide": kept},
+           "precision": {"compute": "float32", "dtypes": {"float32": 1.0}, "w_bytes": 0.38,
+                         "gemm_w_bytes": {"q2": [0.328, 19.0], "q2b": [2.0, 0.01],
+                                          "head": [2.0, 0.6]}}}  # fmt: skip
+    ops = [op("q2", "int2"), op("q2b", "int2"), op("head", "bfloat16")]
+    assert (not _precision_problems(run, named=True, ops=ops)) is ok
+
+
+def test_the_kept_wide_bound_is_on_the_unrounded_per_op_bytes():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import precision_record
+
+    def gemm(name, w_bytes, us):
+        return SimpleNamespace(attrs={"w_bytes": w_bytes}, device_us=us, ops=[name])
+
+    q2 = CapturedOp(id="q2", framework_op="q2", args=[TensorArg([16, 8], "int2")],
+                    framework_meta={"name_key": "q2"})  # fmt: skip
+    cap = SimpleNamespace(ops=[q2], workloads=[gemm("q2", 0.1, 1.0), gemm("q2", 0.2, 2.0)])
+    b, us = precision_record(cap)["gemm_w_bytes"]["q2"]
+    assert us == 3.0 and b == 0.5 / 3  # kept as measured; only the final mean is rounded
+
+
+def test_every_gemm_kept_wide_is_not_a_missing_capture():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    head = CapturedOp(id="head", framework_op="head", args=[TensorArg([16, 8], "bfloat16")],
+                      framework_meta={"name_key": "head"})  # fmt: skip
+    run = {"runtime": {"precision": "fp32", "quantization": "q2_k:int2"},
+           "model_facts": {"weights_kept_wide": ["head"]},
+           "precision": {"compute": "float32", "dtypes": {"float32": 1.0}, "w_bytes": 2.0,
+                         "gemm_w_bytes": {"head": [2.0, 0.6]}}}  # fmt: skip
+    got = _precision_problems(run, named=True, ops=[head])
+    assert any("every GEMM is kept wide" in p for p in got)
+    assert not any("no GEMM's weight was captured" in p for p in got)
+
+
+def test_a_head_kept_wide_must_be_wider_than_the_declared_weights():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    def op(name, dtype):
+        return CapturedOp(id=name, framework_op=name, args=[TensorArg([16, 8], dtype)],
+                          framework_meta={"name_key": name})  # fmt: skip
+
+    def run(head_bytes):
+        return {"runtime": {"precision": "bf16", "quantization": "int8"},
+                "model_facts": {"weights_kept_wide": ["head"]},
+                "precision": {"compute": "bfloat16", "dtypes": {"bfloat16": 1.0}, "w_bytes": 0.75,
+                              "gemm_w_bytes": {"main": [1.0, 1.0], "head": [head_bytes, 1.0]}}}  # fmt: skip
+
+    ops = [op("main", "int8"), op("head", "uint8")]
+    for narrow in (0.5, 1.0):  # narrower, or as wide: neither is kept wide
+        got = _precision_problems(run(narrow), named=True, ops=ops)
+        assert any("no wider than int8" in p for p in got)
+    assert not _precision_problems(run(2.0), named=True, ops=ops)
+
+
+def test_kept_wide_is_judged_on_the_ops_weights_not_its_activations():
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    named = {"gemm": {"activation": "x", "weight": "w"}}
+    head = CapturedOp(id="head", framework_op="head",
+                      args=[TensorArg([16, 8], "int8"), TensorArg([8, 8], "bfloat16")],
+                      framework_meta={"name_key": "head", "arg_names": ["x", "w"], "named": named})  # fmt: skip
+    body = CapturedOp(id="body", framework_op="body", args=[TensorArg([16, 8], "int8")],
+                      framework_meta={"name_key": "body"})  # fmt: skip
+    run = {"runtime": {"precision": "bf16", "quantization": "int8"},
+           "model_facts": {"weights_kept_wide": ["head"]},
+           "precision": {"compute": "bfloat16", "dtypes": {"bfloat16": 1.0}, "w_bytes": 1.5,
+                         "gemm_w_bytes": {"body": [1.0, 1.0], "head": [2.0, 1.0]}}}  # fmt: skip
+    assert not _precision_problems(run, named=True, ops=[body, head])  # int8 x, bf16 weights
+
+
+@pytest.mark.parametrize("gemm", [{"activation": "x", "weight": "w", "weight_side": 1},
+                                  [{"activation": "x", "weight": "w"}, 7], 7])  # fmt: skip
+def test_a_malformed_gemm_spec_on_a_kept_wide_op_is_not_a_crash(gemm):
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    head = CapturedOp(id="head", framework_op="head",
+                      args=[TensorArg([16, 8], "int8"), TensorArg([8, 8], "bfloat16")],
+                      framework_meta={"name_key": "head", "arg_names": ["x", "w"],
+                                      "named": {"gemm": gemm}})  # fmt: skip
+    body = CapturedOp(id="body", framework_op="body", args=[TensorArg([16, 8], "int8")],
+                      framework_meta={"name_key": "body"})  # fmt: skip
+    run = {"runtime": {"precision": "bf16", "quantization": "int8"},
+           "model_facts": {"weights_kept_wide": ["head"]},
+           "precision": {"compute": "bfloat16", "dtypes": {"bfloat16": 1.0}, "w_bytes": 1.5,
+                         "gemm_w_bytes": {"body": [1.0, 1.0], "head": [2.0, 1.0]}}}  # fmt: skip
+    _precision_problems(run, named=True, ops=[body, head])  # judged, never raised
+
+
+@pytest.mark.parametrize("kept, says", [
+    (["norm"], "not a GEMM"),  # ran, but no captured weights: nothing to check it against
+    (["nope"], "no such op ran"),
+    (1, "not a list of op keys"),  # malformed in a file the naming check never saw
+    ([{}], "not a list of op keys"),
+    ("head", "not a list of op keys"),
+    ({"head": 1}, "not a list of op keys"),
+])  # fmt: skip
+def test_a_kept_wide_claim_that_cannot_be_checked_is_a_problem(kept, says):
+    from x_forge.frontend.ir import CapturedOp, TensorArg
+    from x_forge.skills.capture import _precision_problems
+
+    ops = [CapturedOp(id=k, framework_op=k, args=[TensorArg([16, 8], d)],
+                      framework_meta={"name_key": k}) for k, d in (("q2", "int2"), ("norm", "float32"))]  # fmt: skip
+    run = {"runtime": {"precision": "fp32", "quantization": "q2_k:int2"},
+           "model_facts": {"weights_kept_wide": kept},
+           "precision": {"compute": "float32", "dtypes": {"float32": 1.0}, "w_bytes": 0.328,
+                         "gemm_w_bytes": {"q2": [0.328, 19.0]}}}  # fmt: skip
+    assert any(says in p for p in _precision_problems(run, named=True, ops=ops))
+
+
+def test_the_namer_names_kept_wide_weights_by_ops_json_keys():
+    from x_forge.frontend import naming
+
+    listing = {"head": {"args": []}}
+    assert not [p for p in naming.validate({"ops": {}, "model": {"weights_kept_wide": ["head"]}},
+                                           listing, None) if "kept_wide" in p]  # fmt: skip
+    for bad in (["nope"], "head", [["head"]], [{}]):  # never a crash on a malformed answer
+        got = naming.validate({"ops": {}, "model": {"weights_kept_wide": bad}}, listing, None)
+        assert any("weights_kept_wide" in p for p in got)
+
+
 @pytest.mark.parametrize("weights, ok", [("int8", False), ("Q4_K_M", False), (None, False)])
 def test_named_capture_with_declared_weights_no_gemm_read_is_a_problem(weights, ok):
     from x_forge.skills.capture import _precision_problems
@@ -2105,6 +2333,30 @@ def test_a_patch_that_breaks_the_model_is_found_and_the_rest_still_proved(tmp_pa
     md = (tmp_path / "results" / "SUMMARY.md").read_text()
     assert "| `bad` | r | v | optimize | win (not proven in the model" in md and "| no |" in md
     assert "| `good` | r | v | optimize | win | 1.500x" in md
+
+
+def test_a_build_that_outlives_the_agent_does_not_blame_the_patches(tmp_path, monkeypatch):
+    from x_forge.frontend import agent, prove
+
+    rows = []
+    for k in ("one", "two"):
+        res = tmp_path / "results" / f"{k}__v"
+        (res / "output").mkdir(parents=True)
+        (res / "output" / "upstream.patch").write_text("diff\n")
+        rows.append({"kernel": k, "variant": "v", "outcome": "win", "speedup": 1.5,
+                     "result": str(res), "patches": ["output/upstream.patch"]})  # fmt: skip
+    (tmp_path / "results" / "summary.json").write_text(json.dumps(rows))
+    built = []
+
+    def build(template, ctx, cwd, answer, python, turns):
+        built.append(cwd)
+        raise agent.AgentTimeout("agent timed out after 1 s")
+
+    monkeypatch.setattr(agent, "run", build)
+    got = prove.prove(tmp_path, lambda *a: 0, sys.executable, 1, 5)
+    assert len(built) == 1 and "timed out" in got and "alone" not in got  # not each alone
+    after = json.loads((tmp_path / "results" / "summary.json").read_text())
+    assert [r["outcome"] for r in after] == ["win", "win"]
 
 
 def test_patch_score_scores_another_build_and_leaves_the_check_alone(tmp_path):

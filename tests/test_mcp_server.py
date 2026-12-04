@@ -286,3 +286,32 @@ def test_stopping_a_remote_job_stops_the_remote_tree(tmp_path, monkeypatch):
     assert stopped[1] == ("local", 7)
     cmd = m._wrap([*m.SKILL, "validate", "k.py"], "/work", pidfile)
     assert f"echo $$ > {pidfile}" in cmd[2] and "exec x-forge-skill validate k.py" in cmd[2]
+
+
+def test_a_session_under_nohup_keeps_hup_ignored(tmp_path):
+    """An ignored SIGHUP (nohup) stays ignored: closing the terminal does not end the run."""
+    import signal as sg
+
+    before = sg.signal(sg.SIGHUP, sg.SIG_IGN)
+    try:
+        code = "import os, signal; os.kill(os.getppid(), signal.SIGHUP); print('ok')"
+        assert _session(tmp_path, code, time.monotonic() + 60)[0] == 0
+        assert sg.getsignal(sg.SIGHUP) is sg.SIG_IGN
+    finally:
+        sg.signal(sg.SIGHUP, before)
+
+
+def test_copilot_takes_mains_session_arguments_without_codex_agents(tmp_path, monkeypatch):
+    """The callers pass helper agents and a tool profile; copilot gets neither as flags."""
+    from x_forge import agent_cli
+
+    copilot = agent_cli.get("copilot")
+    monkeypatch.setattr(type(copilot), "path", lambda self: "copilot")
+    agents = ["-c", 'agents.tool-runner.config_file="x.toml"']
+    start = copilot.start("p", 3, None, agents, {"read": True})
+    resume = copilot.resume("s1", "p", 3, None, agents, {"read": True})
+    assert "-c" not in start and "-c" not in resume and "--resume=s1" in resume
+    assert copilot.agent_args(tmp_path) == []
+    assert copilot.session_agents(tmp_path, ["---\nname: x\n---\nhi"]) == []
+    assert not (tmp_path / ".codex").exists()
+    assert copilot.interactive("k", tmp_path).startswith("copilot")

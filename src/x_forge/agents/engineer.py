@@ -9,10 +9,52 @@ fast; the skills record that, and the engine reads it back from the trial tree.
 from __future__ import annotations
 
 import logging
+import re
+import time
 
 import dspy
 
 logger = logging.getLogger(__name__)
+
+# A provider's per-minute token limit is waited out, not ended on: these attempts in a row.
+RATE_LIMIT_ATTEMPTS = 120
+# An empty completion is asked again, this many times in a row, before it ends the session.
+EMPTY_RESPONSE_ATTEMPTS = 4
+# Added to the turn's input on such a retry: the same request tends to get the same reply.
+EMPTY_NUDGE = (
+    "Your previous reply was empty: no text and no tool call. Reply with exactly one tool "
+    "call now; if the work is finished, call `submit` with the summary."
+)
+LENGTH_NUDGE = "It ran out of output tokens while thinking: think briefly, then act."
+# Tool payloads are cut to this many characters once a provider's content filter fired.
+FILTER_LIMIT = 200
+
+
+def _filtered_view(messages: list, level: int) -> list:
+    """*messages* shrunk for a content filter: older steps cut short (1), every step (2),
+    then only the last few steps (3)."""
+    if level <= 1:
+        return [_compact_event(m, FILTER_LIMIT) for m in messages[:-2]] + messages[-2:]
+    if level == 2:
+        return [_compact_event(m, FILTER_LIMIT) for m in messages]
+    return [_compact_event(m, FILTER_LIMIT) for m in messages[-4:]]
+
+
+def _last_response() -> tuple[str, str | None]:
+    """What the provider said about the last completion, and its finish reason."""
+    try:
+        r = dspy.settings.lm.history[-1]["response"]
+        u = r.usage
+        parts = [type(p).__name__ for p in r.message.parts]
+        return (
+            f"finish={r.finish_reason}, input_tokens={u.input_tokens}, "
+            f"output_tokens={u.output_tokens}, reasoning_tokens={u.reasoning_tokens}, "
+            f"parts={parts}",
+            str(r.finish_reason),
+        )
+    except Exception:  # a diagnostic must not end the session
+        return "no response details", None
+
 
 # How the workspace's Claude Code vocabulary maps onto this agent's tools.
 TOOL_MAPPING = """\
@@ -77,15 +119,60 @@ class _CompactHistory(dspy.Module):
     def __init__(self, inner, keep: int = 6, block: int = 8, limit: int = 600):
         super().__init__()
         self.inner, self.keep, self.block, self.limit = inner, keep, block, limit
+        # How far the history is shrunk since a content filter blocked a completion.
+        self.filtered = 0
+
+    @property
+    def signature(self):
+        # dspy >= 3.5's ReActV2 reads its predictor's signature.
+        return self.inner.signature
+
+    @signature.setter
+    def signature(self, value):
+        self.inner.signature = value
 
     def forward(self, history: dspy.History, **kwargs):
         messages = history.messages
         cut = max(0, len(messages) - self.keep) // self.block * self.block
-        if cut:
+        if self.filtered:
+            history = dspy.History(messages=_filtered_view(messages, self.filtered))
+        elif cut:
             history = dspy.History(
                 messages=[_compact_event(m, self.limit) for m in messages[:cut]] + messages[cut:]
             )
-        return self.inner(history=history, **kwargs)
+        empty = 0
+        for attempt in range(RATE_LIMIT_ATTEMPTS):
+            try:
+                return self.inner(history=history, **kwargs)
+            except Exception as exc:
+                text = str(exc)
+                config = kwargs.get("config") or {}
+                if "tool_choice" in config and "tool_choice" in text:
+                    # Some models refuse a forced tool; the final turn then asks unforced.
+                    kwargs["config"] = {k: v for k, v in config.items() if k != "tool_choice"}
+                    continue
+                if "empty or null response" in text and empty < EMPTY_RESPONSE_ATTEMPTS:
+                    empty += 1
+                    facts, finish = _last_response()
+                    logger.warning("LLM returned nothing (%s); asking again (attempt %d)",
+                                   facts, empty)  # fmt: skip
+                    if "turn_budget" in kwargs and empty == 1:
+                        nudge = EMPTY_NUDGE + (" " + LENGTH_NUDGE if finish == "length" else "")
+                        kwargs["turn_budget"] = f"{kwargs['turn_budget']} {nudge}"
+                    if finish == "content_filter" and messages:
+                        # The same prompt is filtered again: take the likely trigger out of it.
+                        self.filtered = min(self.filtered + 1, 3)
+                        history = dspy.History(messages=_filtered_view(messages, self.filtered))
+                        logger.warning("content filter: history shrunk to level %d", self.filtered)
+                    time.sleep(5 * empty)
+                    continue
+                if "rate limit" not in text.lower() or attempt == RATE_LIMIT_ATTEMPTS - 1:
+                    raise
+                wait = re.search(r"wait (\d+) seconds", text)
+                delay = int(wait.group(1)) + 1 if wait else 30
+                logger.warning("LLM rate limit; waiting %ds (attempt %d)", delay, attempt + 1)
+                time.sleep(delay)
+        raise RuntimeError(f"no LLM attempt left after {RATE_LIMIT_ATTEMPTS}")
 
 
 class EngineerSignature(dspy.Signature):
@@ -129,7 +216,8 @@ class EngineerAgent(dspy.Module):
         for _ in range(self.resumes if self.unfinished else 0):
             remaining = self.max_iters - len(result.history.messages)
             reason = self.unfinished()
-            if reason is None or remaining <= 0 or result.termination_reason != "submit":
+            submitted = result.termination_reason in ("submit", "forced_submit")
+            if reason is None or remaining <= 0 or not submitted:
                 break
             logger.info("EngineerAgent resumed: %s", reason)
             result = self.loop(

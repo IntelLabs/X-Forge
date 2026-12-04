@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from x_forge.agent_cli import agent_models
 from x_forge.claude.render import render
 from x_forge.config import Config, device_kind
 from x_forge.core.dataset_record import load_dataset_record
@@ -199,6 +200,7 @@ def generate_workspace(
             benchmark_options=benchmark_options,
             profile_options=profile_options,
             require_profiles=require_profiles,
+            require_plan=config.trial.require_plan,
             required_groups=shlex.join(required_groups),
             reference_workload=reference_workload,
             has_spec=bool(spec_path),
@@ -240,6 +242,7 @@ def generate_workspace(
             dsl=dsl,
             weights=weights,
             require_profiles=require_profiles,
+            require_plan=config.trial.require_plan,
             required_groups=shlex.join(required_groups),
             measurement=measurement,
             benchmark_options=benchmark_options,
@@ -257,6 +260,7 @@ def generate_workspace(
     (agent_dir / "tool-runner.md").write_text(
         _render(
             "tool-runner.md.j2",
+            models=agent_models(config),
             measurement=measurement,
             benchmark_options=benchmark_options,
             reference_workload=reference_workload,

@@ -24,6 +24,7 @@ its own claim; one written here is the tool's, and ``trial finalize
 """
 
 import contextlib
+import copy
 import io
 import os
 import re
@@ -43,10 +44,30 @@ def _external_template(args) -> str | None:
     return get_config().external.benchmark
 
 
+def per_shape_timeout() -> int:
+    """Seconds one shape may take: X_FORGE_BENCHMARK_TIMEOUT, else EXTERNAL_TIMEOUT (the
+    first lets a caller give up on a hang sooner than a build)."""
+    from x_forge.config import get_config
+
+    return int(os.environ.get("X_FORGE_BENCHMARK_TIMEOUT", get_config().external.timeout))
+
+
+def _timeout(args, every: bool = False) -> int:
+    """Seconds the benchmark may take: per shape times its weighted shapes -- with
+    ``every``, all the spec's, whatever ``--variant`` is (a host times them all at once)."""
+    if args and every:
+        args = copy.copy(args)
+        args.variant = None
+    try:
+        shapes = len(_weights(args)) if args else 1
+    except (ValueError, OSError):
+        shapes = 1  # the child refuses them
+    return per_shape_timeout() * max(1, shapes)
+
+
 def _run_external(args, template: str) -> int:
     from pathlib import Path
 
-    from x_forge.config import get_config
     from x_forge.external import ExternalCommandError, run_external
 
     optimized = Path(args.optimized)
@@ -56,7 +77,7 @@ def _run_external(args, template: str) -> int:
     try:
         result = run_external(
             template,
-            timeout=get_config().external.timeout,
+            timeout=_timeout(args, every=True),
             kernel=kernel_name,
             baseline=str(Path(args.baseline).resolve()) if args.baseline else "",
             trial=str(optimized.resolve()),
@@ -704,15 +725,7 @@ def _run_builtin_watched(args=None) -> int:
     import signal
     import subprocess
 
-    from x_forge.config import get_config
-
-    # Per shape; X_FORGE_BENCHMARK_TIMEOUT lets a caller give up on a hang sooner than a build.
-    per_shape = int(os.environ.get("X_FORGE_BENCHMARK_TIMEOUT", get_config().external.timeout))
-    try:
-        shapes = len(_weights(args)) if args else 1
-    except ValueError:
-        shapes = 1  # the child refuses them
-    timeout = per_shape * max(1, shapes)
+    timeout = _timeout(args)
     child = subprocess.Popen(
         [sys.executable, "-c", "from x_forge.skills import main; main()", *sys.argv[1:]],
         env={**os.environ, _CHILD_ENV: "1"},

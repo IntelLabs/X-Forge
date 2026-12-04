@@ -126,10 +126,16 @@ class AgentEngine(ClaudeEngine):
         if kb:
             instructions += (
                 f"\n\n# KNOWLEDGE BASE ({device.dsl}/{device.device})\n"
-                "Already read for you; do not read these files again. Your plan (`trial "
-                "plan`) lists, step by step, the entries here that fit this kernel, most "
-                "promising first; each trial implements one plan item, and its strategy names "
-                "the entry's id.\n" + kb
+                "Already read for you; do not read these files again."
+                + (
+                    " Your plan (`trial plan`) lists, step by step, the entries here that fit "
+                    "this kernel, most promising first; each trial implements one plan item, and "
+                    "its strategy names the entry's id."
+                    if self.config.trial.require_plan
+                    else ""
+                )
+                + "\n"
+                + kb
             )
         brief = "\n".join(
             [
@@ -226,8 +232,13 @@ class AgentEngine(ClaudeEngine):
                 f"different approach to have failed too, and {budget - saved} trials remain. "
                 "Take the most promising structural idea that no trial has tried yet -- first "
                 "the ones your trial strategies and lessons list as not tried, then an entry "
-                "of the knowledge base for this kernel's shape that no strategy names -- add "
-                "it to the plan (`trial plan --item`) and implement it. A schedule, "
-                "thread-count, tile-size or prefetch-distance change does not count."
+                "of the knowledge base for this kernel's shape that no strategy names -- "
+                + (
+                    "add it to the plan (`trial plan --item`) and "
+                    if self.config.trial.require_plan
+                    else ""
+                )
+                + "implement it. A schedule, thread-count, tile-size or prefetch-distance "
+                "change does not count."
             )
         return None

@@ -272,3 +272,26 @@ def test_a_halting_verdict_or_a_resume_without_a_trial_ends_the_session(tmp_path
     (tmp_path / "t0.py").write_text("trial\n")
     mgr.save_trial("k", str(tmp_path / "t0.py"))
     assert engine._unfinished(tmp_path, "k")  # a new trial is progress
+
+
+@pytest.mark.parametrize("dsl, device, on_host", [("triton", "xpu", False), ("cpp", "cpu", True)])
+@pytest.mark.parametrize("require_plan", [False, True])
+def test_the_plan_workflow_is_in_a_workspace_only_when_asked_for(tmp_path, dsl, device, on_host,
+                                                                  require_plan):  # fmt: skip
+    """Off by default: a plain trial loop, as for any backend. On (the HPC workflow): the plan,
+    plan items and tuning, and the intrinsics rule only on a host."""
+    from x_forge.claude.generator import generate_workspace
+    from x_forge.config import Config
+    from x_forge.models import DSL
+
+    config = Config()
+    config.device_config.dsl, config.device_config.device = DSL(dsl), device
+    config.trial.require_plan = require_plan
+    ws = tmp_path / "ws"
+    generate_workspace(ws, config, "k", "// kernel\n", reference_code="x = 1\n")
+    text = (ws / "CLAUDE.md").read_text() + (
+        ws / ".claude" / "commands" / "optimize-kernel.md"
+    ).read_text()
+    for marker in ("--require-plan", "trial plan", "--plan-item", "--tuning"):
+        assert (marker in text) is require_plan, marker
+    assert ("omp simd" in text) is (require_plan and on_host)

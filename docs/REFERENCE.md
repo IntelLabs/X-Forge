@@ -377,6 +377,7 @@ Bedrock credentials (`AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` +
 | `TRIALS_ENABLED` | true | false = `--no-trials` | `x-forge` |
 | `TRIALS_DIR` | `./trials` | `--trials-dir` | `x-forge` |
 | `MAX_TRIALS` | 10 | `--max-trials` | `x-forge` |
+| `REQUIRE_PLAN` | false | Plan before trials: `trial plan`, each trial a plan item or `--tuning` (the HPC workflow); off, the plain trial loop | `x-forge` |
 | `BENCHMARK_MIN_EFFECT` | 0.02 | Relative difference below which two timings count as equal; a finite number above 0 | `x-forge`, `benchmark` |
 | `X_FORGE_BUILTIN_BENCHMARK` | off | `1`/`true`/`yes`/`on` = `benchmark --builtin-benchmark` | `benchmark` |
 | `X_FORGE_BASELINE_SLACK` | 1.5 | How much slower than the captured kernel a baseline may run before it is not that kernel, once the timer's own cost (`Timer floor:`) is taken off | `benchmark` |

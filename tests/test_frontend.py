@@ -4111,3 +4111,71 @@ def test_prove_blames_the_patches_at_a_row_only_once_the_base_ran_it(tmp_path, m
     got, order, _, other = _prove_rows(tmp_path, monkeypatch, crash=True)
     assert order[-3:] == [("B", "B-r1/row02", (other,))] * 2 + [("A", "A-r1/row02", (other,))]
     assert "FAIL: with the patches the model does not run where the base does" in got, got
+
+
+def test_copilot_backend_argv_and_answers(tmp_path):
+    from x_forge import agent_cli as agents
+
+    cp = agents.get("copilot")
+    assert "copilot" in agents.BACKENDS
+    stub = tmp_path / "copilot"
+    stub.write_text("")
+    stub.chmod(0o755)
+    os.environ["PATH"] = f"{tmp_path}{os.pathsep}{os.environ['PATH']}"
+    start = cp.start("go", 7)
+    assert start[1:3] == ["-p", "go"] and "--allow-all" in start
+    assert start[start.index("--max-autopilot-continues") + 1] == "7"
+    assert "--resume=s-1" in cp.resume("s-1", "more", 7)
+
+    log = ('{"type":"session.start","data":{"sessionId":"s-1"}}\n'
+           '{"type":"result","sessionId":"s-1","exitCode":0}\n')  # fmt: skip
+    assert cp.parse(log, 0) == ("s-1", False, "exit 0")
+    assert cp.parse(log.replace('"exitCode":0', '"exitCode":1'), 0)[1]
+    assert cp.auth_failed("Error: not logged in, run copilot login")
+    # Only a failed event's text, or a line outside the JSON stream, is a refusal.
+    assert cp.auth_failed('{"type":"error","data":{"message":"HTTP 401 Unauthorized"}}')
+    assert not cp.auth_failed('{"type":"result","exitCode":0,"usage":{"sessionDurationMs":403}}')
+    assert not cp.auth_failed('{"type":"assistant.message","data":{"content":"I saw a 401"}}')
+    assert not cp.auth_failed(
+        '{"type":"tool.execution_complete","data":{"result":"HTTP 403 Forbidden"}}'
+    )
+
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}")
+    argv = cp.oneshot("q", schema, tmp_path / "a.json", agents.READ_ONLY)
+    assert "--allow-tool=read" in argv and "--allow-tool=shell" not in argv
+    out = '{"type":"assistant.message","data":{"content":"```json\\n{\\"ok\\": true}\\n```"}}'
+    assert cp.oneshot_answer(out, tmp_path / "a.json") == {"ok": True}
+    with pytest.raises(agents.AgentError):
+        cp.oneshot_answer("", tmp_path / "a.json")
+
+
+def test_copilot_session_is_resumed_after_a_failure_and_usage_is_kept(tmp_path, monkeypatch):
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from x_forge.engines.claude_engine import ClaudeEngine
+
+    stub = tmp_path / "bin" / "copilot"
+    stub.parent.mkdir()
+    stub.write_text(f"""#!{sys.executable}
+import json, sys
+a = sys.argv
+if not any(x.startswith("--resume=") for x in a):
+    print(json.dumps({{"type": "session.start", "data": {{"sessionId": "s-9"}}}}, separators=(",", ":")))
+    print(json.dumps({{"type": "result", "exitCode": 1, "usage": {{"premiumRequests": 2}}}}, separators=(",", ":")))
+    sys.exit(1)
+assert "--resume=s-9" in a
+print(json.dumps({{"type": "result", "exitCode": 0, "usage": {{"premiumRequests": 3, "totalApiDurationMs": 5}}}}, separators=(",", ":")))
+""")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    cfg = SimpleNamespace(engine=SimpleNamespace(engine="copilot", max_turns=3))
+    ws = tmp_path / "ws"
+    (ws / ".claude" / "commands").mkdir(parents=True)
+    (ws / ".claude" / "commands" / "optimize-kernel.md").write_text("Optimize $ARGUMENTS.")
+    code, err = ClaudeEngine(cfg)._launch_claude(ws, "k")
+    assert (code, err) == (0, None)
+    assert json.loads((ws / "usage.json").read_text())["premium_requests"] == 5

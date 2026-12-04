@@ -30,6 +30,7 @@ from x_forge.frontend import canonical, ir, naming
 from x_forge.frontend.dtypes import STORAGE_BYTES, compute_dtype, observed, parse_quantization
 from x_forge.frontend.dtypes import canonical as canonical_dtype
 from x_forge.frontend.torch_trace import parse_traces
+from x_forge.procs import scrubbed
 
 _SIMD = re.compile(r"\[SIMD\d+ \{[^}]*\} \{[^}]*\}\]$")
 
@@ -56,8 +57,7 @@ def _env() -> dict:
     X_FORGE_TRACE_STEPS goes with them. It is set for the unitrace pass only, and an
     exported one reaching the timed pass would shorten the measurement itself.
     """
-    drop = ("ANTHROPIC_", "OPENAI_", "X_FORGE_TRACE_STEPS")
-    return {k: v for k, v in os.environ.items() if not k.startswith(drop)}
+    return scrubbed(os.environ, ("X_FORGE_TRACE_STEPS",))
 
 
 def _launch(
@@ -465,7 +465,7 @@ def run_capture(args) -> int:
 
         # The profiler's own setup: its Metrics Library on LD_LIBRARY_PATH, a flat hierarchy.
         env = UnitraceXPUProfiler(unitrace_bin=args.unitrace)._environment()
-        env = {k: v for k, v in env.items() if not k.startswith(("ANTHROPIC_", "OPENAI_"))}
+        env = scrubbed(env)
         sampling = _sampling_free() and _has_group(args.unitrace, "ComputeBasic", env)
         if sampling:
             # The interval decides whether the counters are usable at all, in both

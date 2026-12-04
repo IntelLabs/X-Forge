@@ -103,11 +103,28 @@ The variant run is `--variant`, else the spec's `default_variant`, else `bench-g
 | `dspy` (default) | A DSPy pipeline: analysis, a stage plan, one optimizer agent per stage with compile, run and compare feedback (`AGENT_STRATEGY`, `AGENT_MAX_ITERATIONS`) | The only engine that reads `--stages` and `--no-correctness`; loads the knowledge base with `KNOWLEDGE_BASE_ENABLED` |
 | `claude` | Generates an agent workspace and, with `--auto-launch`, runs `claude -p "/optimize-kernel <name>"` in it | Without `--auto-launch` it prints the command to run yourself |
 | `codex` | The same workspace, with `AGENTS.md` and `.codex/agents/` made from it, run by `codex exec` | `--auto-launch` as for `claude` |
+| `copilot` | The same workspace with `AGENTS.md`, run by the GitHub Copilot CLI (`copilot -p --autopilot`) | `--auto-launch` as for `claude` |
 | `dspy-agent` | The same workspace, driven by a DSPy tool-calling agent | Always runs; the knowledge base of its DSL and device is inlined into its instructions |
 
-`claude`, `codex` and `dspy-agent` are the workspace engines. The LLM settings
+`claude`, `codex`, `copilot` and `dspy-agent` are the workspace engines. The LLM settings
 (`LLM_MODEL`, `OPENAI_API_BASE`, `OPENAI_API_KEY`) reach the agent CLIs as their own
 variables ([REFERENCE.md](REFERENCE.md#set-by-x-forge-for-the-programs-it-starts)).
+
+`copilot` needs the [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli)
+on `PATH` and an account with Copilot access: run `copilot login` once, or set
+`COPILOT_GITHUB_TOKEN`. No OpenAI or Anthropic key is used and `LLM_MODEL` is ignored; choose the
+model with `X_FORGE_COPILOT_MODEL` (default: the account's). Organization policy
+(model availability, MCP, data handling) applies as it does to `copilot` itself.
+Example: `x-forge --engine copilot --auto-launch --input k.py --workspace ws`.
+A session is bounded by `X_FORGE_AGENT_TIMEOUT` (default 6 h; `claude` and `codex` kernel sessions are bounded only when it is set) and, if it fails rather than stops,
+resumed up to `X_FORGE_COPILOT_RETRIES` times (default 2); a refused login is not retried. The
+premium requests and durations it used are printed and kept in `<workspace>/usage.json`.
+`tests/test_copilot_integration.py` runs the whole path on a GPU host (`X_FORGE_COPILOT_INTEGRATION=1`).
+
+Why the CLI and not the [Copilot SDK](https://github.com/github/copilot-sdk): the SDK drives that
+same CLI over JSON-RPC, so it would add a dependency to the core and a second process protocol
+for what `copilot -p --output-format json` already gives every workspace engine here: headless
+runs, session ids to resume, a JSONL event log and the user's own sign-in and policy.
 
 The session hands mechanical work to helper agents: `tool-runner` runs `x-forge-skill`
 and reports its output and profiles. They run on the session's model unless `LLM_FAST_MODEL`

@@ -1154,8 +1154,8 @@ def _git_revision(repo: Path) -> dict:
 def _add_optimize_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--engine", default=os.environ.get("X_FORGE_AGENT") or "claude",
-        choices=("claude", "codex", "dspy-agent"),
-        help="the agent CLI (claude, codex) for every agent of the run, or dspy-agent for the "
+        choices=("claude", "codex", "copilot", "dspy-agent"),
+        help="the agent CLI (claude, codex, copilot) for every agent of the run, or dspy-agent for the "
         "kernels (default: $X_FORGE_AGENT, else claude)",
     )  # fmt: skip
     p.add_argument(

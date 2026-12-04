@@ -50,6 +50,16 @@ source and is worth more doubt.
 {% if workload == "vision" -%}
 The workload: {{ batch }} x {% if frames > 1 %}{{ frames }} frames{% else %}one image{% endif %} of
 {{ width }}x{{ height }} over {{ steps }} denoising steps.
+{% if ability %}The workload is the model's **{{ ability }}** mode, which this framework did not serve until
+the patch this run is measuring. So the request has to select that mode and carry its input:
+a launcher that falls back to the mode the framework always served would run, succeed, and
+measure the wrong workload. If you cannot find how to ask for it on the patched stack, that
+is `{"error": ...}` -- not a reason to capture something else.
+{% endif %}
+{% if input_audios %}The model is given {{ input_audios | length }} input sound file(s): {{ input_audios | join(", ") }}.
+Their duration decides how many frames the model runs, so pass them as the mode expects
+rather than resampling or trimming them here.
+{% endif %}
 {% if input_images %}The model is given {{ input_images | length }} input image(s), the ones to edit or to
 condition on, and this is the model's input, not a reference to compare against:
 {% for img in input_images %}
@@ -133,7 +143,12 @@ build of the stack is measured) and {{ python }} otherwise, and writes into $RAW
    the dtype by torch's name of the element stored (uint8 for packed sub-byte formats); when
    {{ quantization | tojson }} is not auto, it verbatim, with ":<dtype>" added if it names none
    {%- if workload == "text" %} -- "kv_cache": the element dtype the KV cache is stored in,
-   by torch's name ({{ kv_cache | tojson }} verbatim when it is not auto){% endif %} -- and
+   by torch's name ({{ kv_cache | tojson }} verbatim when it is not auto){% endif %}. Those
+   are values, compared field by field against what the run asked for, so a sentence put in
+   one of them refuses the capture it describes: a request this mode cannot honour -- a
+   quantization of weights it never loads, denoise steps in a mode with no denoise loop --
+   is recorded as the value that ran, and the reason goes in "notes", where it is read and
+   not compared. Say it there; do not leave it out and do not write it into the field -- and
    every setting that changes what runs}, "device": {"type", "name"}, "repeats": <how many
    times the process ran the identical workload, warm-up included>} -- work done once (model
    load, a first-use prepack or JIT) kept before them.{% if workload == "text" %} Runs that

@@ -41,13 +41,117 @@ interpreter is {{ python }}.
    into the next, so a rounding difference grows with every step; at step 1 it has not grown
    yet, and a real defect still stands out by orders of magnitude. Switch off anything that
    makes one run differ from the next: CPU or layerwise offload, autotuning.
- - generate.sh must also honour `XE_FORGE_NATIVE=1`: the same run, with the framework's own
-   plain-torch path instead of your new op -- vLLM's `custom_ops: ["none"]` (or `-<op name>`
-   for one op) and the torch/SDPA attention backend. Nothing else changes: same weights, same
-   seed, same precision. That is the reference the check compares you against, and the two
-   wall times are the op gain your patch is worth.
+ - generate.sh must also honour `XE_FORGE_NATIVE=1`: the same run, on **what could already
+   run this model before your patch**. Nothing else changes: same weights, same seed, same
+   precision. That is the reference the check compares you against.
+{% if abilities %}   `{{ abilities }}` is a reading of what the model's own implementation offers and what
+   this framework serves of it, one row per mode, with the lines each claim rests on. Read it
+   before you decide what to add: a framework that cannot run this model at all still has to
+   be given **one** mode first, and that file says which modes exist, which need weights that
+   are not published, and which the framework's fallback can already run. Check the lines it
+   cites rather than adopting them -- a swept row's citations are not always sound.
 {% endif %}
- - Write PR.md here: the pull-request description, in the repository's own template if it has
+{% if missing | default("op") == "ability" and phase | default("all") == "write" %}   An **ability** was missing here, not the model: the framework already runs
+   {{ model }}, and what it has no path for is {{ what }}.
+   THIS SESSION WRITES THE PATCH; A SECOND ONE JUDGES IT. Judging needs a reference arm --
+   the framework's own fallback for this mode, or the model's own implementation -- and
+   wiring that, running it and comparing is long work that would otherwise happen at the end
+   of this session, carrying everything you read to get here on every step of it. So leave
+   `XE_FORGE_NATIVE=1` unimplemented, and do not run `xe-forge-skill patch check`: the next
+   session starts small, from what you hand it, and does both.
+   Read the model's own implementation{% if reference %} at `{{ reference }}`{% endif %} at every seam and
+   follow it rather than inventing an equivalent: the front end that turns the input into
+   what the model consumes (every constant: window and hop sizes, bin counts, clamping, axis
+   order, normalization), what the sampler does with the new stream at each step, how lengths
+   are negotiated and rounded, and what reaches the output.
+   generate.sh must honour **`XE_FORGE_CONDITION=0`**: the same workload, same weights, same
+   seed, with the ability's new input **withheld** -- the request without it. Run generate.sh
+   once each way before you stop, and confirm the outputs differ and nothing failed.
+{%- elif missing | default("op") == "ability" %}   An **ability** was missing here, not the model: the framework already runs
+   {{ model }}, and what it has no path for is {{ what }}.
+   What can judge that is whatever on this machine can already run **this mode** -- which is
+   not the same question as what can run the model. Take the first of these that holds, and
+   say in "notes" which one you took and why the ones above it did not:
+     1. **the framework's own fallback** for a mode it has no native path for -- the general
+        library it depends on, which is the framework's choice and is named in its own code.
+        It runs the model, but that is not enough: it has to run *this mode*. Check that
+        before relying on it{% if ability_fallback %}; an earlier read says `{{ ability_fallback }}`
+        covers it, which is a claim to confirm, not a fact{% endif %}.
+     2. **the model's own implementation**{% if reference %}, at `{{ reference }}`{% endif %} -- correct by definition, and
+        commonly too large for this card or needing weights that are not published. Use its
+        own documented way of running small: the quantization, the offloading and the
+        smallest shape it supports, and the weights its own loader wants, which are often
+        packed differently from the ones the target loads. Several attempts are fine; what is
+        not is inventing a way to make it fit that the project does not have -- a quantization
+        of your own, a resharding, a hand-written offload. "It does not fit" is then a
+        result, recorded with the number that stopped it (what it asked for against what this
+        card has), not a failure. If it does run, record the exact command: the next ability
+        judged this way starts from it instead of finding out again.
+        **Leave this arm until last.** Write the patch, make generate.sh run it, and only then
+        wire this arm into it. The two do not compete for your attention unless you let them,
+        and they share one budget: a session that runs out while fighting a reference has
+        neither, while one that runs out after the patch still has the patch -- the check then
+        judges it by the weaker gate and says so.
+     3. **nothing** -- then there is no arm, `XE_FORGE_NATIVE=1` has nothing to name, and you
+        must not invent one. Put in patched.json `"reference_unavailable": "<the number that
+        stopped it>"` -- the memory the reference needs against this card's, the weight that
+        is not published. The check records it and marks the patch unvalidated, so the flow
+        continues and nobody later reads it as judged. An empty reason is the one thing that
+        is not allowed here: it turns "nothing could check this" into "this was skipped".
+   Whichever you take, generate.sh must honour **`XE_FORGE_CONDITION=0`**: the same workload, same
+   weights, same seed, with the ability's new input **withheld** -- what the framework did
+   before, which for a conditioning input means the request without it. The check runs that
+   and requires the artifacts to **differ**: if they match stage for stage, the patch accepts
+   the input and does not condition on it, and that is a FAIL. It is a weak gate on purpose
+   -- it establishes that the input is read, never that it is read correctly.
+   Reading it correctly is yours to establish, because only the model's own implementation
+   says what correct is. Follow it at every seam rather than inventing an equivalent: the
+   front end that turns the input into what the model consumes (every constant of it: window
+   and hop sizes, bin counts, clamping, axis order, normalization), what the sampler does
+   with the new stream at each step, how lengths are negotiated and rounded, and what reaches
+   the output. For each of those, name the reference file and line you followed in PR.md.
+   Where the reference's own output can be reproduced here, compare against it and say how;
+   where it cannot -- it needs more memory than this machine has, or weights that are not
+   published -- say that plainly in "notes" rather than claiming a parity you did not
+   measure. An ability that runs, answers, and ignores its input looks identical to a working
+   one in every structural check, so an unmeasured claim is worse than an admitted gap.
+{%- elif missing | default("op") == "model" %}   A whole architecture was missing here, so there is no op of yours to switch off: the
+   framework could not run this model natively at all. The reference is the framework's own
+   generic path for an unsupported architecture -- its diffusers backend (`backend
+   "diffusers"`, which is what it fell back to before) on the same checkpoint. Do not use
+   your new pipeline with its attention backend changed: that compares your patch against
+   itself and measures nothing. If the framework has no such generic path, say so in
+   "notes" and leave the reference out rather than inventing one.
+{%- else %}   One op was missing, so the reference is the framework's own plain-torch path instead of
+   that op -- vLLM's `custom_ops: ["none"]` (or `-<op name>` for one op) and the
+   torch/SDPA attention backend, with your new op unused.
+{%- endif %}
+   A WORD ON THE TWO WALL TIMES the check records from this pair. They come from the
+   correctness run, which is `XE_FORGE_CHECK_STEPS` steps (default 1) and includes loading
+   the model, so on a model that loads for 30 s and computes for 5 s they are a measurement
+   of the load and nothing else. The check therefore reports them as "check run (s)" and
+   their ratio as "check ratio (load-dominated, not a speed figure)", and nothing else. A
+   speed figure worth quoting is a warm one at the measured workload's step count, with the
+   load excluded -- do not write one in PR.md from these numbers.
+{% endif %}
+{% if phase | default("all") == "write" %} - Write PR.md here: the pull-request description, in the repository's own template if it has
+   one -- what changes, why, and, for each seam, the reference file and line you followed.
+   Leave its test sections as a list of what you ran; the next session completes them. Write
+   no timing or accuracy number yourself.
+ - Write patch.json here: {"python": "<the layered venv's python>", "repo": "<the clone's
+   directory name under {{ repos }}>", "base": "<base commit>", "package": "<the module the
+   patch changes, importable>"}, plus "reference_python" and "trust_remote_code" where they
+   apply, as the check reads them.
+
+Write {{ answer }} once the patch is committed, built, and generate.sh has run both ways:
+patch.json's content plus "phase": "write", "notes": "<what the patch adds>", and
+"handoff" -- everything the next session needs and nothing it can read itself in one
+command. Keep it short (the whole file well under 4 kB): {"seams": ["<what> follows
+<reference file:line>", ...], "run": "<how generate.sh was run, with which inputs, and how
+long one run takes>", "tests": "<the unit-test command and its result>", "env": "<how the
+venv was built, and any trap on the way>", "open": ["<what you could not settle>", ...]}.
+Or {"error": "<why>", "next_step": "<what a person would do>"}.
+{%- else %} - Write PR.md here: the pull-request description, in the repository's own template if it has
    one -- what changes, why, how it was tested, what is left to its owner. Write no timing or
    accuracy number yourself: the check appends the measured ones, and fails without the file.
  - Write patch.json here: {"python": "<the layered venv's python>", "repo": "<the clone's
@@ -70,9 +174,11 @@ interpreter is {{ python }}.
    activation quantization included: a dequantized one is stable and wrong.
 {% else %}   The reference is generate.sh again with `XE_FORGE_NATIVE=1`, and the two outputs are
    compared stage by stage (`quality.json`): the earliest stage present is the gate, because
-   the later ones have amplified the difference. The op gain is reported with the verdict.
+   the later ones have amplified the difference. The verdict carries no speed figure: what
+   the patch is worth is measured warm, later, by --prove and per workload.
 {% endif %}   A FAIL there is the patch's: fix it, never the check.
 
 Write {{ answer }}: patch.json's content with "notes": "<what the patch adds and how it was
 verified>", once the check passes; or {"error": "<why>", "next_step": "<what a person would
 do>"}.
+{%- endif %}

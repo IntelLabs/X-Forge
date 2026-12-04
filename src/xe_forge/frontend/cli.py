@@ -16,8 +16,9 @@ import time
 from pathlib import Path
 
 import xe_forge
+from xe_forge.frontend import CACHE
 
-COMMANDS = ("optimize", "run", "calibrate")
+COMMANDS = ("optimize", "run", "calibrate", "abilities")
 SRC_DIR = Path(xe_forge.__file__).resolve().parents[1]
 REPO_DIR = SRC_DIR.parent
 
@@ -67,6 +68,15 @@ def _shapes(ops, top: int | None = 12) -> list[dict]:
     ]  # fmt: skip
 
 
+def _json_or_empty(path: Path) -> dict:
+    """A JSON object from ``path``; {} when the file is missing, unreadable or not an object."""
+    try:
+        got = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
 def _agent(step: str, template: str, context: dict, cwd: Path, answer: str, python, turns):
     """One agent step; None when it gave no answer (the reason is printed)."""
     from xe_forge.frontend import agent
@@ -98,6 +108,8 @@ WORKLOADS = {
         "width",
         "frames",
         "input_images",
+        "input_audios",
+        "input_videos",
         "prompt",
         "negative_prompt",
     ),
@@ -133,6 +145,27 @@ def _add_workload_args(p: argparse.ArgumentParser) -> None:
                    "several references. Its size decides the shapes the model runs at, so "
                    "it is part of what a capture is: a capture made with one image is not "
                    "a capture made with another")  # fmt: skip
+    p.add_argument("--input-audio", action="append", default=[], metavar="PATH",
+                   help="a sound file the model takes as input [vision]: what drives an "
+                   "audio-conditioned video, or the clip being re-dubbed. Repeatable. Its "
+                   "duration decides the frame count the model runs at, so like an input "
+                   "image it is part of what the capture is")  # fmt: skip
+    p.add_argument("--input-video", action="append", default=[], metavar="PATH",
+                   help="a video the model takes as input [vision]: the clip being "
+                   "regenerated, re-dubbed or used as a reference. Repeatable")  # fmt: skip
+    p.add_argument("--output-kind", action="append", default=[],
+                   choices=("image", "video", "audio"), metavar="KIND",
+                   help="what the run expects back [vision]. Repeatable. The picture side is "
+                   "derived -- one frame is an image, several are a video -- so this is for "
+                   "saying that sound is part of the output, which no frame count implies. "
+                   "With the inputs, it is what chooses the ability a run asks for")  # fmt: skip
+    p.add_argument("--input", action="append", default=[], dest="input_any", metavar="PATH",
+                   help="an input of any kind [vision], sorted into images, sound files and "
+                   "videos by its suffix -- the same as the three flags above, without "
+                   "having to say which. The kind is still recorded separately, because a "
+                   "capture made with a sound file is not a capture made with an image: one "
+                   "file's size sets the shapes the model runs at, another's duration sets "
+                   "the frame count. An unknown suffix is an error, not a guess")  # fmt: skip
     p.add_argument("--frames", type=int, default=1,
                    help="frames to generate [vision]; 1 is a still image. A video model "
                    "may round this up -- LTX wants 8k+1 -- so record what actually ran")  # fmt: skip
@@ -140,6 +173,49 @@ def _add_workload_args(p: argparse.ArgumentParser) -> None:
                    "Part of what a capture is, as the input images are")  # fmt: skip
     p.add_argument("--negative-prompt", help="the negative prompt [vision], for a pipeline "
                    "that takes one")  # fmt: skip
+
+
+# What kind of input a file is. Read from the system's own mime database rather than a list
+# kept here: a list of suffixes is a thing to maintain and to be wrong about, and this
+# question already has an answer on every machine -- it even types an OpenEXR frame
+# (image/aces). The kind has to be known before any agent runs, because the workload's
+# identity and the ability a run asks for are both built from it at parse time, so asking a
+# model to type a filename would be both slower and less certain than asking the OS.
+def input_kind(path: str) -> str | None:
+    """ "image", "audio" or "video" for ``path``, or None when the system cannot say."""
+    import mimetypes
+
+    mime = mimetypes.guess_type(str(path))[0]
+    kind = (mime or "").split("/", 1)[0]
+    return kind if kind in ("image", "audio", "video") else None
+
+
+def sort_inputs(a) -> None:
+    """Fold ``--input`` into the typed lists, so only the kinds are carried onward.
+
+    One flag to pass and three fields recorded: the kind has to survive into the workload
+    or two captures that ran different work compare as the same, and the capture agent is
+    told "a sound file" where it was given a picture.
+    """
+    buckets = {"image": "input_image", "audio": "input_audio", "video": "input_video"}
+    for path in getattr(a, "input_any", None) or []:
+        kind = input_kind(path)
+        if kind is None:
+            raise SystemExit(
+                f"xe-forge: --input {path}: this machine's mime database does not call it an "
+                "image, a sound file or a video. Say which with --input-image, --input-audio "
+                "or --input-video"
+            )
+        field = buckets[kind]
+        setattr(a, field, [*(getattr(a, field, None) or []), path])
+    a.input_any = []
+
+
+def input_modalities(a) -> list[str]:
+    """The kinds this run gives the model, as the ability list spells them."""
+    got = [k for k, f in (("image", "input_image"), ("audio", "input_audio"),
+                          ("video", "input_video")) if getattr(a, f, None)]  # fmt: skip
+    return got
 
 
 def workload(a) -> dict:
@@ -152,11 +228,13 @@ def workload(a) -> dict:
     out = {}
     for k in WORKLOADS[a.workload]:
         v = getattr(a, k, None)
-        if k == "input_images":
+        if k in ("input_images", "input_audios", "input_videos"):
             # Resolved and sorted: the same images given in another order, or by a relative
             # path, are the same work. Empty becomes None so a capture that never recorded
             # the field still matches -- the trap quantization already taught us.
-            paths = getattr(a, "input_image", []) or []
+            one = {"input_images": "input_image", "input_audios": "input_audio",
+                   "input_videos": "input_video"}[k]  # fmt: skip
+            paths = getattr(a, one, []) or []
             v = sorted(str(Path(x).resolve()) for x in paths) or None
         out[k] = v
     return out
@@ -182,6 +260,38 @@ def _model_id(name: str) -> str:
     return name.lower()
 
 
+def _input_match(want, have) -> bool:
+    """Whether a recorded set of inputs is the one asked for, for any kind of input.
+
+    A run asks with resolved paths; a launcher may honestly record a count instead -- the
+    first video-input capture recorded ``input_videos: 1`` against a request holding the
+    clip's path, and the comparison refused a capture that was already parsed at 99.6%.
+    Neither form is wrong: the path identifies the file, the count identifies how much work
+    there was. So paths are compared when both sides have them, and counts when either side
+    only knows that much. Nothing (None, 0, []) means nothing on both sides.
+    """
+
+    def paths(value):
+        # A count is not a path. Handed one, _image_paths would resolve the number itself
+        # into a filename under the working directory and compare that.
+        if isinstance(value, (bool, int)):
+            return None
+        return _image_paths(value)
+
+    def count(value):
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, int):
+            return value
+        got = paths(value)
+        return len(got) if got else 0
+
+    a, b = paths(want), paths(have)
+    if a is not None and b is not None:
+        return a == b
+    return count(want) == count(have)
+
+
 def _image_paths(value) -> list[str] | None:
     """The image paths in a recorded or requested ``input_images``, resolved and sorted.
 
@@ -204,8 +314,8 @@ def _image_paths(value) -> list[str] | None:
 def _same_workload(want: dict, have: dict) -> bool:
     """Whether a capture is of the workload asked for, comparing each field as it means."""
     for key in want:
-        if key == "input_images":
-            if _image_paths(want[key]) != _image_paths(have.get(key)):
+        if key in ("input_images", "input_audios", "input_videos"):
+            if not _input_match(want[key], have.get(key)):
                 return False
         elif key in ("prompt", "negative_prompt"):
             # No prompt is written two ways and means one thing. The CLI leaves the field
@@ -287,8 +397,6 @@ def capture(
     first and capture runs again on the patched stack (``stack.json``), a few rounds at most.
     ``refused``: the problems the named read found in this launcher's last capture.
     """
-    from xe_forge.frontend import CACHE
-
     # runtime_keys: the launcher must record exactly the fields the reuse check reads back,
     # or a good capture is refused for a field it never wrote.
     context = {"model": a.model, "framework": a.framework, "cache": CACHE,
@@ -297,7 +405,8 @@ def capture(
                **workload(a), "inputs": getattr(a, "inputs", None) or {},
                "precision": getattr(a, "precision", "auto"),
                "quantization": getattr(a, "quantization", "auto"),
-               "kv_cache": getattr(a, "kv_cache", "auto"), "refused": refused or []}  # fmt: skip
+               "kv_cache": getattr(a, "kv_cache", "auto"), "refused": refused or [],
+               "ability": getattr(a, "ability", None)}  # fmt: skip
     for round_ in range(1, 4):
         got = _agent("capture", "frontend-capture.md.j2", context, run_dir, "captured.json",
                      python, turns)  # fmt: skip
@@ -317,7 +426,18 @@ def capture(
         print(f"capture: {a.framework} lacks {got['unsupported']} {got.get('what')} "
               f"({got.get('reason')}); a patch first", flush=True)  # fmt: skip
         work = run_dir / f"patch-{round_}"
-        ctx = {**context, "what": got.get("what"), "reason": got.get("reason"), "repos": repos}
+        # "missing" carries the KIND, not just the name: the reference a patch is measured
+        # against depends on it (frontend-patch.md.j2). Without it the template could only
+        # state the missing-op rule -- "the framework's own plain-torch path instead of your
+        # new op" -- and a patch that added a whole pipeline had no op to switch off, so the
+        # agent compared its new pipeline against the same new pipeline with SDPA attention.
+        # That is not a baseline, and it is what runs/sglang-{pixart-sigma,cogvideox-2b}
+        # reported as an op gain (0.945 and 1.038).
+        ctx = {**context, "missing": got["unsupported"], "what": got.get("what"),
+               "reason": got.get("reason"), "repos": repos,
+               "reference": getattr(a, "reference", None), "ability_fallback": None,
+               "abilities": str(a.abilities) if getattr(a, "abilities", None)
+               else None}  # fmt: skip
         if (
             _agent("patch", "frontend-patch.md.j2", ctx, work, "patched.json", python, turns)
             is None
@@ -325,7 +445,7 @@ def capture(
             return 1, python
         check = ["patch", "check", str(work), "--repos", str(repos), "--framework-python",
                  python, "--model", a.model, "--batch", str(a.batch), "--input-len",
-                 str(getattr(a, "input_len", 0))]  # fmt: skip
+                 str(getattr(a, "input_len", 0)), "--missing", got["unsupported"]]  # fmt: skip
         # An image or a video has no token to teacher-force, but it still has a reference:
         # `patch check` runs generate.sh a second time with XE_FORGE_NATIVE=1 -- the
         # framework's own plain-torch path for the same op -- and compares the two, stage by
@@ -346,6 +466,183 @@ def capture(
                                     indent=1) + "\n")  # fmt: skip
     print("capture: still unsupported after 3 patches", file=sys.stderr)
     return 1, python
+
+
+def swept_abilities(a, run_dir: Path, turns: int) -> int:
+    """0, having set ``a.abilities`` when a sweep was wanted and is now on disk.
+
+    Default for a vision run that names the framework's source: what the framework serves of
+    a model is not something a capture can discover -- a capture asks for what it can and
+    passes, so an absent ability is silent. Cached on the trees' commits, because the answer
+    is a reading of code rather than a measurement of a device, and a sweep costs about what
+    a capture does.
+    """
+    if (
+        a.workload != "vision"
+        or getattr(a, "abilities", None)
+        or not getattr(a, "target", None)
+        or (run_dir / "capture.json").is_file()
+    ):
+        return 0
+    from xe_forge.frontend.abilities import cache_path
+
+    reference = getattr(a, "reference", None)
+    reference_repo = getattr(a, "reference_repo", None)
+    cached = cache_path(CACHE, a.model, a.framework, a.target, reference or "")
+    if cached.is_file():
+        print(f"run: the ability sweep is cached -- {cached}", flush=True)
+    else:
+        sweep = ["abilities", "-o", str(cached.parent / cached.stem), "--model", a.model,
+                 "--framework", a.framework, "--framework-python", a.framework_python,
+                 "--target", a.target, "--max-turns", str(turns)]  # fmt: skip
+        if reference:
+            sweep += ["--reference", reference]
+        elif reference_repo:
+            sweep += ["--reference-repo", reference_repo]
+        if main(sweep) != 0:
+            print("run: the ability sweep did not hold", file=sys.stderr)
+            return 1
+        answer = cached.parent / cached.stem / "abilities.json"
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(answer, cached)
+    a.abilities = cached
+    return 0
+
+
+def port(a, python: str, run_dir: Path, turns: int, repos: Path) -> tuple[int, str]:
+    """(exit code, the interpreter the run continues under): add one ability, before capture.
+
+    The patch step inside ``capture`` is reactive -- it fires when the capture agent reports
+    the framework cannot run something. An ability is not that: the framework runs the model,
+    and serves a different mode of it, so a capture of the mode it does serve succeeds and
+    measures the wrong workload. Nothing in a capture can notice. So this runs first, from a
+    row of an ``xe-forge abilities`` answer that a person picked, and hands the capture a
+    patched stack the same way a patch round does (``stack.json``).
+    """
+    work = run_dir / "port"
+    stack = run_dir / "stack.json"
+    wrote = _json_or_empty(work / "patched.json")
+    split_pending = wrote.get("phase") == "write" and not (work / "validated.json").is_file()
+    if (work / "patch.json").is_file() and not split_pending:
+        # Already ported in an earlier run of this directory: one session, or both halves.
+        return 0, json.loads((work / "patch.json").read_text())["python"]
+
+    from xe_forge.frontend.abilities import output_kinds, select
+
+    row = {}
+    if getattr(a, "abilities", None):
+        answer = json.loads(Path(a.abilities).read_text())
+        if not a.ability:
+            # Nothing named: the kinds this run gives and expects choose the mode, which is
+            # reproducible where a name typed by hand is not. An ambiguous or already-served
+            # match is refused rather than resolved by rank.
+            row, why = select(answer, input_modalities(a), output_kinds(a))
+            if row is None:
+                print(f"port: {why}", file=sys.stderr)
+                return 1, python
+            a.ability = row.get("name")
+            print(f"port: {a.ability} chosen -- {why}", flush=True)
+        else:
+            # A row's name is prose a sweep wrote, not an identifier anyone can retype. So an
+            # exact match first, then one unique case-insensitive containment -- and an
+            # ambiguous one is refused rather than guessed, since the next step patches a
+            # framework on the strength of it.
+            all_rows = [r for r in answer.get("abilities") or [] if isinstance(r, dict)]
+            rows = [r for r in all_rows if r.get("name") == a.ability]
+            if not rows:
+                want = a.ability.lower()
+                rows = [r for r in all_rows if want in str(r.get("name", "")).lower()]
+            if len(rows) != 1:
+                names = "; ".join(str(r.get("name")) for r in all_rows)
+                what = "matches no ability" if not rows else f"matches {len(rows)} abilities"
+                print(f"port: {a.ability!r} {what} in {a.abilities}. It holds: {names}",
+                      file=sys.stderr)  # fmt: skip
+                return 1, python
+            a.ability = rows[0].get("name") or a.ability
+            row = rows[0]
+            if row.get("state") == "served":
+                print(f"port: {a.ability} is already served -- capture it, do not port it",
+                      file=sys.stderr)  # fmt: skip
+                return 1, python
+    # The row's own findings, verbatim, so the agent follows them instead of re-deriving
+    # them -- and re-checks them, since a swept row's citations are not always sound.
+    why = [f"the reference serves it at {row.get('reference')}" if row.get("reference") else
+           "the reference serves it; this framework has no path for it"]  # fmt: skip
+    if row.get("missing_inputs"):
+        why.append("inputs it has nowhere: " + ", ".join(map(str, row["missing_inputs"])))
+    if row.get("needs_weights") and str(row["needs_weights"]).lower() not in ("none", "no"):
+        why.append(f"weights it needs: {row['needs_weights']}")
+    if row.get("target_seams"):
+        why.append("seams a previous read named (check them): "
+                   + ", ".join(map(str, row["target_seams"])))  # fmt: skip
+    if row.get("citations_suspect"):
+        why.append("that read's citations were found unsound once: trust none of them unread")
+    context = {"model": a.model, "framework": a.framework, "cache": CACHE,
+               "workload": a.workload, "runtime_keys": WORKLOADS[a.workload],
+               "framework_notes": getattr(a, "framework_note", []) or [],
+               **workload(a), "inputs": getattr(a, "inputs", None) or {},
+               "precision": getattr(a, "precision", "auto"),
+               "quantization": getattr(a, "quantization", "auto"),
+               "kv_cache": getattr(a, "kv_cache", "auto"), "refused": [],
+               "missing": "ability", "what": a.ability, "reason": "; ".join(why),
+               "repos": repos, "reference": getattr(a, "reference", None),
+               "ability_fallback": row.get("fallback_serves"),
+               "abilities": str(a.abilities) if getattr(a, "abilities", None)
+               else None}  # fmt: skip
+    print(f"port: {a.framework} does not serve {a.ability}; a patch first", flush=True)
+    # Two sessions, not one. Judging the patch -- wiring a reference arm, running it,
+    # comparing -- is the long end of the work, and done by the session that wrote the
+    # patch it carries everything that session read: in the LTX-2.5 A2V port it ran at
+    # 315k-456k tokens of context, re-read on every step, about half the port's $18.91.
+    # The writer hands a short summary (patched.json "handoff") to a validator that starts
+    # small, as the abilities sweep hands a digest to its verify pass.
+    if not split_pending:
+        if _agent("port", "frontend-patch.md.j2", {**context, "phase": "write"}, work,
+                  "patched.json", python, turns) is None:  # fmt: skip
+            return 1, python
+        wrote = _json_or_empty(work / "patched.json")
+    # agent.run starts each session with a fresh session.log and prompt.md; keep the
+    # writer's under their own names, for the record and for the cost of each half.
+    for name, kept in (("session.log", "session-write.log"), ("prompt.md", "prompt-write.md")):
+        if (work / name).is_file() and not (work / kept).is_file():
+            (work / name).rename(work / kept)
+    patch = _json_or_empty(work / "patch.json")
+    vctx = {**context, "handoff": json.dumps(wrote.get("handoff") or {}, indent=1),
+            "repo": patch.get("repo", "<see patch.json>"),
+            "base": patch.get("base", "<see patch.json>")}  # fmt: skip
+    print(f"port: patch written; a second session judges it ({work / 'validated.json'})",
+          flush=True)  # fmt: skip
+    judged = _agent("port-validate", "frontend-port-validate.md.j2", vctx, work,
+                    "validated.json", python, turns)  # fmt: skip
+    if judged is None:
+        return 1, python
+    check = ["patch", "check", str(work), "--repos", str(repos), "--framework-python", python,
+             "--model", a.model, "--batch", str(a.batch), "--input-len",
+             str(getattr(a, "input_len", 0)), "--missing", "ability"]  # fmt: skip
+    # Not --no-reference: an ability has no arm that could run it before, but it does have a
+    # gate -- `patch check --missing ability` runs generate.sh with XE_FORGE_CONDITION=0, the
+    # same workload without the new input, and fails a patch whose output does not change.
+    if "prompts" in context["inputs"]:
+        check += ["--prompt-file", context["inputs"]["prompts"]["file"]]
+    if str(context["precision"]).startswith(("float", "bfloat")):
+        check += ["--precision", context["precision"]]
+    # The agent says when nothing on this card could judge its patch, and why. The flow goes
+    # on -- an unjudgeable ability is still worth having -- but the record carries the reason
+    # and validated=false, so it cannot later be read as a patch that passed.
+    # The validator decides whether anything could judge it; the writer never tried.
+    answered = {**_json_or_empty(work / "patched.json"), **judged}
+    if answered.get("reference_unavailable"):
+        check += ["--reference-unavailable", str(answered["reference_unavailable"])]
+        print(f"port: nothing here can judge it -- {answered['reference_unavailable']}",
+              flush=True)  # fmt: skip
+    if _tool(python, *check) != 0:
+        print(f"port: the patch in {work} does not pass its check", file=sys.stderr)
+        return 1, python
+    python = json.loads((work / "patch.json").read_text())["python"]
+    rounds = json.loads(stack.read_text())["patches"] if stack.is_file() else []
+    stack.write_text(json.dumps({"python": python, "patches": [*rounds, str(work)]},
+                                indent=1) + "\n")  # fmt: skip
+    return 0, python
 
 
 def name_and_read(a, cap, run_dir: Path, python: str, turns: int, repos: Path) -> tuple[int, str]:
@@ -843,6 +1140,129 @@ def main(argv: list[str]) -> int:
         _use_agent(a)
         return calibrate.main(a.output, a.read_bytes, a.matmul_n, a.iters, a.dtypes)
 
+    if command == "abilities":
+        # Before a capture, not inside one: a capture starts from a workload that must run,
+        # and this starts from a model whose reference does more than the framework serves.
+        # The listing tool is name-based and wrong in both directions (see the template), so
+        # the step is an agent reading both trees, with the listing as its starting point.
+        p = argparse.ArgumentParser(prog="xe-forge abilities", allow_abbrev=False)
+        p.add_argument("-o", "--output", type=Path, required=True, help="where the answer goes")
+        p.add_argument("--model", required=True, help="HF id or local path")
+        p.add_argument("--framework", required=True, help="what serves it today")
+        p.add_argument("--framework-python", required=True, help="the framework's interpreter")
+        p.add_argument("--target", required=True, help="the framework's source tree to read")
+        p.add_argument("--reference", help="the model's own implementation, already on disk")
+        p.add_argument("--reference-repo", help="clone it instead, read-only, under --repos")
+        p.add_argument("--repos", type=Path, default=Path("repos"), help="where clones live")
+        p.add_argument("--filter", default="", help="the model family, when a tree holds many")
+        # Default: sweep, then check what was swept, then join. Two sessions rather than one
+        # doing both work items, which cost 4.5x the wall clock for the same reading because
+        # the first answer rode in context on every later call. Each half is also a flag of
+        # its own, for re-running one without the other.
+        p.add_argument(
+            "--sweep-only", action="store_true",
+            help="find and rank the abilities, and skip the check of them",
+        )  # fmt: skip
+        p.add_argument(
+            "--verify", metavar="ABILITIES_JSON",
+            help="check the rows of an answer already written, and nothing else: no sweep, "
+            "no ranking",
+        )  # fmt: skip
+        p.add_argument("--max-turns", type=int, default=120)
+        p.add_argument(
+            "--engine", default=os.environ.get("XE_FORGE_AGENT") or "claude",
+            choices=("claude", "codex", "dspy-agent"),
+            help="the agent CLI (default: $XE_FORGE_AGENT, else claude)",
+        )  # fmt: skip
+        a = p.parse_args(rest)
+        _use_agent(a)
+        # No reference is a narrower question, not a missing argument: the fallback alone says
+        # which modes this deployment can already run that the target cannot be asked for.
+        if not a.reference and not a.reference_repo:
+            print("abilities: no reference given -- the fallback is the only source of rows "
+                  "and the only thing that could judge a port of one", flush=True)  # fmt: skip
+        if a.sweep_only and a.verify:
+            raise SystemExit("xe-forge abilities: --sweep-only and --verify do opposite halves")
+        if a.verify and not Path(a.verify).is_file():
+            raise SystemExit(f"xe-forge abilities: no {a.verify}")
+        a.mode = "sweep" if a.sweep_only else "verify" if a.verify else "both"
+        from xe_forge.frontend.abilities import digest, merge
+
+        common = {"model": a.model, "framework": a.framework, "target": a.target,
+                  "reference": a.reference or str(a.repos), "reference_repo": a.reference_repo,
+                  "repos": a.repos, "filter": a.filter}  # fmt: skip
+
+        def session(mode: str, out: Path, answer_to_check: Path | None):
+            """One agent session. ``answer_to_check`` reaches it as a digest, never whole."""
+            digested = None
+            if answer_to_check is not None:
+                out.mkdir(parents=True, exist_ok=True)
+                digested = out / "previous-digest.json"
+                digested.write_text(
+                    json.dumps(digest(json.loads(answer_to_check.read_text())), indent=1) + "\n"
+                )
+                print(f"abilities: {answer_to_check} -> {digested} "
+                      f"({answer_to_check.stat().st_size} -> "
+                      f"{digested.stat().st_size} B)")  # fmt: skip
+            ctx = {**common, "mode": mode,
+                   "previous": str(digested.resolve()) if digested else None}  # fmt: skip
+            return _agent("abilities", "frontend-abilities.md.j2", ctx, out, "abilities.json",
+                          a.framework_python, a.max_turns)  # fmt: skip
+
+        if a.mode == "both":
+            # Sweep, then check what was just swept. Sequential because the second session
+            # needs the first one's answer -- but each carries one work item, which is what
+            # made one combined session slow, not the amount of reading.
+            swept = session("sweep", a.output / "sweep", None)
+            if swept is None:
+                return 1
+            checked = session("verify", a.output / "verify", a.output / "sweep/abilities.json")
+            if checked is None:
+                return 1
+            got = merge(swept, checked)
+            a.output.joinpath("abilities.json").write_text(json.dumps(got, indent=1) + "\n")
+            rows = checked.get("checked") or []
+            print(f"abilities: joined {len(got.get('abilities') or [])} swept rows with "
+                  f"{len(rows)} checked -- "
+                  f"{sum(1 for r in rows if r.get('verdict') == 'corrected')} corrected, "
+                  f"{sum(1 for r in rows if r.get('cited_ok') is False)} citing lines that do "
+                  f"not say it; {a.output / 'abilities.json'}")  # fmt: skip
+        else:
+            got = session(a.mode, a.output, Path(a.verify) if a.verify else None)
+            if got is None:
+                return 1
+        if a.mode == "verify":
+            rows = got.get("checked") or []
+            for row in rows:
+                if row.get("verdict") != "confirmed":
+                    print(f"abilities: {row.get('verdict', '?').upper()} {row.get('name')}: "
+                          f"was {row.get('was')}; is {row.get('is')}")  # fmt: skip
+            bad = [r for r in rows if r.get("cited_ok") is False]
+            print(f"abilities: {len(rows)} rows checked, "
+                  f"{sum(1 for r in rows if r.get('verdict') == 'confirmed')} confirmed, "
+                  f"{len(bad)} citing lines that do not say it")  # fmt: skip
+            return 0
+        absent = [x for x in got.get("abilities") or [] if x.get("state") != "served"]
+        # Ranked, and grouped by kind: a mode and a guidance knob are not the same size of
+        # thing, and a flat list of twenty invites comparing them as if they were.
+        for item in sorted(absent, key=lambda x: (x.get("rank") or 1 << 16, x.get("name", ""))):
+            mark = {"corrected": " CORRECTED", "unsettled": " UNSETTLED"}.get(item.get("checked"))
+            print(f"abilities: {item.get('rank')} {item.get('kind'):13s} {item.get('state'):8s}"
+                  f" {item.get('name')} ({item.get('needs_weights') or 'no extra weights'})"
+                  f" {item.get('reference')}"
+                  f"{mark or ''}"
+                  f"{' CITATIONS' if item.get('citations_suspect') else ''}")  # fmt: skip
+        for key in ("corrections", "added", "unsettled"):
+            for line in got.get(key) or []:
+                label = "UNSETTLED" if key == "unsettled" else key.upper()[:-1]
+                print(f"abilities: {label} {line}")
+        for route, found in (got.get("routes") or {}).items():
+            print(f"abilities: route {route} -- {found}")
+        print(f"abilities: {len(absent)} not served; next {got.get('pick')} -- "
+              f"{got.get('why', '')}")  # fmt: skip
+        # An answer with nothing to add is a result, not a failure: the framework is current.
+        return 0
+
     if command == "optimize":
         from xe_forge.frontend import collect, manifest
 
@@ -879,6 +1299,33 @@ def main(argv: list[str]) -> int:
         "--reference-python",
         help="GPU torch + transformers, for a patch's reference tokens (default: the framework's)",
     )
+    p.add_argument(
+        "--ability",
+        help="a mode of the model the framework does not serve, from an `xe-forge abilities` "
+        "answer: ported first, then captured. Without this the run captures what the "
+        "framework already serves, and an absent ability is silent -- the model runs, so no "
+        "capture can report it missing",
+    )
+    p.add_argument(
+        "--reference",
+        help="the model's own implementation on disk, for a port to be judged against when "
+        "the framework's fallback does not serve the mode. With --target it also turns the "
+        "ability sweep on: a vision run then establishes which modes the framework serves "
+        "before measuring one, because a capture of the wrong mode succeeds silently",
+    )
+    p.add_argument(
+        "--target",
+        help="the framework's own source tree, for the ability sweep to read",
+    )
+    p.add_argument(
+        "--reference-repo",
+        help="clone the model's own implementation instead of pointing at one on disk",
+    )
+    p.add_argument(
+        "--abilities", type=Path,
+        help="the abilities.json --ability names a row of; its findings (the reference lines, "
+        "the inputs, the seams) are handed to the port instead of being re-derived",
+    )  # fmt: skip
     _add_workload_args(p)
     # unset, so --rows can refuse them; the defaults are set once parsed
     p.set_defaults(batch=None, input_len=None, output_len=None)
@@ -923,6 +1370,9 @@ def main(argv: list[str]) -> int:
     )  # fmt: skip
     _add_optimize_args(p)
     a = p.parse_args(rest)
+    # --input is sugar over the typed lists, folded in before anything reads them: the
+    # workload, the ability choice and the capture prompt all want the kinds, not the flag.
+    sort_inputs(a)
     from xe_forge.frontend.dtypes import canonical, parse_quantization
 
     try:
@@ -977,6 +1427,17 @@ def main(argv: list[str]) -> int:
         if not prompts.is_file() or prompts.read_bytes() != Path(a.prompt_file).read_bytes():
             shutil.copyfile(a.prompt_file, prompts)
         a.inputs = {"prompts": {"file": str(prompts), "sha256": _sha256(prompts)}}
+    code = swept_abilities(a, run_dir, turns)
+    if code:
+        return code
+    if (getattr(a, "ability", None) or getattr(a, "abilities", None)) and not (
+        run_dir / "capture.json"
+    ).is_file():
+        # Before the capture, not inside it: see port().
+        code, python = port(a, python, run_dir, turns, repos)
+        if code != 0:
+            print("run: stopped before the capture (the port did not hold)", file=sys.stderr)
+            return code
     capture_path = run_dir / "capture.json"
     if not capture_path.is_file():
         code, python = capture(a, python, run_dir, turns, repos)

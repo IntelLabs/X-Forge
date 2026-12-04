@@ -52,6 +52,14 @@ _STAGES = (
     ("image", "report", "timed",
      ("raw_image.png", "output.png", "raw/output.png", "frames/*.npy", "raw/frames/*.npy"),
      "psnr", 40.0, 25.0),
+    # Audio gates rather than reports, and at a tighter PSNR than a picture, because the two
+    # ways a model emits it differ in kind. A generated waveform is as inexact as a picture.
+    # But a mode that conditions on a sound file passes that file *through* -- it never
+    # decodes one -- so there the samples are the input's own and anything short of identical
+    # (differing 0.0 in the record) is a defect, not a rounding. One threshold cannot tell
+    # those apart, so it is set where a vocoded waveform still passes and reported with
+    # `differing`, which says which of the two this run was.
+    ("audio", "gate", "timed", ("output.wav", "raw/output.wav"), "psnr", 60.0, 30.0),
 )  # fmt: skip
 MARGIN = 0.1  # how much worse than A's worst run B's worst run may be, against the reference
 
@@ -72,12 +80,47 @@ def _sha256(p: Path) -> str:
     return h.hexdigest()
 
 
+def _wav(p: Path):
+    """A WAV as float64 samples in [-1, 1], shaped (channels, samples), and its peak.
+
+    Audio is the third output kind and the only one with no lossless image of itself: a
+    picture compares as pixels and a latent as floats, while a waveform arrives through a
+    container that fixes its rate and sample width. Both of those are part of being equal --
+    a run that returns the right samples at the wrong rate is not a match -- so the rate is
+    carried in the shape and a difference in it reads as a shape mismatch, which every
+    metric already refuses.
+    """
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(p), "rb") as f:
+        width, channels, rate = f.getsampwidth(), f.getnchannels(), f.getframerate()
+        raw = f.readframes(f.getnframes())
+    kinds = {1: np.uint8, 2: np.int16, 4: np.int32}
+    if width not in kinds:
+        raise ValueError(f"{p}: {width * 8}-bit WAV is not one this check reads")
+    data = np.frombuffer(raw, dtype=kinds[width]).astype(np.float64)
+    if width == 1:  # 8-bit WAV is unsigned, centred on 128
+        data = data - 128.0
+    full = float(2 ** (8 * width - 1))
+    data = (data / full).reshape(-1, channels).T
+    # The rate rides in the array as one extra row, holding the rate itself. Samples are in
+    # [-1, 1], so a rate that disagrees puts tens of thousands into the difference and no
+    # threshold can pass it -- 48000 against 24000 reads as -83 dB. A rate that agrees
+    # contributes nothing to the difference; it only dilutes the mean by one row in
+    # channels+1, worth +1.8 dB on stereo, which the thresholds have room for.
+    return np.vstack([data, np.full((1, data.shape[1]), float(rate))]), 1.0
+
+
 def _read(p: Path):
     """The artifact as float64. An 8-bit PNG rounds away small differences; a .npy does not."""
     import numpy as np
 
     if p.suffix == ".npy":
         return np.load(p).astype(np.float64), None
+    if p.suffix == ".wav":
+        return _wav(p)
     from PIL import Image
 
     return np.asarray(Image.open(p).convert("RGB")).astype(np.float64), 255.0

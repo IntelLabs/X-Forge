@@ -1,0 +1,68 @@
+{{ framework }} already runs {{ model }}, but had no path for an ability of it: {{ what }} --
+{{ reason }}. A previous session in this directory wrote the patch that adds it. This session
+judges that patch: is the new input read **correctly**, against what this machine can run of
+the mode as it was meant? The framework's interpreter is {{ python }}.
+
+What the previous session handed you is below. Start from it; read code only where a step
+needs it, not to re-derive what it already says.
+
+```json
+{{ handoff }}
+```
+
+The patch is the commits base..HEAD in {{ repos }}/{{ repo }} (`git -C {{ repos }}/{{ repo }} diff
+--stat {{ base }}..HEAD` for its shape, then only the hunks you need). patch.json, generate.sh
+and PR.md are in this directory; generate.sh already honours `XE_FORGE_CONDITION=0`.
+{% if abilities %}`{{ abilities }}` is the reading of the model's modes this ability was chosen from; its row
+for this ability names the reference lines. Check what it cites rather than adopting it.
+{% endif %}
+ - Make generate.sh honour **`XE_FORGE_NATIVE=1`**: the same run, on what can run **this
+   mode** without the patch. Nothing else changes: same weights, same seed, same precision,
+   the same `XE_FORGE_CHECK_STEPS`. Take the first of these that holds, and say in "notes"
+   which one you took and why the ones above it did not:
+     1. **the framework's own fallback** for a mode it has no native path for -- the general
+        library it depends on, which is the framework's choice and is named in its own code.
+        It runs the model, but that is not enough: it has to run *this mode*. Check that
+        before relying on it{% if ability_fallback %}; an earlier read says `{{ ability_fallback }}`
+        covers it, which is a claim to confirm, not a fact{% endif %}.
+     2. **the model's own implementation**{% if reference %}, at `{{ reference }}`{% endif %} -- correct by definition, and
+        commonly too large for this card or needing weights that are not published. Use its
+        own documented way of running small: the quantization, the offloading and the
+        smallest shape it supports, and the weights its own loader wants, which are often
+        packed differently from the ones the target loads. Several attempts are fine; what is
+        not is inventing a way to make it fit that the project does not have -- a quantization
+        of your own, a resharding, a hand-written offload. "It does not fit" is then a
+        result, recorded with the number that stopped it (what it asked for against what this
+        card has), not a failure. If it does run, record the exact command: the next ability
+        judged this way starts from it instead of finding out again.
+     3. **nothing** -- then there is no arm, `XE_FORGE_NATIVE=1` has nothing to name, and you
+        must not invent one. Put in {{ answer }} `"reference_unavailable": "<the number that
+        stopped it>"` -- the memory the reference needs against this card's, the weight that
+        is not published. The check records it and marks the patch unvalidated, so the flow
+        continues and nobody later reads it as judged. An empty reason is the one thing that
+        is not allowed here: it turns "nothing could check this" into "this was skipped".
+ - Compare the patch against that arm stage by stage, at every seam the handoff names: where
+   the reference's own output can be reproduced here, compare against it and say how; where
+   it cannot, say that plainly in "notes" rather than claiming a parity you did not measure.
+   An ability that runs, answers, and ignores its input looks identical to a working one in
+   every structural check, so an unmeasured claim is worse than an admitted gap.
+ - A defect the comparison finds is the patch's: fix it in {{ repos }}/{{ repo }} as a commit on
+   its branch (the repository's lint and format configuration still apply), rebuild what it
+   touches, and compare again. Never change the check or the comparison to make it pass.
+ - Then run
+     xe-forge-skill patch check . --repos {{ repos }} --framework-python {{ python }} \
+       --model {{ model }} --batch {{ batch }}
+   It diffs base..HEAD itself, applies that to a fresh clone, checks the import, runs
+   generate.sh and compares it against generate.sh with `XE_FORGE_NATIVE=1`, stage by stage
+   (`quality.json`): the earliest stage present is the gate, because the later ones have
+   amplified the difference. A FAIL there is the patch's: fix it, never the check.
+   A WORD ON THE TWO WALL TIMES the check records from this pair. They come from the
+   correctness run, which is `XE_FORGE_CHECK_STEPS` steps (default 1) and includes loading
+   the model, so they measure the load and nothing else. Do not quote them as a speed.
+ - Complete PR.md's test sections with what you ran and what it showed, and its "left to the
+   owner" with what is still open. Write no timing or accuracy number yourself: the check
+   appends the measured ones.
+
+Write {{ answer }} once the check has run: {"notes": "<which arm judged it, how, and what it
+showed>"}, plus "reference_unavailable" when nothing could, and "commits": <how many you
+added>; or {"error": "<why>", "next_step": "<what a person would do>"}.

@@ -633,8 +633,22 @@ def _precision_problems(run: dict, named: bool = False, ops: list = ()) -> list[
         problems.append(f"declared compute {want}, the trace ran {share}")
     w_bytes = seen["w_bytes"]
     if named and w_dtype and w_bytes is None:
-        problems.append(f"declared weights {w_dtype}, but no GEMM's weight was captured: "
-                        f"the launcher must record each node's weights among its args")  # fmt: skip
+        # No GEMM at all is a real shape of model, not a gap in the launcher: a mode can be
+        # entirely convolutional -- a VAE encode, a latent upsampler, a VAE decode -- and
+        # then nothing carries a ``gemm`` spec, ``w_bytes`` is None, and this refused a
+        # capture whose weights were recorded all along (355 conv3d calls, each with its
+        # filter in the declared dtype). Naming a conv a GEMM to satisfy it would be false:
+        # ``_one_gemm`` reads K from the activation's last dimension -- the width -- not the
+        # filter's Cin*kD*kH*kW. So the declaration is checked against the weights the trace
+        # does carry, which is what the check was always for.
+        weights = [a.dtype for o in ops for i, a in enumerate(o.args)
+                   if a is not None and "weight" in canonical.arg_label(o, i)]  # fmt: skip
+        if not weights:
+            problems.append(f"declared weights {w_dtype}, but no weight was captured at all: "
+                            f"the launcher must record each node's weights among its args")  # fmt: skip
+        elif w_dtype not in set(weights):
+            problems.append(f"declared weights {w_dtype}, but every captured weight is "
+                            f"{sorted(set(weights))} -- no node reads what was declared")  # fmt: skip
     ratio = round(w_bytes / STORAGE_BYTES[w_dtype], 3) if w_bytes is not None else 1
     # uint8 is also the byte container of packed sub-byte formats: no lower bound for it.
     if ratio < 1.0 and w_dtype != "uint8":

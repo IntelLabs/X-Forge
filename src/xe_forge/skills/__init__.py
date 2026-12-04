@@ -277,9 +277,27 @@ def main():
     pc.add_argument("--tolerance", type=float, default=0.3,
                     help="nat a token may fall below transformers' best")  # fmt: skip
     pc.add_argument("--trust-remote-code", action="store_true")
+    pc.add_argument(
+        "--missing", choices=("model", "op", "ability"), default="op",
+        help="what the capture found missing, which is what XE_FORGE_NATIVE=1 runs: an "
+        "architecture is referenced against the framework's generic diffusers backend, one "
+        "op against the framework's own plain-torch path for it. Only the record's wording "
+        "depends on those -- generate.sh builds the arm. `ability` is the one that changes "
+        "the gate: a mode the framework never served has no path that could run it before, "
+        "so there is nothing to compare against and XE_FORGE_CONDITION=0 is judged instead "
+        "-- the same run with the new input withheld, which must change the output",
+    )  # fmt: skip
     pc.add_argument("--prompt-file", help="the run's prompt text (xe-forge run --prompt-file)")
     pc.add_argument("--precision", default="bfloat16",
                     help="the float dtype scored first: the run's declared compute")  # fmt: skip
+    pc.add_argument(
+        "--reference-unavailable", metavar="WHY",
+        help="why nothing could judge this patch, when nothing could: the number that "
+        "stopped it (the memory the reference needs against the card's, the weight that is "
+        "not published). Recorded with validated=false, so an unjudged patch cannot be read "
+        "later as one that passed. A run that skips its reference without this says only "
+        "that it was skipped",
+    )  # fmt: skip
     pc.add_argument("--no-reference", action="store_true",
                     help="skip only the transformers comparison, keeping every other check: "
                     "the patch is a real diff that applies to a fresh clone, the patched "

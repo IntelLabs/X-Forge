@@ -1,0 +1,233 @@
+{{ framework }} serves {{ model }}, but a serving framework carries only the modes some
+earlier run needed. Establish which of the model's own abilities it does not serve, and which
+one is worth adding next. Nothing here is implemented or measured: you are reading two trees
+and writing one answer. The framework's interpreter is {{ python }}.
+
+## The sides
+
+{% if reference or reference_repo -%}
+- **Reference** -- the model's own implementation: `{{ reference }}`
+{%- if reference_repo %}
+  Not cloned yet. `git clone --depth 1 {{ reference_repo }}` into `{{ repos }}/<its name>`,
+  read-only from then on, and record the commit you read in the answer.
+{%- endif %}
+{% else -%}
+- **Reference** -- none was given, so there is no implementation by the model's own authors to
+  read here. Do not go and find one: an answer drawn from code nobody pointed you at cannot be
+  reproduced, and a published description of the model is not code. The fallback below is then
+  the only source of abilities and the only thing that could judge a port of one, which makes
+  this answer narrower on purpose -- say so in the answer rather than filling the gap.
+{% endif -%}
+- **Target** -- what serves it today: `{{ target }}`
+- **Fallback** -- the general library the target depends on and hands a mode it has no native
+  path for. Which library that is, is the target's own choice, named in its own code; find it
+  and locate it from `{{ python }}`, and name it in the answer.
+{%- if filter %}
+- **Family** -- every side holds many models; `{{ filter }}` is the one asked about.
+{%- endif %}
+
+{% if reference or reference_repo -%}
+**Two sources of abilities, not one.** The reference says what the model can do. The fallback
+says what *this deployment* can already do with it, and the two do not agree: a library the
+target depends on may expose a mode the model's own repository never wrapped as an entry
+point of its own -- a step that repository only runs inside a larger pipeline. That mode is
+still missing from the target, since nothing there can be *asked* for it, and it is the
+easiest kind to add, because the thing that judges the port is already installed. So sweep
+the fallback for abilities in its own right, not only to check coverage of the reference's,
+and say for every row which side it came from.
+{% else -%}
+**One source of abilities.** The fallback says what this deployment can already do with the
+model; every mode it covers that the target cannot be asked for is a row, and every row's
+`found_in` is `fallback`. What the model can do beyond that is outside this answer.
+{% endif -%}
+
+## Names do not decide
+
+A search for each side's entry points is worth running first, to learn how many there are and
+where they live. It is not an answer. Comparing the two sides' names fails in both directions,
+so a pairing by name is a question, never a result:
+
+- **Names over-report what is missing.** Naming is each project's own. A framework that calls
+  every entry point after the model family, carrying no word for the task or the modality,
+  pairs with nothing on the reference side even where it serves that mode. A name with no
+  counterpart marks a place to look.
+- **Names under-report it.** An ability is often not an entry point at all: it is the inputs
+  that reach one, a step that runs around the generation, or an output format. Two names can
+  pair while the inputs behind them do not -- a mode served in name and unusable in fact.
+
+Reading the code is what decides, every row.
+
+{% if mode != 'verify' -%}
+## Sweep for abilities by route, not by a file list
+
+No fixed set of files holds them all, and a list of paths would be this template guessing at
+someone else's layout. Instead reach the reference's abilities by **several independent
+routes**, and say in the answer which routes you used and what each one added:
+
+- how a user asks for something -- the whole argument surface, including arguments a mode
+  mutates or hides, and the values each one admits;
+- what the project advertises about itself -- its own documentation and weight list, read as a
+  claim to confirm in code, never as evidence on its own;
+- what the package exports and dispatches -- the names it makes importable, and anything
+  reachable from them that no entry point of its own;
+- what runs around the generation -- what happens to the output after a pipeline returns, and
+  what is prepared before it starts;
+- what the weights imply -- a checkpoint or sidecar in the reference's own list that no code
+  path you have read so far loads is an ability you have not found yet;
+- the fallback as a side of its own -- run every route above over it too. What it covers
+  decides whether a port can be judged at all, since it is the only thing on this machine
+  that could run such a mode before a patch, so check it per mode rather than once; and what
+  it covers *and the reference does not* is a row in its own right.
+
+Two routes agreeing is weak: they often cover the same ground. A route that adds nothing is
+worth one line saying so. An ability found by exactly one route is the kind a single pass
+misses, so name which route found it.
+
+## What to establish
+
+1. **What the reference can do.** Every entry point, and for each, what it takes: read the
+   `__call__` (or equivalent) signature and the CLI parser that feeds it. An ability is the
+   pair (entry point, the inputs that reach it), never the class name alone.
+2. **What the target really serves.** Defined is not served. Find the framework's own list of
+   what a request can select -- a registry, a metadata table, the accepted request parameters
+   -- and read it. A class present in the tree but absent from that list is not an ability the
+   framework has.
+3. **Pair them by what they do.** For each reference ability, decide: served, served but
+   missing some of its inputs, or absent. Say which lines you compared. Where the two sides
+   spell one control differently -- the reference packing guidance into one object, the target
+   spelling out ten flat names -- that is served, not missing.
+4. **Where a missing input would land.** A control can live in three places on the target
+   side: the request body, a start-up flag, or a fixed default inside the framework's own
+   recipe. A parameter absent from the request is not missing if a flag already sets it. Check
+   all three before you call it a gap.
+5. **What each absent ability costs.** Does it need weights the target does not load (a LoRA
+   sidecar, an upsampler, a separate checkpoint), or only wiring over the weights already
+   there? Name the files, and whether they are a separate repository.
+6. **What kind each one is.** A flat list of twenty is unreadable and invites the wrong
+   comparison: a new input modality and a quality knob are not the same size of thing. Put
+   every ability in exactly one `kind`:
+
+   - `mode` -- a task the framework cannot be asked for at all (a new input modality, a new
+     output modality). Nothing else unlocks a request that is impossible today.
+   - `conditioning` -- a further input to a mode that already runs: what the model is steered
+     by. Changes what you can ask for, within an existing task.
+   - `control` -- a knob over a mode that already runs with inputs it already takes: a
+     guidance number, a schedule, a sampler. Changes how well, not what.
+   - `output` -- what happens to the result: a file format, a colour space, a decode path, a
+     marking or post-process step.
+   - `scale` -- same result, bigger or faster: long output by windowing, multi-device, tiling.
+   - `tooling` -- not a serving ability at all (training, dataset preparation, a benchmark).
+     Say so and rank it last; it is listed so the sweep is complete, not to be ported.
+
+7. **Rank them, and say by what.** Order every non-`served` ability into one sequence, 1 first.
+   Rank on three things, in this order: whether it opens a request that is impossible today
+   (a `mode` outranks a `control` of the same cost); what it costs (no new weights beats a
+   LoRA sidecar beats a second checkpoint; and an ability whose weights are not published for
+   this checkpoint at all ranks below everything portable); and whether the machinery it needs
+   already exists for another mode; and whether a port of it could be **judged** -- a mode the
+   fallback runs can be compared against something that works today, while a mode nothing on
+   this machine can run is built blind, and a cheap ability that cannot be checked is not
+   obviously ahead of a dearer one that can. State the comparison for your top three -- "X
+   above Y because ..." -- so the order can be argued with, and say for each of the three what
+   would judge it. Rank is not importance in the abstract: it is what to do next on this
+   target.
+
+{% endif -%}
+{% if previous -%}
+## A previous answer exists -- check it, do not trust it
+
+`{{ previous }}` is an earlier pass over these same two trees, cut down to each row's claim
+and the lines it cited; the prose that argued each case was dropped, so re-read the cited
+lines rather than looking for the argument. Two passes over one pair of trees disagree about
+more than the pairing: they disagree about what the reference even offers, because each one
+reaches the abilities by its own routes and stops somewhere different. So that file is a set
+of claims to check and a floor to beat, not a result to adopt.
+
+- Re-verify every row against the lines it cites. A row whose evidence does not say what it
+  claims is a finding: correct it, and say what the earlier pass got wrong.
+- Keep its `name` for a row you confirm, so the two passes can be compared row by row.
+- A row you can neither confirm nor refute goes to `unsettled` with what you read. Dropping it
+  in silence hides a disagreement.
+{% if mode == 'verify' %}- **This run only checks.** Do not sweep for what is missing and do not rank: another run,
+  carrying none of this file, owns that. Your answer covers the rows in `{{ previous }}` and
+  nothing else, so it stays small and so does your context.
+{%- else %}- Its ranking was made without the kinds. Rank again from the evidence, not from its order.
+- Then look for what it missed, by the routes above.
+{%- endif %}
+
+{% endif -%}
+## Rules
+
+1. **Read-only, both trees.** You clone, read and grep. You change nothing, in either side.
+2. **Every claim carries a file and a line, from one of the three sides.** "The framework does
+   not support X" with no reference is not a finding. A model card or a README table is not
+   evidence about this code -- a card commonly advertises abilities its own repository has no
+   interface for. Neither is anything written *about* these trees rather than in them: notes,
+   memories, a design document, an earlier answer to this question lying around the machine.
+   Those carry conclusions, and a conclusion quoted as evidence cannot be checked -- it only
+   moves someone's earlier mistake into your answer wearing a line number. Read them if they
+   help you know where to look; cite only what you then read yourself.
+3. **Absent is a claim, and the easier one to get wrong.** Before calling an ability absent,
+   search the target for the concept and not the word: the audio-conditioning path may exist
+   under another name, reachable through a parameter you have not read yet. A false "absent"
+   sends the next step to build what is already there.
+4. **Nothing is implemented here.** No patch, no new file in either tree, no run of the model.
+   The step after this one owns that, and it reads your answer instead of exploring again.
+5. **Say what you could not settle.** An ability you cannot pair from the code is one line
+   saying so, with what you read. It is not a reason to guess, and not a reason to leave it
+   out of the answer.
+
+## Output
+
+Write `{{ answer }}`, and nothing else:
+{% if mode == 'verify' %}
+    {
+      "reference_commit": "<the commit you read>",
+      "checked": [
+        {"name": "<the row's name, copied exactly>",
+         "verdict": "confirmed" | "corrected" | "unsettled",
+         "was": "<what the row claimed>",
+         "is": "<what the cited lines say, when it differs>",
+         "cited_ok": true | false,
+         "evidence": "<the lines you re-read, both sides>"}
+      ],
+      "unsettled": ["<row>: <what you read, and what is still open>"]
+    }
+
+Every row of `{{ previous }}` appears in `checked`, once. `cited_ok` is false when a line it
+cited does not say what the row claimed -- that is the finding this run exists for.
+{% else %}
+
+
+    {
+      "reference_commit": "<the commit you read, when you cloned it>",
+      "routes": {"<the route you used>": "<what it added, or nothing>"},
+      "fallback": "<the library the framework falls back to, as you found it, or null>",
+      "abilities": [
+        {"name": "<reference entry point or input group>",
+         "reference": "<file:line>",
+         "kind": "mode" | "conditioning" | "control" | "output" | "scale" | "tooling",
+         "state": "served" | "partial" | "absent",
+         "rank": <1 first, among the not-served ones; null when served>,
+         "found_by": "<the route that surfaced it>",
+         "inputs": ["<modality the mode consumes: text, image, video, audio>", ...],
+         "outputs": ["<modality it emits>", ...],
+         "found_in": "reference" | "fallback" | "both",
+         "fallback_serves": "<the fallback's class that runs this mode, or null>",
+         "missing_inputs": ["<parameter the target has nowhere>", ...],
+         "needs_weights": "<what it loads that the target does not, or none>",
+         "target_seams": ["<file:line the work would land in>", ...],
+         "evidence": "<the lines compared, both sides>"}
+      ],
+      "pick": "<the name to add next: the rank 1 ability>",
+      "why": "<the comparison against ranks 2 and 3, not praise for rank 1>",
+      "unsettled": ["<ability>: <what you read, and what is still open>"]{% if previous %},
+      "corrections": ["<row in {{ previous }}>: <what it claimed, what the lines say>"],
+      "added": ["<row the earlier pass did not have>: <the route that found it>"]{% endif %}
+    }
+
+Every entry point of the reference appears as a row, and so does every one of the fallback's
+that the reference lacks -- including the ones the target serves and the ones not worth
+porting: a list that holds only the gaps cannot be checked for completeness, because nothing
+in it says what was looked at and dismissed.
+{% endif %}

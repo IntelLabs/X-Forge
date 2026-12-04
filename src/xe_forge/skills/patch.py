@@ -100,6 +100,64 @@ def _native(work: Path, python: str, out: Path) -> tuple[subprocess.CompletedPro
     return run, time.perf_counter() - t0
 
 
+def _withheld(work: Path, python: str, out: Path) -> tuple[subprocess.CompletedProcess, float]:
+    """generate.sh again, with the ability's new input withheld.
+
+    An ability the framework never served has no path that could run it before the patch, so
+    ``XE_FORGE_NATIVE=1`` has nothing to name and there is no reference run to compare
+    against. What can still be established is that the new input reaches the model:
+    ``XE_FORGE_CONDITION=0`` asks generate.sh for the same run without it, and the artifacts
+    must then differ. They differ for any patch that reads the input at all -- so this
+    catches an input that is accepted and dropped, which is the failure that otherwise passes
+    every structural check, and it does NOT establish that the input is read *correctly*.
+    """
+    t0 = time.perf_counter()
+    run = subprocess.run(["bash", str(work / "generate.sh")], cwd=work, capture_output=True,
+                         text=True, env=_env(FRAMEWORK_PYTHON=python, OUT=str(out),
+                                             XE_FORGE_CONDITION="0"))  # fmt: skip
+    return run, time.perf_counter() - t0
+
+
+def _by_conditioning(work: Path, python: str, patched: Path, record: dict) -> list[str]:
+    """Judge an ability patch by whether withholding its input changes the output."""
+    from xe_forge.frontend import quality
+
+    with tempfile.TemporaryDirectory() as off:
+        withheld, withheld_s = _withheld(work, python, Path(off))
+        record["withheld_s"] = round(withheld_s, 1)
+        if withheld.returncode != 0:
+            return [
+                "the run with the ability's input withheld (XE_FORGE_CONDITION=0) failed, so "
+                f"nothing establishes that the input is read: {withheld.stderr.strip()[-400:]}. "
+                "generate.sh must honour XE_FORGE_CONDITION=0 by running the same workload "
+                "without the new input"
+            ]
+        judged = quality.quality(work, {"A": [Path(off)], "B": [patched]},
+                                 {"A": [Path(off)], "B": [patched]})  # fmt: skip
+        record["quality"] = judged
+        if judged["verdict"] == "absent":
+            return [
+                "generate.sh saved nothing the check can compare. Write the prompt embedding, "
+                "the step-1 and final latents and the picture (or the frames) into $OUT, with "
+                "the names the patch prompt lists"
+            ]
+        # Here a *match* is the failure: the ability's input made no difference to the model,
+        # so the patch accepts it and drops it. The sense of the comparison is inverted
+        # against every other arm, which is why this is its own function and not a flag.
+        if judged["verdict"] == "pass":
+            record["reference"] = "the same run with the input withheld (unchanged: FAIL)"
+            return [
+                "withholding the ability's input (XE_FORGE_CONDITION=0) changed nothing in the "
+                "artifacts, stage for stage: the patch takes the input and does not condition "
+                "on it. Check that it reaches the model, not only the request"
+            ]
+        record["reference"] = (
+            "the same run with the input withheld (differs, as it must: the input is read; "
+            "whether it is read correctly is not established here)"
+        )
+        return []
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
 
@@ -111,13 +169,14 @@ def _env(**extra) -> dict:
     return {**env, **extra}
 
 
-def _by_native(work: Path, python: str, patched: Path, record: dict) -> list[str]:
-    """Judge an image or video patch against the framework's own torch path for the same op.
+def _by_native(work: Path, python: str, patched: Path, record: dict,
+               missing: str = "op") -> list[str]:  # fmt: skip
+    """Judge an image or video patch against what could already run the model.
 
     Writes ``quality.json`` beside the patch: the artifacts generate.sh saved (the prompt
     embedding, the step-1 and final latents, the picture or the frames), stage by stage. The
     gate is the earliest stage present, since the sampling loop amplifies a difference the
-    further down you look. ``op_gain`` is the whole pipeline, native over patched.
+    further down you look. ``check_ratio`` is the two wall times of that pair -- load-dominated, not a speed figure.
     """
     from xe_forge.frontend import quality
 
@@ -126,15 +185,28 @@ def _by_native(work: Path, python: str, patched: Path, record: dict) -> list[str
         record["native_s"] = round(native_s, 1)
         if native.returncode != 0:
             return [
-                "the native run (XE_FORGE_NATIVE=1: the framework's plain-torch path for this "
-                f"op) failed, so the patch has no reference: {native.stderr.strip()[-400:]}. "
+                "the native run (XE_FORGE_NATIVE=1: what could already run this model) "
+                f"failed, so the patch has no reference: {native.stderr.strip()[-400:]}. "
                 "generate.sh must honour XE_FORGE_NATIVE"
             ]
+        # NOT an op gain, and no longer reported as one. Both wall times come from the
+        # correctness run, which is XE_FORGE_CHECK_STEPS steps (default 1) and includes
+        # loading the model, so for a model that loads for 30 s and computes for 5 s the
+        # ratio measures the load. Three runs reported such ratios as the patch's worth and
+        # all three were meaningless: sglang-pixart-sigma 0.945, sglang-ltx23-distilled
+        # 0.96, sglang-cogvideox-2b 1.038. A speed figure has to be a warm one at the
+        # measured workload, which is what --prove does later, per workload.
         if record.get("patched_s"):
-            record["op_gain"] = round(native_s / record["patched_s"], 3)
+            record["check_ratio"] = round(native_s / record["patched_s"], 3)
         judged = quality.quality(work, {"A": [Path(nat)], "B": [patched]},
                                  {"A": [Path(nat)], "B": [patched]})  # fmt: skip
-        record["reference"] = f"the framework's plain-torch path ({judged['verdict']})"
+        # What XE_FORGE_NATIVE=1 actually ran depends on what was missing, so the record has
+        # to say which: a patch that adds a whole architecture is referenced against the
+        # framework's generic diffusers backend, not against a plain-torch path for an op
+        # it does not have. Calling both "the plain-torch path" mislabelled the arm.
+        arm = ("the framework's diffusers backend" if missing == "model"
+               else "the framework's plain-torch path")  # fmt: skip
+        record["reference"] = f"{arm} ({judged['verdict']})"
         record["quality"] = judged
         if judged["verdict"] == "absent":
             return [
@@ -152,6 +224,22 @@ def _by_native(work: Path, python: str, patched: Path, record: dict) -> list[str
                 )
             ]
     return []
+
+
+def _unvalidated(args, record: dict, where: str) -> dict:
+    """Record a run nobody judged, with the reason, and mark it as unvalidated.
+
+    A patch whose reference could not run is a legitimate outcome: the model's own
+    implementation needs more memory than the card has, or weights that are not published.
+    What is not legitimate is a record that reads like a checked one. ``reference`` carries
+    the reason and ``validated`` is false, so a later reader -- a PR, a prove run, a person
+    -- cannot mistake "nothing judged this" for "this passed".
+    """
+    why = str(getattr(args, "reference_unavailable", "") or "").strip()
+    record["reference"] = f"not run ({where}): {why}" if why else f"not run ({where})"
+    record["validated"] = False
+    record["timing"] = "absent: a reference the check could not run has no pair to time"
+    return record
 
 
 def check(args) -> tuple[list[str], dict]:
@@ -215,9 +303,13 @@ def check(args) -> tuple[list[str], dict]:
             # plain-torch path for the same op, not transformers -- there is nothing to
             # teacher-force, but there is something to compare, and the op gain to measure.
             if getattr(args, "no_reference", False):
-                record.update(reference="skipped (--no-reference)")
-                return problems, record
-            return _by_native(work, python, Path(out), record), record
+                return problems, _unvalidated(args, record, "--no-reference")
+            if getattr(args, "missing", "op") == "ability":
+                # No arm to compare against: the framework served no such mode before the
+                # patch. What is judged instead is that the new input reaches the model.
+                return _by_conditioning(work, python, Path(out), record), record
+            return _by_native(work, python, Path(out), record,
+                              getattr(args, "missing", "op")), record  # fmt: skip
         got = json.loads(got_path.read_text())
         if getattr(args, "no_reference", False):
             # Everything above still had to hold: the patch is git's own diff, it applies
@@ -227,8 +319,8 @@ def check(args) -> tuple[list[str], dict]:
             # transformers reference -- there is no token to score in an image or a video.
             # So this says the patch builds and the model runs with it, and says NOTHING
             # about whether the output is right. Judge that yourself.
-            record.update(output=got, reference="skipped (--no-reference)")
-            return problems, record
+            record["output"] = got
+            return problems, _unvalidated(args, record, "--no-reference")
 
         def score(dtype: str, rows: list[int] | None = None, draws: int = 1):
             """Teacher forcing on the candidate's own tokens, on the GPU."""
@@ -296,8 +388,9 @@ def run(args) -> int:
         "tolerance (nat)": record.get("tolerance"), "tokens checked per sequence": record.get("required"),
         "worst gap per sequence (nat)": record.get("worst"), "judged in": record.get("judge"),
         "transformers": record.get("transformers"), "quality": quality.get("verdict"),
-        "patched run (s)": record.get("patched_s"), "native run (s)": record.get("native_s"),
-        "op gain (native / patched)": record.get("op_gain"),
+        "check run, patched (s)": record.get("patched_s"),
+        "check run, reference (s)": record.get("native_s"),
+        "check ratio (load-dominated, not a speed figure)": record.get("check_ratio"),
         "check": "FAIL" if problems else "PASS",
     }  # fmt: skip
     if record.get("head") and not measured_pr(work / "PR.md", facts):
@@ -316,9 +409,7 @@ def run(args) -> int:
             how = (f"tokens within {record['tolerance']} nat of transformers "
                    f"(worst {max(record['worst'])})")  # fmt: skip
         elif record.get("quality"):
-            how = f"output matches {record['reference']}" + (
-                f"; op gain x{record['op_gain']}" if record.get("op_gain") else ""
-            )
+            how = f"output matches {record['reference']}"
         else:
             how = (
                 "the model runs under the patch; its output was NOT checked "

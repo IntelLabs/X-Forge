@@ -354,8 +354,9 @@ patterns:
       the Jacobian at each point. The benchmark checks only the sum of the entries. Every
       entry is computed (computing only the sum is void), but the matrix is a local
       temporary in the reference: it need not be stored, and storing it costs more than
-      computing it (no_shortcuts_around_the_kernels_work). Each step is its own plan item,
-      in this order; widen the batch (step 4) only once step 3 has a measured verdict.
+      computing it (no_shortcuts_around_the_kernels_work). Each step is its own trial (and,
+      only when the run requires a plan with `REQUIRE_PLAN`, its own plan item), in this
+      order; widen the batch (step 4) only once step 3 has a measured verdict.
         1. Elements in the lanes (8 per batch, SoA coordinates), quadrature loops fully
            unrolled (`#pragma GCC unroll 8` / `clang loop unroll(full)`): the compiler
            leaves the nested 2-trip loops rolled otherwise.

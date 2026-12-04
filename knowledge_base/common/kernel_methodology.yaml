@@ -72,13 +72,14 @@ constraints:
       cpp/cpu/hpc_loop_kernel_recipes.yaml for them as code).
         - Take the next trial from a structural entry that matches the kernel's shape and
           has no measured verdict yet (algorithm, layout, lanes, atomics, traffic). Sweep a
-          parameter only after that, and at most twice per kernel. Write those entries'
-          steps into the plan (`trial plan`) before the first trial, one item per numbered
-          step: never merge two steps into one item, since a step without its own item
-          is never tried and no longer holds back tuning trials. `trial save` takes a
-          trial as `--plan-item` or `--tuning`, and refuses a third tuning trial while a
-          plan item is open. An item is done only once a trial of it is at least as fast
-          as the trial the item started from; a slower one is revised, not dropped.
+          parameter only after that, and at most twice per kernel. Only when the run
+          requires a plan (`REQUIRE_PLAN`; its instructions then tell you to write one with
+          `trial plan`): write those entries' steps into it before the first trial, one item
+          per numbered step: never merge two steps into one item, since a step without its
+          own item is never tried and no longer holds back tuning trials. `trial save` then
+          takes a trial as `--plan-item` or `--tuning`, and refuses a third tuning trial
+          while a plan item is open. An item is done only once a trial of it is at least as
+          fast as the trial the item started from; a slower one is revised, not dropped.
         - A local rewrite of the reference's own loop is tuning, not structure: branchless
           or bitmask forms of its tests, trivial accept/reject inside the same algorithm,
           `noinline`/`always_inline`, unrolling, hoisting a few expressions. Structure

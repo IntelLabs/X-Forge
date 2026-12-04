@@ -36,8 +36,11 @@ constraints:
       it passes, when it:
         - computes only what the check reads. Example: RAJAPerf EDGE3D builds a 12x12
           element matrix per element and writes the sum of its entries. Computing the sum
-          directly through an algebraic identity, without building the matrix, is void.
-          The matrix is the product, and the sum is how the benchmark checks it.
+          directly through an algebraic identity, without computing every entry, is void.
+          What counts is that every entry is computed; where it lives is a layout choice.
+          The reference's matrix is a local temporary, so a trial need not store it: entries
+          accumulated in registers and added into the sum when their tile is finished are
+          legal (and much faster than writing the matrix to memory).
         - specializes on the generator's values to remove work or dependences of the
           algorithm: a factor that is always zero, a coupling or branch the generated data
           never exercises, constant inputs, known signs or ranges. A runtime check with a
@@ -70,7 +73,9 @@ constraints:
         - Take the next trial from a structural entry that matches the kernel's shape and
           has no measured verdict yet (algorithm, layout, lanes, atomics, traffic). Sweep a
           parameter only after that, and at most twice per kernel. Write those entries'
-          steps into the plan (`trial plan`) before the first trial; `trial save` takes a
+          steps into the plan (`trial plan`) before the first trial, one item per numbered
+          step: never merge two steps into one item, since a step without its own item
+          is never tried and no longer holds back tuning trials. `trial save` takes a
           trial as `--plan-item` or `--tuning`, and refuses a third tuning trial while a
           plan item is open. An item is done only once a trial of it is at least as fast
           as the trial the item started from; a slower one is revised, not dropped.

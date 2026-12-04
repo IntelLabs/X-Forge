@@ -135,10 +135,15 @@ passed to every per-kernel `x-forge` run (for example `-- --no-unitrace`).
 | Flag | Default | What it does |
 |---|---|---|
 | `-o`, `--output` | `$X_FORGE_CACHE/calibration/<device name>.json` | Output file |
-| `--read-bytes` | 1073741824 (1 GiB) | Bytes read by the bandwidth test; must exceed the device's caches |
+| `--read-bytes` | 1073741824 (1 GiB) | Bytes read by the bandwidth test, and the size of each of the triad's three arrays; must exceed the device's caches |
 | `--matmul-n` | 8192 | Square matmul size |
 | `--iters` | 20 | Iterations per measurement |
 | `--dtypes DTYPE ...` | all | Matmul dtypes to measure |
+
+The record holds `bandwidth_gbs` (read), on a host also `bandwidth_gbs_one_writer` (a buffer
+first written by one thread), `triad_gbs` (STREAM triad `a = b + s * c`, two reads and a
+write per element), and `matmul_tflops` per dtype. A value that could not be measured is
+`null`, with its reason in `unmeasured`.
 
 ## `x-forge-skill`: the tools agents call
 
@@ -181,8 +186,9 @@ Correctness and timing of a trial against the baseline.
 
 | Subcommand | Arguments and flags | What it does |
 |---|---|---|
-| `init` | `KERNEL_NAME BASELINE_FILE [--triton-baseline] [--require-profiles {ComputeBasic,EuStallSampling,VTune} ...]` | Start a trial tree; `--require-profiles` names profiles every correct trial must attempt before the next save or finalize |
-| `save` | `KERNEL_NAME TRIAL_FILE [--parent ID] [--strategy TEXT]` | Save a trial (a file or a directory of sources) |
+| `init` | `KERNEL_NAME BASELINE_FILE [--triton-baseline] [--require-profiles {ComputeBasic,EuStallSampling,VTune} ...] [--require-plan]` | Start a trial tree; `--require-profiles` names profiles every correct trial must attempt before the next save or finalize; `--require-plan` refuses every save until a plan is written |
+| `plan` | `KERNEL_NAME [--item "ID: STEP" ...]` | Add items to the optimization plan (a known ID's step is replaced) and show each item's status (`untried`, `pending`, `failing`, `slower`, `done`, `ruled_out`) with the trials that implement it |
+| `save` | `KERNEL_NAME TRIAL_FILE [--parent ID] [--strategy TEXT] [--plan-item ID \| --tuning]` | Save a trial (a file or a directory of sources). Once a plan exists a trial names its plan item or is `--tuning` (a parameter or a local rewrite); a third tuning trial is refused while a plan item is open: untried, not benchmarked, failing, or with fewer than three correct trials all slower than the trial the item started from |
 | `result` | `KERNEL_NAME TRIAL_ID [--validation pass\|fail] [--correctness pass\|fail] [--speedup X] [--baseline-us US] [--kernel-us US] [--verdict TEXT]` | Record a trial's results; `--triton-us` is an alias of `--kernel-us`; `--verdict` records why a host withheld `--speedup` |
 | `status` | `KERNEL_NAME` | Show the tree |
 | `best` | `KERNEL_NAME` | Show the best trial |
@@ -371,6 +377,7 @@ Bedrock credentials (`AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` +
 | `TRIALS_ENABLED` | true | false = `--no-trials` | `x-forge` |
 | `TRIALS_DIR` | `./trials` | `--trials-dir` | `x-forge` |
 | `MAX_TRIALS` | 10 | `--max-trials` | `x-forge` |
+| `REQUIRE_PLAN` | false | Plan before trials: `trial plan`, each trial a plan item or `--tuning` (the HPC workflow); off, the plain trial loop | `x-forge` |
 | `BENCHMARK_MIN_EFFECT` | 0.02 | Relative difference below which two timings count as equal; a finite number above 0 | `x-forge`, `benchmark` |
 | `X_FORGE_BUILTIN_BENCHMARK` | off | `1`/`true`/`yes`/`on` = `benchmark --builtin-benchmark` | `benchmark` |
 | `X_FORGE_BASELINE_SLACK` | 1.5 | How much slower than the captured kernel a baseline may run before it is not that kernel, once the timer's own cost (`Timer floor:`) is taken off | `benchmark` |

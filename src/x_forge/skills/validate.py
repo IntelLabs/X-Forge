@@ -13,6 +13,8 @@ import sys
 
 #: What counts as a source when a trial is a directory rather than a single file.
 SOURCE_SUFFIXES = (".py", ".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh", ".h", ".hpp", ".sycl")
+# C/C++ sources the generic (Python AST) checks cannot read; only a build checks them.
+_COMPILED_ONLY = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}
 
 
 def _external_template(args) -> str | None:
@@ -91,9 +93,12 @@ def run(args):
             print(f"{source}: could not be read ({exc})")
             errors += 1
             continue
-        issues = validator.validate(code, dsl=args.dsl, stage=args.stage)
         if len(sources) > 1:
             print(f"--- {source.relative_to(path)}")
+        if args.dsl not in ("triton", "sycl") and source.suffix in _COMPILED_ONLY:
+            print("No static checks for this source: the build and the benchmark check it.")
+            continue
+        issues = validator.validate(code, dsl=args.dsl, stage=args.stage)
         print(format_issues(issues))
         errors += sum(1 for i in issues if i.severity == "error")
 

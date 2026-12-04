@@ -235,6 +235,9 @@ class TrialConfig:
     enabled: bool = True
     trials_dir: str = "./trials"
     max_trials: int = 10
+    # A plan before trials (`trial plan`; each trial implements a plan item or is tuning): the
+    # HPC workflow. Off, the workspace is the plain trial loop.
+    require_plan: bool = False
 
 
 @dataclass
@@ -380,6 +383,7 @@ class ConfigManager:
             enabled=self._get_env("TRIALS_ENABLED", True, bool),
             trials_dir=self._get_env("TRIALS_DIR", "./trials"),
             max_trials=self._get_env("MAX_TRIALS", 10, int),
+            require_plan=self._get_env("REQUIRE_PLAN", False, bool),
         )
 
         # Profiler Configuration

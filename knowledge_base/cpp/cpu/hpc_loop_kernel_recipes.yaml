@@ -351,21 +351,41 @@ patterns:
     description: |
       Recognize: per element, a small dense matrix (RAJAPerf EDGE3D: 12x12 edge mass +
       curl-curl) accumulated over quadrature points from basis functions transformed by
-      the Jacobian at each point. The benchmark checks only the sum of the entries; the
-      matrix is still the kernel's product and every entry is computed
-      (no_shortcuts_around_the_kernels_work). Building only the sum is void.
+      the Jacobian at each point. The benchmark checks only the sum of the entries. Every
+      entry is computed (computing only the sum is void), but the matrix is a local
+      temporary in the reference: it need not be stored, and storing it costs more than
+      computing it (no_shortcuts_around_the_kernels_work). Each step is its own trial (and,
+      only when the run requires a plan with `REQUIRE_PLAN`, its own plan item), in this
+      order; widen the batch (step 4) only once step 3 has a measured verdict.
         1. Elements in the lanes (8 per batch, SoA coordinates), quadrature loops fully
            unrolled (`#pragma GCC unroll 8` / `clang loop unroll(full)`): the compiler
            leaves the nested 2-trip loops rolled otherwise.
-        2. Metric reformulation: per point form G = J^T J / det J and H = det J J^-1 J^-T
-           once, and contract them with the untransformed reference basis; each entry
-           becomes about 3 FMAs instead of transforming 12 basis vectors.
-        3. GEMM-like order: phase 1 computes the 12 metric terms of every point for the
-           batch into W[q][12][8]; phase 2 accumulates 4x4 tiles of the upper triangle in
-           registers over all points and writes each tile once. Element-independent
-           point data (weights, reference basis) is a table built once, before the timer.
-        4. Then 2 or 4 vectors per value (multi_vector_batches_for_ilp) as siblings.
-      reference: 19-20x in LLC, 17-18x at 8x LLC (metric + register blocking).
+        2. Metric reformulation: per point form G = |det J| J^-1 J^-T (mass term) and
+           H = J J^T / |det J| (curl-curl term), times the point weight and transposed as
+           the reference lays J out, and contract them with the untransformed reference
+           basis instead of transforming 12 basis vectors.
+        3. Register-blocked contraction using the edge basis's structure, not a generic
+           sparse term list (padding term lists to a common length measured slower):
+           - The 12 edges are 3 direction groups g of 4 (m = 4g + i). Edge m's reference
+             basis has one non-zero component, direction g_m, value s_m(q); its curl has
+             two, in the other two directions nz[g_m], values db_m(q)[0..1].
+           - So entry (p, m) at point q is s_p s_m G[g_p][g_m]
+             + sum over c in nz[g_p], d in nz[g_m] of db_p[c] H[c][d] db_m[d].
+           - Phase 1, per batch: W[q][12] = 6 entries of G and 6 of H for every point, one
+             zmm each (8 points x 12 x 64 B = 6 KB, in L1).
+           - Phase 2, per tile of 4 p (group g_p) x 4 m (group g_m >= g_p, upper
+             triangle): 16 zmm accumulators, zeroed once. Per point load 5 metric terms
+             (G[g_p][g_m] and the 2x2 block of H), form v[m][c] = H[c][.] . db_m for the 4
+             m (8 zmm, shared by the 4 p) and ap = s_p G (shared by the 4 m), then 3 FMAs
+             per entry: acc += s_m ap + db_p[0] v[m][0] + db_p[1] v[m][1].
+           - s and db per point are element-independent: a table built before the timer,
+             broadcast as scalars. After the last point, add each tile into the element
+             sums (off-diagonal entries twice); nothing else is stored.
+        4. Then 2 or 4 vectors per value (multi_vector_batches_for_ilp) as siblings, with
+           tiles of 4 x 2 or 4 x 1 so the accumulators stay at 16 zmm.
+      reference: 19-20x in LLC, 17-18x at 8x LLC (metric + register blocking, 8 elements
+      per batch; 16 or 32 per batch were not faster). Without step 3, 64 elements per batch
+      and one entry at a time reached 13x: one load per FMA from a 120 KB L2 working set.
 
   - id: avx512_helpers_for_a_kernel_header
     name: The few AVX-512 helpers these recipes need, with a portable fallback

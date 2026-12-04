@@ -29,15 +29,23 @@ def _open_items_text(items: list[dict]) -> str:
     slower = [i for i in items if i["status"] == "slower"]
     if slower:
         parts.append(
-            "These plan items were tried and are slower than the trial they built on, so they "
-            "are not done: "
+            "These plan items were tried and are slower than the trial the item started "
+            "from, so they are not done: "
             + "; ".join(f"{i['id']} ({', '.join(i['trials'])}): {i['text']}" for i in slower)
             + ". Revise each on the same plan item (`--plan-item <id>`). Where the trial put "
             "items in vector lanes with `omp simd` lane loops or left vectorization to the "
             "compiler, write the same structure with the target ISA's intrinsics (AVX-512 on "
             "a CPU that has it: masks for the branches, in-register transposes, explicit FMAs) "
             "before moving on: compilers do not vectorize branchy or gather-heavy lane loops "
-            "well."
+            "well. Where it already uses intrinsics, find out why it is slower -- how often "
+            "lanes disagree and fall back to scalar code, gathers, spills in the assembly -- "
+            "and fix that."
+        )
+    failing = [i["id"] for i in items if i["status"] == "failing"]
+    if failing:
+        parts.append(
+            f"Every measured trial of {', '.join(failing)} failed: fix the build or the "
+            "result on the same plan item."
         )
     pending = [i["id"] for i in items if i["status"] == "pending"]
     if pending:

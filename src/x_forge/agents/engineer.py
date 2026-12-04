@@ -26,6 +26,18 @@ EMPTY_NUDGE = (
     "call now; if the work is finished, call `submit` with the summary."
 )
 LENGTH_NUDGE = "It ran out of output tokens while thinking: think briefly, then act."
+# Tool payloads are cut to this many characters once a provider's content filter fired.
+FILTER_LIMIT = 200
+
+
+def _filtered_view(messages: list, level: int) -> list:
+    """*messages* shrunk for a content filter: older steps cut short (1), every step (2),
+    then only the last few steps (3)."""
+    if level <= 1:
+        return [_compact_event(m, FILTER_LIMIT) for m in messages[:-2]] + messages[-2:]
+    if level == 2:
+        return [_compact_event(m, FILTER_LIMIT) for m in messages]
+    return [_compact_event(m, FILTER_LIMIT) for m in messages[-4:]]
 
 
 def _last_response() -> tuple[str, str | None]:
@@ -107,6 +119,8 @@ class _CompactHistory(dspy.Module):
     def __init__(self, inner, keep: int = 6, block: int = 8, limit: int = 600):
         super().__init__()
         self.inner, self.keep, self.block, self.limit = inner, keep, block, limit
+        # How far the history is shrunk since a content filter blocked a completion.
+        self.filtered = 0
 
     @property
     def signature(self):
@@ -120,7 +134,9 @@ class _CompactHistory(dspy.Module):
     def forward(self, history: dspy.History, **kwargs):
         messages = history.messages
         cut = max(0, len(messages) - self.keep) // self.block * self.block
-        if cut:
+        if self.filtered:
+            history = dspy.History(messages=_filtered_view(messages, self.filtered))
+        elif cut:
             history = dspy.History(
                 messages=[_compact_event(m, self.limit) for m in messages[:cut]] + messages[cut:]
             )
@@ -143,6 +159,11 @@ class _CompactHistory(dspy.Module):
                     if "turn_budget" in kwargs and empty == 1:
                         nudge = EMPTY_NUDGE + (" " + LENGTH_NUDGE if finish == "length" else "")
                         kwargs["turn_budget"] = f"{kwargs['turn_budget']} {nudge}"
+                    if finish == "content_filter" and messages:
+                        # The same prompt is filtered again: take the likely trigger out of it.
+                        self.filtered = min(self.filtered + 1, 3)
+                        history = dspy.History(messages=_filtered_view(messages, self.filtered))
+                        logger.warning("content filter: history shrunk to level %d", self.filtered)
                     time.sleep(5 * empty)
                     continue
                 if "rate limit" not in text.lower() or attempt == RATE_LIMIT_ATTEMPTS - 1:

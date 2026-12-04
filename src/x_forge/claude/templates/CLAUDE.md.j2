@@ -499,8 +499,9 @@ For each trial:
    A trial implements a plan item (`--plan-item`), or is `--tuning`: a parameter (thread
    count, schedule, tile, prefetch distance) or a local rewrite of what is there. Only two
    tuning trials are saved while a plan item is open. An item is done once one of its
-   trials is at least as fast as the trial it built on; a slower one stays open and is
-   revised on the same item, up to three measured trials. A step that put items in vector
+   trials is at least as fast as the trial the item started from (a revision built on a
+   slower trial of the same item is still compared with that); a slower one stays open
+   and is revised on the same item, up to three correct trials. A step that put items in vector
    lanes with `omp simd` (or left them to the compiler) and did not get faster is rewritten
    with the target ISA's intrinsics before moving on.
 4. **Benchmark** (MANDATORY every trial):

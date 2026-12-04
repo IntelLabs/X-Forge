@@ -22,9 +22,9 @@ logger = logging.getLogger(__name__)
 PROFILE_ATTEMPTS = 2
 # Tuning trials (a parameter or a local rewrite) allowed while a plan item is open.
 TUNING_BEFORE_PLAN = 2
-# Measured trials of a plan item, none as fast as its parent, that rule the item out.
+# Correct trials of a plan item, none as fast as where the item started, that rule it out.
 PLAN_ATTEMPTS = 3
-OPEN_PLAN_STATUSES = ("untried", "pending", "slower")
+OPEN_PLAN_STATUSES = ("untried", "pending", "failing", "slower")
 
 
 def profile_final(profile: dict) -> bool:
@@ -453,17 +453,20 @@ class TrialManager:
         if open_ids and used >= TUNING_BEFORE_PLAN:
             raise ValueError(
                 f"{used} tuning trials are saved and the plan's items {', '.join(open_ids)} "
-                "are open (no trial yet, not benchmarked, or slower than their parent): "
+                "are open (no trial yet, not benchmarked, failing, or slower than the trial "
+                "the item started from): "
                 "implement or revise one of them (--plan-item) first"
             )
         return "tuning"
 
     @staticmethod
     def _items(state: dict) -> list[dict]:
-        """Each plan item with its trials and status: ``done`` once a trial of it is at least
-        as fast as its parent (the baseline is 1.0), ``slower`` while its measured trials are
-        all slower, ``ruled_out`` after :data:`PLAN_ATTEMPTS` of those, ``pending`` while
-        none is measured, ``untried`` without a trial."""
+        """Each plan item with its trials and status: ``done`` once a correct trial of it is
+        at least as fast as the trial the item started from (the nearest ancestor that is
+        not a trial of the same item; the baseline is 1.0), ``slower`` while its correct
+        trials are all slower, ``ruled_out`` after :data:`PLAN_ATTEMPTS` of those,
+        ``failing`` while its measured trials all failed, ``pending`` while none is
+        measured, ``untried`` without a trial."""
         trials = state["trials"]
 
         def rank(tid: str | None) -> float | None:
@@ -472,20 +475,31 @@ class TrialManager:
             r = _rank(trials.get(tid, {}))
             return r[0] if r else None
 
+        def base(tid: str, item_id: str) -> str | None:
+            parent, seen = trials[tid]["parent"], set()
+            while (
+                parent in trials
+                and parent not in seen
+                and (trials[parent].get("plan_item") == item_id)
+            ):
+                seen.add(parent)
+                parent = trials[parent]["parent"]
+            return parent
+
         out = []
         for item in state.get("plan") or []:
             mine = [tid for tid, t in trials.items() if t.get("plan_item") == item["id"]]
             measured = [tid for tid in mine if trials[tid].get("status") != "saved"]
-            done = any(
-                (r := rank(tid)) is not None and r >= (rank(trials[tid]["parent"]) or 1.0)
-                for tid in measured
-            )
+            correct = [tid for tid in measured if rank(tid) is not None]
+            done = any(rank(tid) >= (rank(base(tid, item["id"])) or 1.0) for tid in correct)
             if done:
                 status = "done"
-            elif len(measured) >= PLAN_ATTEMPTS:
+            elif len(correct) >= PLAN_ATTEMPTS:
                 status = "ruled_out"
-            elif measured:
+            elif correct:
                 status = "slower"
+            elif measured:
+                status = "failing"
             else:
                 status = "pending" if mine else "untried"
             out.append({**item, "trials": mine, "status": status})

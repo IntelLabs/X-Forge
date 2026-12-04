@@ -109,6 +109,30 @@ def test_an_empty_completion_is_asked_again_a_few_times(monkeypatch):
     assert len(slept) == 2 + engineer.EMPTY_RESPONSE_ATTEMPTS
 
 
+def test_a_content_filter_shrinks_the_history_before_asking_again(monkeypatch):
+    import dspy
+
+    from x_forge.agents import engineer
+
+    seen = []
+
+    def inner(history, **kwargs):
+        seen.append(len(history.messages))
+        if len(seen) < 4:
+            raise RuntimeError("The LM returned an empty or null response.")
+        return "ok"
+
+    monkeypatch.setattr(engineer.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        engineer, "_last_response", lambda: ("finish=content_filter", "content_filter")
+    )
+    wrapped = engineer._CompactHistory(inner)
+    history = dspy.History(messages=[{"next_thought": f"step {i}"} for i in range(10)])
+    assert wrapped(history=history) == "ok"
+    assert seen == [10, 10, 10, 4] and wrapped.filtered == 3
+    assert wrapped(history=history) == "ok" and seen[-1] == 4  # later turns stay shrunk
+
+
 def test_a_plan_comes_first_and_holds_tuning_trials_back(tmp_path):
     from x_forge.config import Config
     from x_forge.core.trial_manager import PLAN_ATTEMPTS, TUNING_BEFORE_PLAN, TrialManager
@@ -155,16 +179,27 @@ def test_a_plan_comes_first_and_holds_tuning_trials_back(tmp_path):
     record(lanes, 1.9)  # slower than the trial it built on
     assert status()["lanes"] == "slower"
     reason = AgentEngine(config)._unfinished(tmp_path, "k")
-    assert "slower than the trial they built on" in reason and "intrinsics" in reason
+    assert "slower than the trial the item started from" in reason and "intrinsics" in reason
     with pytest.raises(ValueError, match="lanes"):
         mgr.save_trial("k", src, tuning=True)
+    # A revision built on the slower trial is judged against where the item started (split).
+    record(mgr.save_trial("k", src, parent=lanes, plan_item="lanes"), 1.95)
+    assert status()["lanes"] == "slower"
+    broken = mgr.save_trial("k", src, parent=lanes, plan_item="lanes")
+    mgr.record_result("k", broken, correctness="fail", source="measured")
+    assert status()["lanes"] == "slower"  # a failed build is not a third attempt
     record(mgr.save_trial("k", src, parent=split, plan_item="lanes"), 2.1)  # AVX-512 revision
     assert status()["lanes"] == "done"
 
-    mgr.add_plan_items("k", [("nt", "streaming stores")])
+    mgr.add_plan_items("k", [("nt", "streaming stores"), ("pf", "prefetch")])
     for _ in range(PLAN_ATTEMPTS):
         record(mgr.save_trial("k", src, parent=split, plan_item="nt"), 1.5)
     assert status()["nt"] == "ruled_out"
+    pf = mgr.save_trial("k", src, parent=split, plan_item="pf")
+    mgr.record_result("k", pf, correctness="fail", source="measured")
+    assert status()["pf"] == "failing"
+    assert "Every measured trial of pf failed" in AgentEngine(config)._unfinished(tmp_path, "k")
+    record(mgr.save_trial("k", src, parent=split, plan_item="pf"), 2.2)
     mgr.save_trial("k", src, tuning=True)  # no open item: tuning is open again
 
 

@@ -73,7 +73,7 @@ constraints:
           steps into the plan (`trial plan`) before the first trial; `trial save` takes a
           trial as `--plan-item` or `--tuning`, and refuses a third tuning trial while a
           plan item is open. An item is done only once a trial of it is at least as fast
-          as the trial it built on; a slower one is revised, not dropped.
+          as the trial the item started from; a slower one is revised, not dropped.
         - A local rewrite of the reference's own loop is tuning, not structure: branchless
           or bitmask forms of its tests, trivial accept/reject inside the same algorithm,
           `noinline`/`always_inline`, unrolling, hoisting a few expressions. Structure

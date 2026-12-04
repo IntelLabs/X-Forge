@@ -46,7 +46,7 @@ unitrace_enabled, vtune_enabled). Follow the CLAUDE.md workflow exactly — ever
    - Validate with `x-forge-skill validate --dsl {{ dsl }}`
    - Save with `x-forge-skill trial save ... --plan-item <id>` (or `--tuning` for a parameter or
      a local rewrite; only two of those while a plan item is open -- untried, or slower
-     than the trial it built on)
+     than the trial the item started from)
    - Benchmark the saved trial with `x-forge-skill benchmark <baseline> <optimized> {{ benchmark_options }} --kernel-name <kernel_name> --trial-id <trial_id>`,
      which records the result — NEVER create custom test scripts, and never type a
      measurement into `trial result`

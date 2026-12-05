@@ -3922,6 +3922,29 @@ def test_compare_keys_arms_by_config_and_input_content(tmp_path, a, b, same):
             compare.compare(pa, pb)
 
 
+def test_a_measurement_in_runtime_does_not_split_an_arm(tmp_path, capsys):
+    """A field that differs between repeats of one launcher is measured, not set: left out."""
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, {"batch": 1, "load_s": 1.3 + i / 100},
+                       200.0) for i in range(3)]  # fmt: skip
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, {"batch": 1, "load_s": 0.9 + i / 100},
+                       100.0) for i in range(3)]  # fmt: skip
+    assert compare.compare(pa, pb)[0]["speedup"] == 2.0
+    assert "load_s" in capsys.readouterr().out
+
+
+def test_a_setting_that_differs_between_the_arms_is_still_different_work(tmp_path):
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, {"batch": 1, "load_s": 1.0 + i},
+                       200.0) for i in range(2)]  # fmt: skip
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, {"batch": 8, "load_s": 1.0 + i},
+                       100.0) for i in range(2)]  # fmt: skip
+    with pytest.raises(SystemExit, match="different work"):
+        compare.compare(pa, pb)
+
+
 @pytest.mark.parametrize("us_b, calls_b, says", [
     (995.0, 10, "no difference beyond the captures' spread or the noise band (2.0%)"),
     (500.0, 10, "x2.0"),

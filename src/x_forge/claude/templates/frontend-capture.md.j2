@@ -165,7 +165,8 @@ build of the stack is measured) and {{ python }} otherwise, and writes into $RAW
  - meta.json: {"framework", "framework_version", "model": {"name": {{ model | tojson }} exactly
    as given here, verbatim -- not the id you resolved it to, not the directory you found it
    in; put that in "resolved" if you want it recorded, "config": <its config as a dict>},
-   "runtime": {{ '{' }}{% for k in runtime_keys %}"{{ k }}", {% endfor %}(the values that ran), "inputs":
+   "runtime": {{ '{' }}{% for k in runtime_keys %}"{{ k }}", {% endfor %}(the values that ran; settings only --
+   a time or anything else measured goes under another meta.json key), "inputs":
    {{ inputs | tojson }} (copied exactly, the run's own input files that the parse checks;
    files you add, such as a tokenizer, go under another runtime key), "precision": the
    compute dtype that ran, by torch's name ({{ precision | tojson }} verbatim when it is not

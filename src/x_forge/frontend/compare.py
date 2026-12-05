@@ -12,10 +12,11 @@ from pathlib import Path
 from x_forge.frontend import ir
 
 
-def _key(c: ir.CaptureRun) -> tuple:
-    """What a capture ran: inputs by content, not by where they were read from."""
+def _key(c: ir.CaptureRun, measured: frozenset = frozenset()) -> tuple:
+    """What a capture ran: inputs by content, not by where they were read from; without the
+    ``measured`` runtime fields."""
     model = c.run.get("model") or {}
-    rt = dict(c.run.get("runtime") or {})
+    rt = {k: v for k, v in (c.run.get("runtime") or {}).items() if k not in measured}
     if isinstance(rt.get("inputs"), dict):
         rt["inputs"] = {
             k: (v.get("sha256") or v) if isinstance(v, dict) else v for k, v in rt["inputs"].items()
@@ -28,13 +29,24 @@ def _key(c: ir.CaptureRun) -> tuple:
     )
 
 
-def _arm(paths: list[Path]) -> tuple[list[ir.CaptureRun], dict]:
+def _measured(caps: list[ir.CaptureRun]) -> frozenset:
+    """Runtime fields whose value differs between an arm's repeats. One launcher on one
+    build ran them all, so a setting cannot differ there: such a field records a measurement
+    (a load time), which runtime is not for."""
+    seen: dict[str, set] = {}
+    for c in caps:
+        for k, v in (c.run.get("runtime") or {}).items():
+            seen.setdefault(k, set()).add(json.dumps(v, sort_keys=True, default=str))
+    return frozenset(k for k, vals in seen.items() if len(vals) > 1)
+
+
+def _arm(paths: list[Path], measured: frozenset = frozenset()) -> tuple[list[ir.CaptureRun], dict]:
     caps = [ir.load(p) for p in paths]
-    if len({_key(c) for c in caps}) != 1:
-        raise SystemExit(
-            f"captures in one arm differ in framework/model/run: {[_key(c) for c in caps]}"
-        )
-    return caps, dict(zip(("framework", "model", "config", "run"), _key(caps[0]), strict=True))
+    if len({_key(c, measured) for c in caps}) != 1:
+        raise SystemExit(f"captures in one arm differ in framework/model/run: "
+                         f"{[_key(c, measured) for c in caps]}")  # fmt: skip
+    keys = ("framework", "model", "config", "run")
+    return caps, dict(zip(keys, _key(caps[0], measured), strict=True))
 
 
 def _reduce(caps: list[ir.CaptureRun]) -> tuple[dict, dict, dict]:
@@ -62,8 +74,12 @@ def _reduce(caps: list[ir.CaptureRun]) -> tuple[dict, dict, dict]:
 
 
 def compare(a_paths: list[Path], b_paths: list[Path]) -> list[dict]:
-    a_caps, a_key = _arm(a_paths)
-    b_caps, b_key = _arm(b_paths)
+    measured = _measured([ir.load(p) for p in a_paths]) | _measured([ir.load(p) for p in b_paths])
+    if measured:
+        print(f"compare: runtime {', '.join(sorted(measured))} differs between repeats of one "
+              "arm: a measurement, not a setting -- left out of what the arms must share")  # fmt: skip
+    a_caps, a_key = _arm(a_paths, measured)
+    b_caps, b_key = _arm(b_paths, measured)
     if a_key != b_key:
         raise SystemExit(f"arms ran different work: a={a_key} b={b_key}")
     a, a_meta, a_tot = _reduce(a_caps)

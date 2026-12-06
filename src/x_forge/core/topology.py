@@ -81,26 +81,55 @@ def resident_bytes(root: Path = Path("/")) -> int | None:
 
 
 _trim = None
+MALLCTL_ARENAS_ALL = 4096  # jemalloc's index for "every arena"
+
+
+def _release_call(proc=None, libc=None):
+    """The call that hands freed memory back for the allocator serving this process's malloc,
+    returning whether it did: tcmalloc's ``MallocExtension_ReleaseFreeMemory``, jemalloc's purge
+    of every arena, glibc's ``malloc_trim``. False when another allocator serves malloc (one
+    preloaded) and offers none: glibc's trim would not reach what that one keeps."""
+    import ctypes
+
+    try:
+        proc = proc or ctypes.CDLL(None)
+        libc = libc or ctypes.CDLL("libc.so.6")
+    except OSError:
+        return False
+    tc = getattr(proc, "MallocExtension_ReleaseFreeMemory", None)
+    if tc is not None:
+        tc.restype = None
+        return lambda: tc() or True
+    je = getattr(proc, "mallctl", None)
+    if je is not None:
+        je.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                       ctypes.c_size_t]  # fmt: skip
+        key = f"arena.{MALLCTL_ARENAS_ALL}.purge".encode()
+        return lambda: je(key, None, None, None, 0) == 0
+    try:
+        mine = ctypes.cast(proc.malloc, ctypes.c_void_p).value
+        glibc = ctypes.cast(libc.malloc, ctypes.c_void_p).value
+        trim = libc.malloc_trim
+    except AttributeError:
+        return False
+    if mine != glibc:
+        return False
+    return lambda: trim(0) is not None
 
 
 def release_freed() -> bool:
-    """Hand memory this process freed back to the system (glibc's ``malloc_trim``, after
-    collecting unreachable Python objects), so its resident size grows again with what is
-    allocated next. False where libc has no such call."""
-    import ctypes
+    """Hand memory this process freed back to the system, after collecting unreachable Python
+    objects, so its resident size grows again with what is allocated next. The allocator that
+    serves malloc does it (``_release_call``); False where it cannot."""
     import gc
 
     global _trim
     if _trim is None:
-        try:
-            _trim = ctypes.CDLL(None).malloc_trim
-        except (OSError, AttributeError):
-            _trim = False
+        _trim = _release_call()
     if not _trim:
         return False
     gc.collect()
-    _trim(0)
-    return True
+    return bool(_trim())
 
 
 def placement(root: Path = Path("/"), cpus=None, env=None) -> dict:

@@ -38,6 +38,9 @@ uv sync --extra intel        # or --extra nvidia
 cp .env.example .env         # the LLM endpoint and engine
 ```
 
+In `.env`, `LLM_MODEL` is the agents' model; `LLM_FAST_MODEL`, when set, is a cheaper one for
+the helper agents that run tools and find code ([KERNEL.md](docs/KERNEL.md#engines)).
+
 ## Example
 
 ```sh
@@ -58,7 +61,7 @@ and optionally a PyTorch reference that defines what correct means.
 | Engine | What runs |
 |---|---|
 | `dspy` (default) | a staged pipeline of LLM calls, one stage per kind of optimization |
-| `claude`, `codex` | an agent CLI in a generated workspace, trial by trial |
+| `claude`, `codex`, `copilot` | an agent CLI in a generated workspace, trial by trial |
 | `dspy-agent` | the same workspace, driven by a DSPy agent |
 
 DSLs: `triton`, `gluon`, `sycl`, `cuda`, `opencl`. Every trial must pass the correctness check
@@ -104,8 +107,8 @@ The per-framework pages are in [docs/frameworks/](docs/frameworks/README.md).
 
 - Python 3.11 or newer.
 - A GPU with its driver and the matching PyTorch build.
-- An LLM endpoint (`dspy`, `dspy-agent`), or the `claude` or `codex` CLI (those engines).
-- For `x-forge run`: the `claude` or `codex` CLI, unitrace, and for counters the metrics library
+- An LLM endpoint (`dspy`, `dspy-agent`), or the `claude`, `codex` or `copilot` CLI (those engines).
+- For `x-forge run`: the `claude`, `codex` or `copilot` CLI, unitrace, and for counters the metrics library
   ([docs/PROFILING.md](docs/PROFILING.md)).
 
 ## Documentation
@@ -116,6 +119,7 @@ The per-framework pages are in [docs/frameworks/](docs/frameworks/README.md).
 | [FRAMEWORK.md](docs/FRAMEWORK.md) | `x-forge run`: steps, workloads, the launcher contract, resuming |
 | [RUNNING.md](docs/RUNNING.md) | what to set for a real run: coverage, fusion, long steps, prompts, host placement |
 | [frameworks/](docs/frameworks/README.md) | the command and notes for each framework |
+| [MCP.md](docs/MCP.md) | `x-forge-mcp`: use X-Forge from VS Code Copilot and other MCP clients |
 | [REFERENCE.md](docs/REFERENCE.md) | every flag and environment variable |
 | [PROFILING.md](docs/PROFILING.md) | unitrace, counters, VTune |
 | [DSL.md](docs/DSL.md) | adding a DSL |

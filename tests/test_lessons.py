@@ -147,7 +147,8 @@ def test_ledger_and_dataset_render_together(tmp_path):
 def test_ledger_rule_is_rule_seven_without_a_dataset(tmp_path):
     claude_md = (_workspace(tmp_path, tmp_path / "lessons") / "CLAUDE.md").read_text()
     assert "7. **A lesson is a record" in claude_md
-    assert "8. **" not in claude_md
+    assert "8. **Do the kernel's work" in claude_md
+    assert "9. **" not in claude_md
 
 
 def test_slash_command_mirrors_the_workspace(tmp_path):

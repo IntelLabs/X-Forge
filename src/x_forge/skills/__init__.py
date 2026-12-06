@@ -151,6 +151,11 @@ def main():
         choices=["ComputeBasic", "EuStallSampling", "VTune", "perf stat", "perf record"],
         help="Profile groups every correct trial must attempt before the next save or finalize",
     )
+    t_init.add_argument(
+        "--require-plan",
+        action="store_true",
+        help="Refuse every trial save until a plan is written with `trial plan`",
+    )
     t_init.add_argument("--trials-dir", default="./trials")
 
     t_save = trial_sub.add_parser("save")
@@ -161,7 +166,26 @@ def main():
     )
     t_save.add_argument("--parent", default=None)
     t_save.add_argument("--strategy", default="")
+    t_save.add_argument("--plan-item", default=None, help="The plan item this trial implements")
+    t_save.add_argument(
+        "--tuning",
+        action="store_true",
+        help="A parameter or a local rewrite of what is there, not a plan item",
+    )
     t_save.add_argument("--trials-dir", default="./trials")
+
+    t_plan = trial_sub.add_parser(
+        "plan", help="Add items to the optimization plan, or show it with the trials of each item"
+    )
+    t_plan.add_argument("kernel_name")
+    t_plan.add_argument(
+        "--item",
+        action="append",
+        default=[],
+        metavar='"ID: STEP"',
+        help="One plan item; repeat for several. A known ID's step is replaced",
+    )
+    t_plan.add_argument("--trials-dir", default="./trials")
 
     t_result = trial_sub.add_parser("result")
     t_result.add_argument("kernel_name")

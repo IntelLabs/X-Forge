@@ -100,22 +100,66 @@ The variant run is `--variant`, else the spec's `default_variant`, else `bench-g
 
 | Engine | What runs | Notes |
 |---|---|---|
-| `dspy` (default) | A DSPy pipeline: analysis, a stage plan, one optimizer agent per stage with compile, run and compare feedback (`AGENT_STRATEGY`, `AGENT_MAX_ITERATIONS`) | The only engine that reads `--stages` and `--no-correctness` and loads the knowledge base |
+| `dspy` (default) | A DSPy pipeline: analysis, a stage plan, one optimizer agent per stage with compile, run and compare feedback (`AGENT_STRATEGY`, `AGENT_MAX_ITERATIONS`) | The only engine that reads `--stages` and `--no-correctness`; loads the knowledge base with `KNOWLEDGE_BASE_ENABLED` |
 | `claude` | Generates an agent workspace and, with `--auto-launch`, runs `claude -p "/optimize-kernel <name>"` in it | Without `--auto-launch` it prints the command to run yourself |
 | `codex` | The same workspace, with `AGENTS.md` and `.codex/agents/` made from it, run by `codex exec` | `--auto-launch` as for `claude` |
-| `dspy-agent` | The same workspace, driven by a DSPy tool-calling agent | Always runs |
+| `copilot` | The same workspace with `AGENTS.md`, run by the GitHub Copilot CLI (`copilot -p --autopilot`) | `--auto-launch` as for `claude` |
+| `dspy-agent` | The same workspace, driven by a DSPy tool-calling agent | Always runs; the knowledge base of its DSL and device is inlined into its instructions |
 
-`claude`, `codex` and `dspy-agent` are the workspace engines. The LLM settings
+`claude`, `codex`, `copilot` and `dspy-agent` are the workspace engines. The LLM settings
 (`LLM_MODEL`, `OPENAI_API_BASE`, `OPENAI_API_KEY`) reach the agent CLIs as their own
 variables ([REFERENCE.md](REFERENCE.md#set-by-x-forge-for-the-programs-it-starts)).
+
+`copilot` needs the [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli)
+on `PATH` and an account with Copilot access: run `copilot login` once, or set
+`COPILOT_GITHUB_TOKEN`. No OpenAI or Anthropic key is used and `LLM_MODEL` is ignored; choose the
+model with `X_FORGE_COPILOT_MODEL` (default: the account's). Organization policy
+(model availability, MCP, data handling) applies as it does to `copilot` itself.
+Example: `x-forge --engine copilot --auto-launch --input k.py --workspace ws`.
+A session is bounded by `X_FORGE_AGENT_TIMEOUT` (default 6 h; `claude` and `codex` kernel sessions are bounded only when it is set) and, if it fails rather than stops,
+resumed up to `X_FORGE_COPILOT_RETRIES` times (default 2); a refused login is not retried. The
+premium requests and durations it used are printed and kept in `<workspace>/usage.json`.
+`tests/test_copilot_integration.py` runs the whole path on a GPU host (`X_FORGE_COPILOT_INTEGRATION=1`).
+
+Why the CLI and not the [Copilot SDK](https://github.com/github/copilot-sdk): the SDK drives that
+same CLI over JSON-RPC, so it would add a dependency to the core and a second process protocol
+for what `copilot -p --output-format json` already gives every workspace engine here: headless
+runs, session ids to resume, a JSONL event log and the user's own sign-in and policy.
+
+The session hands mechanical work to helper agents: `tool-runner` runs `x-forge-skill`
+and reports its output and profiles. They run on the session's model unless `LLM_FAST_MODEL`
+names a cheaper one, served by the same endpoint and named like `LLM_MODEL`:
+
+```sh
+# .env
+LLM_MODEL=openai/<main model>
+LLM_FAST_MODEL=openai/<a smaller model>
+```
+
+Each CLI gets it in its own form (claude: the agent's `model:`, codex: `model` in
+`.codex/agents/<name>.toml`). A weaker model reads profiles less well, so `tool-runner`'s
+summaries get thinner; the session itself always runs on `LLM_MODEL`.
+
+A `dspy-agent` session that submits is resumed until `--max-trials` trials are saved or the
+search has plateaued: 3 trials in a row after the best one, none faster, at least one of
+them not built on the best trial. Variations of the best trial alone (a schedule, a tile
+size, a thread count) are one branch running out, not a plateau, and the session is resumed
+to try an untried structural idea. While a plan item is open (no trial, not benchmarked,
+failing, or slower than the trial it started from), the session is resumed with those
+items named, plateau or not. It is not resumed after a verdict CLAUDE.md answers
+with "STOP and report" (`BAD_CONFIGURATION`, `NO_BENCHMARK_CONFIGURED`, `NO_CALIBRATION`,
+`EXTERNAL_ERROR`), nor when the previous resume saved no trial. An empty completion from
+the model is asked again a few times before it ends the session; when the provider's
+content filter blocked it, the history the model sees is shrunk first, and stays shrunk.
 
 A workspace holds:
 
 ```
 CLAUDE.md, config.yaml          the workflow and its settings (AGENTS.md for codex)
 .claude/commands/optimize-kernel.md
-.claude/agents/                 tool-runner; kernel-locator and port-back with --kernel-repo;
-                                workload-inspector with --dataset-record
+.claude/agents/                 tool-runner (on LLM_FAST_MODEL when set); kernel-locator and
+                                port-back with --kernel-repo; workload-inspector with
+                                --dataset-record
 test_kernels/<name><ext>        the baseline
 test_kernels/<name>_pytorch.py  the reference, when there is one
 test_kernels/<name>.yaml        the spec
@@ -148,9 +192,17 @@ launched through `x_forge.opencl`. Adding a DSL: [DSL.md](DSL.md).
 
 ## Trials and the benchmark gate
 
-In a workspace, the session saves each attempt as a trial (`x-forge-skill trial save`)
-and measures it with `x-forge-skill benchmark --trial-id`, which records the result in
-the tree. `trial finalize --require-measured` keeps only results the tool recorded.
+In a workspace, the session first writes a plan (`x-forge-skill trial plan`): one item per
+step of each knowledge-base entry that fits the kernel, most promising first. It then
+saves each attempt as a trial (`x-forge-skill trial save`), naming the plan item it
+implements or marking it `--tuning`; only two tuning trials are saved while a plan item
+is open. An item is done once one of its trials is at least as fast as the trial the item
+started from (a revision built on a slower trial of the item is compared with that); a
+slower item stays open and is revised (a lane step that `omp simd` did not speed up is
+rewritten with intrinsics first) until it is, or until three correct trials rule it out;
+failed builds do not count. It measures each trial with `x-forge-skill benchmark --trial-id`, which
+records the result in the tree. `trial finalize --require-measured` keeps only results
+the tool recorded.
 
 - `benchmark` measures with the host's command (`--external-benchmark`) or, when asked by
   name, with the built-in executor (`--builtin-benchmark`, which the workspace adds when no
@@ -268,20 +320,57 @@ without a verdict when a stack is configured, and a port is done only on PASS.
 
 ## Knowledge base
 
-The YAML knowledge base is off by default (`KNOWLEDGE_BASE_ENABLED`) and is read by the
-dspy engine; workspaces get a link to it. It is loaded from `KNOWLEDGE_DIR` in this order:
+The YAML knowledge base is loaded from `KNOWLEDGE_DIR` in this order:
 
 ```
 knowledge_base/
-  common/                 every DSL
+  common/                 every DSL and device
+  common/<device>/        every DSL on this device, e.g. common/cpu/
   <dsl>/common/           every device of the DSL
   <dsl>/<device>/         this DSL on this device, e.g. triton/xpu/
     *.yaml                patterns and constraints, each tagged with a stage
     examples/index.yaml   reference kernels and the stages they show
 ```
 
-Each stage sees only its own patterns, constraints and examples. The file format is in
-[DSL.md](DSL.md#step-7-knowledge-base).
+The dspy engine reads it when `KNOWLEDGE_BASE_ENABLED` is set, and each stage sees only
+its own patterns, constraints and examples. Workspaces get a link to it: `claude` and
+`codex` are told to read it before choosing a trial, and `dspy-agent` has the files of its
+DSL and device inlined into its instructions and names the entry behind each trial in its
+strategy.
+
+`common/kernel_methodology.yaml` is the workflow for any kernel, AI or HPC:
+
+- **Constraints**, which hold at every stage:
+  - the declared precision is part of the kernel: no dtype is narrowed;
+  - a correctness check must be able to fail: random inputs, tails, both sides of every
+    branch, a relative tolerance;
+  - a trial computes what the reference computes, for any input. Computing only what the
+    checksum reads (an element matrix's sum instead of the matrix), or a path taken because
+    of the benchmark generator's values (a coupling factor that is always zero), voids it,
+    even behind a runtime check with a fallback;
+  - structural changes come before parameter sweeps (thread count, schedule, tile, simdlen,
+    prefetch distance): at most two sweeps per kernel, after every structural idea for its
+    shape has a measured verdict.
+- **Stages**, in order, each measured against an untouched reference: 0 baseline and a
+  sensitive check; 1 classify the kernel (compute, memory, latency or cache bound) from
+  measured bytes and FLOPs against the calibration's `triad_gbs` / `bandwidth_gbs` and
+  matmul peaks; 2 data layout for the vector lanes and no serialization; 3 a cheaper
+  algorithm; 4 instructions. Stage 4 is a trial for every kernel, memory-bound ones too:
+  the hot body in the host's widest SIMD intrinsics next to the compiler-vectorized one
+  (FMA, registers instead of L1 buffers, in-register transposes, masked branch skipping,
+  streaming stores with cache blocking).
+- **Done** only when every stage has a measured verdict or a reason it does not apply
+  (`per_kernel_completion_checklist`), sizes measured on both sides of the LLC, and any
+  rate above peak explained by a reformulation and confirmed by counters.
+
+Beside it, `common/` holds the data layout that makes lanes contiguous on a CPU's SIMD
+units and coalesced on a GPU's sub-groups (`data_layout_simd.yaml`) and HPC kernel classes
+(`hpc_kernel_classes.yaml`: stencils, SpMV, particles, reductions, solver updates, FFTs);
+`common/cpu/simd_isa.yaml` the ISA-specific part for AVX2, AVX-512, NEON and SVE, with the
+preferred compilers (icx, then clang, then GCC); `cpp/cpu/hpc_loop_kernel_recipes.yaml`
+the methodology applied to HPC loop kernels, one code skeleton per kernel shape.
+
+The file format is in [DSL.md](DSL.md#step-7-knowledge-base).
 
 ## Troubleshooting
 

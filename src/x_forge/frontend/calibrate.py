@@ -1,4 +1,5 @@
-"""Measure the device's read bandwidth and matmul throughput per dtype for roofline bounds.
+"""Measure the device's read and STREAM-triad bandwidth and matmul throughput per dtype for
+roofline bounds.
 
 An unmeasurable value is ``None`` with its reason in ``unmeasured``; never 0.
 """
@@ -192,7 +193,10 @@ def measure(
 
     On a host, everything is measured under the placement the process inherited, and read
     bandwidth twice: from a buffer first written by one thread (its pages on that thread's
-    memory node) and by all threads (pages spread over the nodes they run on)."""
+    memory node) and by all threads (pages spread over the nodes they run on).
+
+    ``triad_gbs`` is a STREAM triad ``a = b + s * c`` over three arrays of ``read_bytes``
+    each, counted as STREAM counts it: two reads and one write per element."""
     import torch
 
     from x_forge.frontend.profile import device, device_info, device_type
@@ -201,6 +205,7 @@ def measure(
     rec: dict = {
         "device": device_info(),
         "bandwidth_gbs": None,
+        "triad_gbs": None,
         "matmul_tflops": {},
         "unmeasured": {},
     }
@@ -218,10 +223,11 @@ def measure(
     width = torch.tensor([], dtype=read_dtype).element_size()
     llc = (rec["device"].get("placement") or {}).get("llc_bytes")
     if llc and read_bytes <= llc:
-        rec["unmeasured"]["bandwidth_gbs"] = (
+        why = (
             f"read_bytes {read_bytes} fits in the {llc} bytes of last-level cache of the CPUs "
             "this run may use: it would time the cache"
         )
+        rec["unmeasured"]["bandwidth_gbs"] = rec["unmeasured"]["triad_gbs"] = why
     else:
 
         def buffer(writers: int | None = None):
@@ -244,6 +250,13 @@ def measure(
             del x
         except Exception as exc:
             rec["unmeasured"]["bandwidth_gbs"] = repr(exc)
+        try:
+            a, b, c = buffer(), buffer(), buffer()
+            us = _time_us(lambda: torch.add(b, c, alpha=3.0, out=a), dev, iters)
+            rec["triad_gbs"] = _significant(3 * a.numel() * width / us / 1e3)
+            del a, b, c
+        except Exception as exc:
+            rec["unmeasured"]["triad_gbs"] = repr(exc)
         if dev == "cpu":
             if torch.get_num_threads() == 1:
                 rec["bandwidth_gbs_one_writer"] = None
@@ -323,6 +336,7 @@ def main(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(rec, indent=1) + "\n")
     print(
-        f"calibrate: {rec['bandwidth_gbs']} GB/s, matmul {rec['matmul_tflops']} TFLOP/s -> {path}"
+        f"calibrate: {rec['bandwidth_gbs']} GB/s read, {rec['triad_gbs']} GB/s triad, "
+        f"matmul {rec['matmul_tflops']} TFLOP/s -> {path}"
     )
     return 0

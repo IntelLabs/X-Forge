@@ -1,0 +1,169 @@
+# Data layout for vector lanes, on every device. A CPU's SIMD lanes and a GPU's sub-group
+# (warp) lanes want the same thing: consecutive lanes touching consecutive addresses, the
+# same control flow, no lane waiting on another. On a CPU that is a contiguous vector load;
+# on a GPU it is a coalesced access. The patterns below hold for both; the ISA-specific
+# instructions are in common/cpu/simd_isa.yaml and the DSL directories.
+
+patterns:
+  - id: lane_innermost_unit_stride
+    name: Make the lane the innermost, unit-stride index (vectorized and coalesced)
+    stage: memory_access
+    applies_to: [cpu, xpu, cuda, simd, coalescing, layout, aos, soa]
+    description: |
+      Every hot inner loop should be unit stride, with the SIMD lane (CPU) or the work-item
+      of a sub-group/warp (GPU) as the innermost index, and with no cross-lane dependence.
+      An array of structures read field by field is strided for both: on a CPU it becomes a
+      gather or a scalar loop; on a GPU each lane of a sub-group fetches its own cache line.
+      Lay the data out as a structure of arrays, or as an array of structures of arrays
+      (`buf[block][field][VL]`, VL lanes contiguous), and map consecutive lanes to
+      consecutive elements of the fastest-varying dimension (the last index in C/C++ and
+      torch, the first in Fortran).
+    rationale: |
+      One rule gives a contiguous vector load on a CPU and one memory transaction per
+      sub-group on a GPU. The same transposition that makes a loop vectorize on the host
+      makes it coalesce on the device, so a layout change is worth trying on both.
+    pattern_before: |
+      struct P { double x, y, z, m; } p[N];
+      for (i) f += p[i].m * p[i].x;          // stride 4: gather on CPU, 4 lines per sub-group on GPU
+    pattern_after: |
+      double x[N], y[N], z[N], m[N];         // or blocks of VL: x[b][VL], ...
+      for (i) f += m[i] * x[i];              // unit stride: one vector load / coalesced
+
+  - id: batch_independent_items_across_lanes
+    name: Vectorize across independent items, not within one
+    stage: memory_access
+    applies_to: [cpu, xpu, cuda, simd, fem, small_matrices, batching]
+    description: |
+      Per-item work with small inner loops (element quadrature, local degrees of freedom,
+      small dense solves, a short Newton iteration) vectorizes poorly within one item. Put
+      independent items in the lanes instead: process VL items per batch (VL = vector bytes /
+      sizeof(element) on a CPU; one item per work-item on a GPU), stage each item's data with
+      the lane innermost (`buf[k][VL]`), compute with lane loops (`#pragma omp simd`), write
+      back. For a partial last batch, replicate the last valid item into the unused lanes so
+      every lane computes on valid data, and mask or skip their stores.
+    rationale: |
+      Every lane has identical control flow, so the loop vectorizes (CPU) or does not diverge
+      (GPU); many tiny identical solves become one wide one.
+    pattern_before: "for (e) { small 4x4 solve over e's data }    // inner loops of length 4"
+    pattern_after: "for (b in batches of VL) { for (k) for (l < VL) buf[k][l] = data[b*VL+l][k]; solve on buf with lane loops; scatter back }"
+
+  - id: gather_instead_of_scatter_no_atomics
+    name: Replace scatter-with-atomics by a gather over outputs
+    stage: algorithmic
+    applies_to: [cpu, xpu, cuda, atomics, scatter, assembly, simd]
+    description: |
+      Many-to-one accumulation (finite-element assembly, particle deposition, histogram,
+      SpMV-transpose) written as a scatter needs atomics or a critical section, which
+      serializes threads and lanes. Loop over the outputs instead and read the contributing
+      inputs through an inverse map (output -> list of contributors). If a scatter must
+      remain, do one conflict-free masked scatter per batch after an in-register transpose,
+      or color the items so no two in one batch write the same output; never per-lane atomics.
+    rationale: |
+      Removing atomics restores full parallelism and lets the loop vectorize; the gain can be
+      an order of magnitude. On a GPU, float64 atomics may also be emulated or unavailable.
+    pattern_before: "for (e) for (k) atomic_add(&y[map[e][k]], val[e][k]);"
+    pattern_after: "for (i) { s = 0; for (j in inv[i]) s += val[j]; y[i] = s; }   // inverse map built at setup"
+
+  - id: skip_rare_branch_work_under_a_mask
+    name: Skip a rarely taken branch for the whole vector, not only its result
+    stage: memory_access
+    applies_to: [cpu, xpu, cuda, simd, branches, divergence]
+    description: |
+      Element-wise kernels often have an expensive branch (divide, sqrt, extra input arrays)
+      that real data rarely takes. Scalar code jumps over it; vectorized code if-converts it,
+      so the masked loads of all the branch's arrays and the full-width divide run for every
+      element -- the vector loop can move more bytes than the scalar one. On a GPU the same
+      branch diverges a sub-group. Count which branches the data takes. Then compute the
+      condition as a mask and enter the branch only when the mask is non-empty: a mask test
+      on a CPU (AVX-512 `kortest`, SVE `svptest_any`), a sub-group vote on a GPU
+      (`sycl::any_of_group`, `__any_sync`). Inside, use zero-masked loads so inactive lanes
+      compute harmless values, and merge with the mask. A portable fallback: test the
+      condition for a tile of a few hundred elements and dispatch to a branch-free loop when
+      no element needs the branch. Match the scalar NaN semantics in the compare predicates.
+    rationale: |
+      When the benchmark data never takes the branch, its checksum cannot catch a bug there:
+      test with inputs that take it in all lanes, none, some, and in the tail.
+    pattern_before: "for (i) { if (x[i] <= 0) y[i] = slow(a[i], b[i], c[i]); else y[i] = fast(x[i]); }"
+    pattern_after: "for (tile) { if (!any(x[tile] <= 0)) branch_free_fast(tile); else masked_both(tile); }"
+
+  - id: structured_index_tables_contiguous_loads
+    name: On a structured index table, load contiguously and permute instead of gathering
+    stage: memory_access
+    applies_to: [cpu, xpu, cuda, gather, scatter, structured_mesh, simd]
+    description: |
+      A kernel that gathers inputs and scatters outputs through an index table (element ->
+      dof) often runs on a structured mesh where the table has a regular form, e.g.
+      node(d, k) = n0(d) + 2k + dx for lane k. Then load the span contiguously and extract
+      the lanes with permutes (even/odd extraction), accumulate neighbouring lanes that share
+      a node in registers (lane shift plus add), and update contiguous spans with plain
+      loads and stores. Keep it general: verify at setup that the table has the assumed form
+      and fall back to the gather/scatter path otherwise; read n0 from the table.
+    rationale: |
+      Gathers and scatters are several times slower than contiguous accesses on every SIMD
+      ISA, and uncoalesced on a GPU; the permutes are cheap.
+
+  - id: register_blocked_small_contractions
+    name: Keep an output tile in registers across the whole reduction
+    stage: device_specific
+    applies_to: [cpu, xpu, cuda, register_blocking, fma, gemm, assembly]
+    description: |
+      For a small dense matrix per item built as a sum over q (element matrices, local
+      operators), reorder like a GEMM with q as K and the batch in the lanes: phase 1
+      computes the few per-q coefficients for the whole batch into a small aligned buffer
+      `W[q][k][VL]`; phase 2 loops over output tiles, zeroes accumulators, loops over all q,
+      broadcasts item-independent factors (the GEMM B operand), and stores each tile once.
+      Size the tile so accumulators plus operands fit the register file (32 vector registers
+      on AVX-512 and SVE, 16 on AVX2, 32 on NEON; per-thread registers on a GPU), visit only
+      upper-triangle tiles of a symmetric result, and write FMAs explicitly (rearrange
+      `w*x*x + acc` into `fma(w*x, x, acc)`).
+    rationale: |
+      The natural order streams the whole matrix through L1 once per q and is store bound;
+      the blocked order stores each entry once and ends FP-throughput bound. Verify with the
+      instruction mix: the store/FP ratio should drop sharply and spills disappear.
+    pattern_before: "for q: for p: for m: M[p][m] += a[p][q]*a[m][q]*g[q]"
+    pattern_after: "for tile(p0,m0): acc[4][4] = 0; for q: acc[i][j] = fma(A[p0+i][q]*g[q], A[m0+j][q], acc[i][j]); store tile"
+
+  - id: multi_vector_batches_for_ilp
+    name: Hold NV independent vectors per value when dependency chains leave units idle
+    stage: device_specific
+    applies_to: [cpu, simd, ilp, latency]
+    description: |
+      When long dependency chains (divides, determinants, short reductions) leave the FP
+      units idle, hold each value as NV independent vector registers (a small struct with
+      overloaded operators) and process VL*NV items per batch. Shrink register tiles by NV to
+      avoid spills, keep large outer loops rolled at NV > 1 (the unrolled body can overflow the
+      instruction cache), and register the variants as separate tunings (`_x2`, `_x4`): the
+      best NV depends on kernel and machine. Check the top-down breakdown first: when
+      consecutive items are already independent, out-of-order execution overlaps them and
+      NV > 1 only adds spills; when the kernel is L1-bound on dependent index loads, only a
+      shorter index chain helps (see hoist_invariant_work_into_setup).
+    rationale: |
+      On a GPU the same latency is hidden by occupancy instead: more work-items per core, or
+      several items per work-item when registers allow.
+
+  - id: cache_blocking_for_grids
+    name: Tile in-plane and walk planes innermost so the next plane is still in cache
+    stage: memory_access
+    applies_to: [cpu, xpu, cuda, stencil, grid, blocking, cache]
+    description: |
+      A stencil or gather over a 3D grid whose real DRAM reads exceed the nominal ones
+      re-reads neighbouring planes. Tile the in-plane dimensions and walk the planes (the
+      slowest index) innermost within each tile, each thread on its own strip, so plane k+1 is
+      still in L2 when plane k+2 needs it. On a GPU the tile is a work-group's shared local
+      memory (or registers along the streamed dimension, "2.5D blocking"). For scattered
+      per-item data (sweeps, unstructured meshes) prefetch the item a few steps ahead instead.
+      Combine traffic reductions that apply in one tuning: blocking removes re-reads,
+      streaming stores remove write-allocate, and each alone leaves the other's excess.
+    rationale: |
+      Separately they each leave half the excess traffic in place; together a stencil can
+      approach the bandwidth bound of its minimal traffic.
+
+  - id: load_imbalance_tail_rounds
+    name: Split the last round of tasks across teams of threads
+    stage: device_specific
+    applies_to: [cpu, xpu, cuda, threads, load_balance]
+    description: |
+      With T independent tasks on N threads (or compute units) and T mod N small, the last
+      round leaves most of them idle. Run the full rounds with one thread per task and the
+      remainder with teams of threads per task (or split the remainder's work), and size GPU
+      grids to whole waves of the device's compute units.

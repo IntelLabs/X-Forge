@@ -51,6 +51,9 @@ class LLMConfig:
     """LLM configuration"""
 
     model: str = "openai/gpt-4o"
+    # The model of the agents that do mechanical work (running a tool, finding code); None:
+    # the main model. Named as the provider names it, like ``model``.
+    fast_model: str | None = None
     temperature: float = 0.1
     max_tokens: int = 8192
     api_base: str | None = None
@@ -164,7 +167,7 @@ class LoggingConfig:
 class EngineConfig:
     """Engine selection configuration"""
 
-    engine: str = "dspy"  # "dspy", "claude", "codex" or "dspy-agent"
+    engine: str = "dspy"  # "dspy", "claude", "codex", "copilot" or "dspy-agent"
     auto_launch: bool = False  # Claude engine: auto-launch claude CLI
     workspace: str = "./"  # Claude engine: workspace directory
     git_init: bool = False  # Claude engine: initialize workspace as git repo
@@ -232,6 +235,9 @@ class TrialConfig:
     enabled: bool = True
     trials_dir: str = "./trials"
     max_trials: int = 10
+    # A plan before trials (`trial plan`; each trial implements a plan item or is tuning): the
+    # HPC workflow. Off, the workspace is the plain trial loop.
+    require_plan: bool = False
 
 
 @dataclass
@@ -299,6 +305,7 @@ class ConfigManager:
         # LLM Configuration
         llm = LLMConfig(
             model=self._get_env("LLM_MODEL", "openai/gpt-4o"),
+            fast_model=self._get_env("LLM_FAST_MODEL") or None,
             temperature=self._get_env("LLM_TEMPERATURE", 0.1, float),  # GPT need 1.0
             max_tokens=self._get_env("LLM_MAX_TOKENS", 8192, int),  # 16k for gpt
             api_base=self._get_env("OPENAI_API_BASE"),
@@ -376,6 +383,7 @@ class ConfigManager:
             enabled=self._get_env("TRIALS_ENABLED", True, bool),
             trials_dir=self._get_env("TRIALS_DIR", "./trials"),
             max_trials=self._get_env("MAX_TRIALS", 10, int),
+            require_plan=self._get_env("REQUIRE_PLAN", False, bool),
         )
 
         # Profiler Configuration

@@ -1,0 +1,80 @@
+# OpenMP offload kernels (C, C++ or Fortran target regions built for an Intel GPU
+# (icx/icpx/ifx) or an NVIDIA GPU (clang/flang or NVHPC)).
+# The layout rules in common/data_layout_simd.yaml apply: the lanes of a sub-group or warp
+# are the SIMD lanes.
+
+constraints:
+  - id: offload_device_pointers_no_maps
+    name: Pass torch's device pointers as is_device_ptr; map nothing on the timed path
+    severity: critical
+    description: |
+      The inputs are arrays already on the device (e.g. torch tensors). Pass their pointers
+      and declare them `is_device_ptr(...)` (C/C++) or use
+      `has_device_addr`/`is_device_ptr` (Fortran, with `type(c_ptr)` and `c_f_pointer`) in
+      each target construct. A `map(to:/from:)` of a timed array copies it across the bus
+      every call, and a copy of torch's device memory through the host is wrong data on
+      some runtimes. Verify the baseline matches the reference on the device first: an
+      OpenMP runtime that cannot address the memory torch allocated fails there.
+
+patterns:
+  - id: offload_teams_threads_simd_mapping
+    name: Map loops to teams, threads and lanes so consecutive lanes touch consecutive data
+    stage: memory_access
+    applies_to: [xpu, cuda, openmp, offload, coalescing, simd]
+    description: |
+      `#pragma omp target teams distribute parallel for [simd]` (or `target teams loop`)
+      spreads iterations over teams (work-groups / thread blocks) and threads (work-items /
+      CUDA threads); on Intel GPUs `simd` maps to the SIMD lanes of a sub-group. The
+      innermost iteration index must walk unit-stride memory, so the lanes of one sub-group
+      or warp load consecutive addresses (coalesced). With nested loops use `collapse(n)` to
+      expose enough parallelism, or parallelize the outer loop over teams and the inner one
+      over threads with the inner index contiguous. Avoid a target region per small loop:
+      fuse neighbouring regions over the same range.
+    pattern_before: "#pragma omp target teams distribute parallel for\nfor (j) for (i) y[i*m + j] = ...   // lanes stride m"
+    pattern_after: "#pragma omp target teams distribute parallel for collapse(2) is_device_ptr(y)\nfor (j) for (i) y[j*n + i] = ...   // innermost i contiguous"
+
+  - id: offload_launch_parameters_measured
+    name: num_teams, thread_limit and simdlen are measured, not chosen
+    stage: device_specific
+    applies_to: [xpu, cuda, openmp, offload, occupancy]
+    description: |
+      The runtime picks teams and threads from the trip count and its defaults, which are
+      rarely best for a memory-bound loop. Sweep `num_teams(...)` and `thread_limit(...)`
+      (and `simdlen` on Intel) as sibling trials: whole waves of the device's compute units,
+      work-group sizes that are multiples of the sub-group or warp width. Report the values in
+      the trial strategy. The runtimes can report what they launched (`LIBOMPTARGET_INFO`
+      for LLVM-based runtimes; Intel's `LIBOMPTARGET_PLUGIN_PROFILE=T` prints per-kernel
+      device time).
+
+  - id: offload_reductions_and_atomics
+    name: Reductions with the reduction clause, not atomics
+    stage: algorithmic
+    applies_to: [xpu, cuda, openmp, offload, reduction, atomics]
+    description: |
+      `reduction(+:s)` on the combined construct lets the runtime reduce per sub-group, per
+      team, then across teams; an `atomic` update per iteration serializes on one address.
+      For many-to-one scatters, see gather_instead_of_scatter_no_atomics. float64 atomics are
+      native on data-center GPUs and slow or emulated on some client parts.
+
+  - id: offload_float64_rate
+    name: float64 throughput depends on the GPU -- read the calibration
+    stage: device_specific
+    applies_to: [xpu, cuda, float64, hpc]
+    description: |
+      Data-center GPUs execute float64 at a high fraction of float32 (Intel Data Center GPU
+      Max, NVIDIA A100/H100); many client GPUs run it at a small fraction, or not at all
+      without emulation. The calibration's float64 matmul peak and the device record say
+      which this is. For a float64 kernel that is the bound to judge against, not a
+      reason to narrow the dtype.
+
+  - id: offload_shared_memory_tiles
+    name: Stage reused tiles in team-local memory
+    stage: memory_access
+    applies_to: [xpu, cuda, openmp, offload, stencil, blocking, slm]
+    description: |
+      Data reused by neighbouring threads of a team (a stencil tile with its halo, a GEMM
+      panel) can be staged once per team: `omp_pteam_mem_alloc` / `allocate` with
+      `omp_pteam_mem_alloc` in OpenMP 5.x, or an array declared in the `teams` region,
+      followed by a barrier. Support differs between compilers: check the generated code (or
+      the runtime's info output) for shared local memory, and fall back to relying on L1 when
+      it is not used.

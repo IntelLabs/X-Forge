@@ -677,6 +677,14 @@ def test_agent_resumes_after_non_ascii_and_kills_detached_work(tmp_path, monkeyp
     while _alive(pid) and time.monotonic() < deadline:
         time.sleep(0.2)
     assert not _alive(pid), "the session's detached work outlived the step"
+    # Every session can hand code-finding to code-explorer, in its CLI's own form, and only
+    # that session: no .claude/agents/ that sessions under its directory would load as well.
+    assert not (tmp_path / "work/.claude").exists()
+    assert (tmp_path / "work/.codex/agents/code-explorer.toml").is_file() == (backend == "codex")
+    if backend == "claude":
+        agents = json.loads((tmp_path / "work/session-agents.json").read_text())
+        assert set(agents) == {"code-explorer"} and agents["code-explorer"]["tools"] == [
+            "Bash", "Glob", "Grep", "Read"]  # fmt: skip
 
 
 ONESHOT_STUB = """\
@@ -1565,6 +1573,35 @@ def test_run_establishes_a_patch_then_captures_on_it(tmp_path, monkeypatch):
     assert saved == list(checks[0][3:]) and saved[0] == "--repos"
 
 
+def test_the_places_capture_found_reach_the_patch_agent_as_hints(tmp_path, monkeypatch):
+    from x_forge.claude.render import render
+    from x_forge.frontend import cli
+
+    where = ["models/llama.py:40 -- closest model", "registry.py:12 -- where models register"]
+    answers = iter([{"unsupported": "model", "what": "Toy", "reason": "registry.py:1",
+                     "where": where}, {"notes": "patched"}, {"launcher": "launcher/run.sh"}])  # fmt: skip
+    contexts = {}
+
+    def agent(step, template, ctx, cwd, answer, python, turns):
+        contexts.setdefault(step, ctx)
+        if step == "patch":
+            cwd.mkdir(parents=True, exist_ok=True)
+            (cwd / "patch.json").write_text('{"python": "/patched/python"}')
+        return next(answers)
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    monkeypatch.setattr(cli, "_tool", lambda py, *argv, **env: 0)
+    a = SimpleNamespace(model="m", framework="fw", workload="text", batch=1, input_len=4,
+                        output_len=2, reference_python="/ref/python")  # fmt: skip
+    cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")
+    assert contexts["patch"]["where"] == where
+    assert json.loads((tmp_path / "patch-1/request.json").read_text())["where"] == where
+    ctx = {**contexts["patch"], "python": "py", "answer": "patched.json"}
+    text = render("frontend-patch.md.j2", **ctx)
+    assert all(f" - {w}" in text for w in where) and "verify each" in text
+    assert "verify each" not in render("frontend-patch.md.j2", **{**ctx, "where": []})
+
+
 @pytest.mark.parametrize("framework, gated", [("native", True), ("fw", False)])
 def test_run_gates_the_quantized_tokens_of_a_framework_that_quantizes_itself(
     tmp_path, monkeypatch, framework, gated
@@ -1607,6 +1644,49 @@ def test_run_stops_on_a_precision_the_device_has_no_kernel_for(tmp_path, monkeyp
     )
     assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos") == (3, "/fw/python")
     assert steps == ["capture"]
+
+
+@pytest.mark.parametrize("kv_cache, says", [
+    ("auto", "key/value cache is bfloat16 too"),
+    ("float8_e4m3fn", "key/value cache is float8_e4m3fn, as the run declares it separately"),
+])  # fmt: skip
+def test_a_declared_compute_precision_leaves_a_declared_kv_cache_its_own(kv_cache, says):
+    from x_forge.claude.generator import render
+    from x_forge.frontend import cli
+
+    kb, facts = cli.framework_kb("native")
+    text = render("frontend-patch.md.j2", framework="native", model="m", what="bfloat16",
+                  reason="r", framework_kb=str(kb), framework_facts=facts, framework_notes=[],
+                  repos="/r", python="/p", workload="text", batch=1, input_len=4,
+                  output_len=2, inputs={}, cache="/c", quantization="auto", on_host=True,
+                  patched=[], venv=None, answer="patched.json", precision="bfloat16",
+                  kv_cache=kv_cache)  # fmt: skip
+    assert says in " ".join(text.split())
+
+
+def test_a_framework_without_upstream_patches_a_precision_it_lacks(tmp_path, monkeypatch):
+    """Its engine is the patch agent's own code: a compute format it lacks is added, not a stop."""
+    from x_forge.frontend import cli
+
+    answers = iter([{"unsupported": "precision", "what": "bfloat16", "reason": "fp32 only"},
+                    {"notes": "a bf16 path"}, {"launcher": "launcher/run.sh"}])  # fmt: skip
+    steps, checks = [], []
+
+    def agent(step, template, ctx, cwd, answer, python, turns):
+        steps.append(step)
+        if step == "patch":
+            cwd.mkdir(parents=True, exist_ok=True)
+            (cwd / "patch.json").write_text('{"python": "/patched/python"}')
+        return next(answers)
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    monkeypatch.setattr(cli, "_tool", lambda py, *argv, **env: (argv[0] == "patch"
+                        and checks.append(argv)) or 0)  # fmt: skip
+    a = SimpleNamespace(model="m", framework="native", workload="text", batch=1, input_len=4,
+                        output_len=2, precision="bfloat16")  # fmt: skip
+    assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")[0] == 0
+    assert steps == ["capture", "patch", "capture"]
+    assert checks and "--precision" in checks[0] and "bfloat16" in checks[0]
 
 
 @pytest.mark.parametrize("refusals,recapture,code,captures", [
@@ -4031,3 +4111,71 @@ def test_prove_blames_the_patches_at_a_row_only_once_the_base_ran_it(tmp_path, m
     got, order, _, other = _prove_rows(tmp_path, monkeypatch, crash=True)
     assert order[-3:] == [("B", "B-r1/row02", (other,))] * 2 + [("A", "A-r1/row02", (other,))]
     assert "FAIL: with the patches the model does not run where the base does" in got, got
+
+
+def test_copilot_backend_argv_and_answers(tmp_path):
+    from x_forge import agent_cli as agents
+
+    cp = agents.get("copilot")
+    assert "copilot" in agents.BACKENDS
+    stub = tmp_path / "copilot"
+    stub.write_text("")
+    stub.chmod(0o755)
+    os.environ["PATH"] = f"{tmp_path}{os.pathsep}{os.environ['PATH']}"
+    start = cp.start("go", 7)
+    assert start[1:3] == ["-p", "go"] and "--allow-all" in start
+    assert start[start.index("--max-autopilot-continues") + 1] == "7"
+    assert "--resume=s-1" in cp.resume("s-1", "more", 7)
+
+    log = ('{"type":"session.start","data":{"sessionId":"s-1"}}\n'
+           '{"type":"result","sessionId":"s-1","exitCode":0}\n')  # fmt: skip
+    assert cp.parse(log, 0) == ("s-1", False, "exit 0")
+    assert cp.parse(log.replace('"exitCode":0', '"exitCode":1'), 0)[1]
+    assert cp.auth_failed("Error: not logged in, run copilot login")
+    # Only a failed event's text, or a line outside the JSON stream, is a refusal.
+    assert cp.auth_failed('{"type":"error","data":{"message":"HTTP 401 Unauthorized"}}')
+    assert not cp.auth_failed('{"type":"result","exitCode":0,"usage":{"sessionDurationMs":403}}')
+    assert not cp.auth_failed('{"type":"assistant.message","data":{"content":"I saw a 401"}}')
+    assert not cp.auth_failed(
+        '{"type":"tool.execution_complete","data":{"result":"HTTP 403 Forbidden"}}'
+    )
+
+    schema = tmp_path / "schema.json"
+    schema.write_text("{}")
+    argv = cp.oneshot("q", schema, tmp_path / "a.json", agents.READ_ONLY)
+    assert "--allow-tool=read" in argv and "--allow-tool=shell" not in argv
+    out = '{"type":"assistant.message","data":{"content":"```json\\n{\\"ok\\": true}\\n```"}}'
+    assert cp.oneshot_answer(out, tmp_path / "a.json") == {"ok": True}
+    with pytest.raises(agents.AgentError):
+        cp.oneshot_answer("", tmp_path / "a.json")
+
+
+def test_copilot_session_is_resumed_after_a_failure_and_usage_is_kept(tmp_path, monkeypatch):
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from x_forge.engines.claude_engine import ClaudeEngine
+
+    stub = tmp_path / "bin" / "copilot"
+    stub.parent.mkdir()
+    stub.write_text(f"""#!{sys.executable}
+import json, sys
+a = sys.argv
+if not any(x.startswith("--resume=") for x in a):
+    print(json.dumps({{"type": "session.start", "data": {{"sessionId": "s-9"}}}}, separators=(",", ":")))
+    print(json.dumps({{"type": "result", "exitCode": 1, "usage": {{"premiumRequests": 2}}}}, separators=(",", ":")))
+    sys.exit(1)
+assert "--resume=s-9" in a
+print(json.dumps({{"type": "result", "exitCode": 0, "usage": {{"premiumRequests": 3, "totalApiDurationMs": 5}}}}, separators=(",", ":")))
+""")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    cfg = SimpleNamespace(engine=SimpleNamespace(engine="copilot", max_turns=3))
+    ws = tmp_path / "ws"
+    (ws / ".claude" / "commands").mkdir(parents=True)
+    (ws / ".claude" / "commands" / "optimize-kernel.md").write_text("Optimize $ARGUMENTS.")
+    code, err = ClaudeEngine(cfg)._launch_claude(ws, "k")
+    assert (code, err) == (0, None)
+    assert json.loads((ws / "usage.json").read_text())["premium_requests"] == 5

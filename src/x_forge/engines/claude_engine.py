@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import signal
 import subprocess
+import threading
+import time
 from pathlib import Path
 
+from x_forge.agent_cli import bare
 from x_forge.engines.base import BaseEngine
 from x_forge.models import OptimizationResult, OptimizationStage
+from x_forge.procs import kill_tree
 
 logger = logging.getLogger(__name__)
 
 LOG_NAME = "claude-session.log"
+RESUME_PROMPT = (
+    "The previous session stopped on an error before the task was done. Continue where it "
+    "left off and finish the task."
+)
 
 
 def claude_env(config) -> dict[str, str]:
@@ -31,9 +41,7 @@ def claude_env(config) -> dict[str, str]:
     if llm.api_key:
         env.setdefault("ANTHROPIC_AUTH_TOKEN", llm.api_key)
     if llm.model:
-        # litellm prefixes a provider ("openai/gpt-4o"); the CLI wants the
-        # bare model id.
-        env.setdefault("ANTHROPIC_MODEL", llm.model.split("/")[-1])
+        env.setdefault("ANTHROPIC_MODEL", bare(llm.model))
     env.setdefault("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1")
     # Headless claude stops a backgrounded command at its own ceiling, before a build or
     # the benchmark's watchdog (EXTERNAL_TIMEOUT per shape) can report; every session,
@@ -93,7 +101,7 @@ class ClaudeEngine(BaseEngine):
             print(f"\n{self.backend.name} workspace ready at: {workspace}")
             print("Run:")
             print(f"  cd {workspace}")
-            print(f"  {self.backend.interactive(kernel_name)}")
+            print(f"  {self.backend.interactive(kernel_name, workspace)}")
 
         if not (self.always_launch or self.config.engine.auto_launch):
             # Nothing was attempted, so there is nothing to report as done.
@@ -168,6 +176,63 @@ class ClaudeEngine(BaseEngine):
             best["code"] = Path(path).read_text()
         return best
 
+    def _run_session(self, cmd, workspace: Path, log, deadline: float) -> tuple[int, bool]:
+        """Run ``cmd`` once, teeing its output to ``log`` and the terminal; ``(returncode,
+        timed out)``. A timeout, or an interrupt, stops the whole tree below the agent: its
+        builds and the benchmark workers that run in sessions of their own."""
+        proc = subprocess.Popen(
+            cmd, cwd=str(workspace), env=self._child_env(), stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True,
+        )  # fmt: skip
+        assert proc.stdout is not None
+        timer = threading.Timer(max(1.0, deadline - time.monotonic()), self._kill, (proc,))
+        timer.start()
+        # The agent is in a session of its own, so a TERM or HUP to X-Forge (timeout(1), a
+        # scheduler, a parent's killpg) no longer reaches it: turn them into the same
+        # unwinding as Ctrl+C, which stops its tree.
+        restore = {}
+        if threading.current_thread() is threading.main_thread():
+
+            def _stop_session(signum, _frame):
+                raise SystemExit(128 + signum)
+
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                if signal.getsignal(sig) is not signal.SIG_IGN:  # nohup: HUP stays ignored
+                    restore[sig] = signal.signal(sig, _stop_session)
+        try:
+            for line in proc.stdout:
+                # Teed rather than redirected: an unattended run needs the
+                # file, and a watched one needs the terminal.
+                print(line, end="")
+                log.write(line)
+            returncode = proc.wait()
+        except BaseException:  # Ctrl+C reaches X-Forge, not the agent in its own session
+            for sig in restore:  # a second signal must not cut the stop short
+                signal.signal(sig, signal.SIG_IGN)
+            kill_tree(proc.pid)
+            proc.wait()
+            raise
+        finally:
+            timer.cancel()
+            for sig, handler in restore.items():
+                signal.signal(sig, handler)
+        return returncode, getattr(proc, "xf_timed_out", False)
+
+    @staticmethod
+    def _kill(proc) -> None:
+        proc.xf_timed_out = True
+        kill_tree(proc.pid)
+
+    def _report_usage(self, workspace: Path, log_path: Path) -> None:
+        """What the CLI says the session consumed, printed and kept as ``usage.json``."""
+        try:
+            used = self.backend.usage(log_path.read_text(errors="replace"))
+        except OSError:
+            return
+        if used:
+            (workspace / "usage.json").write_text(json.dumps(used, indent=2) + "\n")
+            print(f"  usage: {json.dumps(used)}")
+
     @property
     def backend(self):
         """The agent CLI that drives the workspace: ``--engine codex`` is codex, else claude."""
@@ -202,33 +267,45 @@ class ClaudeEngine(BaseEngine):
 
         max_turns = self.config.engine.max_turns
         log_path = workspace / self.log_name
-        cmd = backend.start(backend.task(workspace, kernel_name), max_turns, self.config)
+        cmd = backend.start(backend.task(workspace, kernel_name), max_turns, self.config,
+                            backend.agent_args(workspace), agents.KERNEL_SESSION)  # fmt: skip
 
         print(f"\nLaunching {backend.name} in {workspace} (max {max_turns} turns)...")
         print(f"  session log: {log_path}")
 
+        from x_forge.frontend.agent import TIMEOUT
+
+        limited = backend.bounded or "X_FORGE_AGENT_TIMEOUT" in os.environ
+        deadline = time.monotonic() + (TIMEOUT if limited else 10**9)
+        returncode, attempt = 0, 0
         try:
             with open(log_path, "w", buffering=1) as log:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(workspace),
-                    env=self._child_env(),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                )
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    # Teed rather than redirected: an unattended run needs the
-                    # file, and a watched one needs the terminal.
-                    print(line, end="")
-                    log.write(line)
-                returncode = proc.wait()
+                while True:
+                    start = log.tell()
+                    returncode, timed_out = self._run_session(cmd, workspace, log, deadline)
+                    if timed_out:
+                        msg = f"{backend.name} session timed out after {TIMEOUT} s; see {log_path}"
+                        logger.error(msg)
+                        self._report_usage(workspace, log_path)
+                        return 1, msg
+                    if returncode == 0 or attempt >= backend.retries:
+                        break
+                    text = log_path.read_bytes()[start:].decode(errors="replace")
+                    session, failed, why = backend.parse(text, returncode)
+                    if not (failed and session) or any(
+                        backend.auth_failed(ln) for ln in text.splitlines()
+                    ):
+                        break  # stopped, or refused: another attempt would not differ
+                    attempt += 1
+                    logger.warning("%s session failed (%s); resuming (%d/%d)", backend.name,
+                                   why[:200], attempt, backend.retries)  # fmt: skip
+                    time.sleep(min(60, 5 * attempt))
+                    cmd = backend.resume(session, RESUME_PROMPT, max_turns, self.config)
         except OSError as exc:
             msg = f"could not run {backend.binary!r}: {exc}"
             logger.error(msg)
             return 1, msg
+        self._report_usage(workspace, log_path)
 
         if returncode != 0:
             # A turn limit reached mid-search shows up here too. That is a

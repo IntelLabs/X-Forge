@@ -78,6 +78,9 @@ patterns:
       per hardware thread, as sibling trials.
     prerequisites:
       - Read `thread_env` in the placement: a variable set by the launcher applies to both arms.
+      - The structural trials have a verdict first (structural_trials_before_parameter_sweeps). A
+        team size is a fix for a team that cannot be kept busy. It does not replace
+        removing atomics or putting items in lanes.
       - Bind inside the process that runs the kernel, not through the environment of one that
         starts others.
 

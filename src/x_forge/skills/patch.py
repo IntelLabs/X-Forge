@@ -46,6 +46,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from x_forge.procs import scrubbed
+
 PROMPT = Path(__file__).with_name("patch_prompt.txt")  # plain English prose, any tokenizer
 DRAWS = 8  # float32 forwards of a sequence the first pass fails: one clean, the rest perturbed
 
@@ -98,7 +100,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
 
 def _env(**extra) -> dict:
     src = str(Path(__file__).resolve().parents[2])  # this package, for profile.token_ids
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "OPENAI_"))}
+    env = scrubbed(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH")) if p)
     return {**env, **extra}
 

@@ -124,12 +124,14 @@ def test_host_calibration_measures_both_first_touches_and_refuses_a_cache_sized_
 
     rec = calibrate.measure(read_bytes=4 << 20, n=8, iters=1, dtypes=("float32",))
     assert rec["bandwidth_gbs"] > 0 and rec["bandwidth_gbs_one_writer"] > 0
+    assert rec["triad_gbs"] > 0
     # A tiny matmul is slow, and is recorded as the small rate it is, not as 0.
     assert rec["matmul_tflops"]["float32"] > 0 and not rec["unmeasured"]
 
     small = calibrate.measure(read_bytes=1 << 20, n=8, iters=1, dtypes=("float32",))
-    assert small["bandwidth_gbs"] is None
+    assert small["bandwidth_gbs"] is None and small["triad_gbs"] is None
     assert "last-level cache" in small["unmeasured"]["bandwidth_gbs"]
+    assert "last-level cache" in small["unmeasured"]["triad_gbs"]
 
 
 SUMMARY_TSV = (

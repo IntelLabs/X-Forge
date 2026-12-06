@@ -130,9 +130,9 @@ otherwise. A compiled DSL adds signatures modeled on the SYCL ones and a branch 
 
 ## Step 7: Knowledge base
 
-Optional. Read by the dspy engine when `KNOWLEDGE_BASE_ENABLED=true`, loaded by
-`src/x_forge/knowledge/loader.py` in this order: `common/`, `<dsl>/common/`,
-`<dsl>/<device>/`.
+Optional. Read by the dspy engine when `KNOWLEDGE_BASE_ENABLED=true` and inlined into the
+`dspy-agent` instructions, loaded by `src/x_forge/knowledge/loader.py` in this order:
+`common/`, `common/<device>/`, `<dsl>/common/`, `<dsl>/<device>/`.
 
 ```
 knowledge_base/
@@ -159,7 +159,7 @@ patterns:
       ...
 
 constraints:
-  - id: grf_mode_constexpr        # stage inferred from keywords in the id
+  - id: grf_mode_constexpr        # stage inferred from keywords in the id; none: every stage
     name: grf_mode must be constexpr
     severity: critical
     description: ...

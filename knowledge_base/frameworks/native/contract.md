@@ -136,6 +136,9 @@ activations' and has a matmul to measure, it is the cost's `"compute"`, whatever
 activations hold. Low-bit weights take the dtype their products run in (integer dot
 products). The flops stay the operation's count. A kernel that splits the activations to
 keep their accuracy does a multiple of that work, and its efficiency shows the multiple.
+A kernel on low-bit weights may quantize its activations to int8 per block of K inside the
+kernel (the interface stays float); its kernel check's tolerance allows that block
+quantization's error, and the tokens gate judges the model.
 
 ## Threads and placement
 

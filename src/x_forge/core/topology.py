@@ -12,9 +12,10 @@ import os
 import re
 from pathlib import Path
 
-# Variables that set how threading runtimes place and size their pools.
+# Variables that set how threading runtimes place and size their pools, and LD_PRELOAD, which
+# swaps in another OpenMP runtime or allocator.
 THREAD_ENV = re.compile(
-    r"^(OMP|KMP|GOMP|MKL|DNNL|ONEDNN|TBB|OPENBLAS|BLIS|NUMEXPR|VECLIB|DPCPP_CPU|SYCL)_"
+    r"^((OMP|KMP|GOMP|MKL|DNNL|ONEDNN|TBB|OPENBLAS|BLIS|NUMEXPR|VECLIB|DPCPP_CPU|SYCL)_|LD_PRELOAD$)"
 )
 
 

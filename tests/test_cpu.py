@@ -87,9 +87,11 @@ def test_a_memory_policy_is_part_of_the_placement(tmp_path):
 
 def test_a_placement_keeps_only_threading_settings_from_the_environment(tmp_path):
     _host(tmp_path)
-    env = {"OMP_NUM_THREADS": "4", "KMP_AFFINITY": "compact", "HOME": "/h", "TOKEN": "x"}
+    env = {"OMP_NUM_THREADS": "4", "KMP_AFFINITY": "compact", "HOME": "/h", "TOKEN": "x",
+           "LD_PRELOAD": "/l/libtcmalloc.so", "LD_LIBRARY_PATH": "/l"}  # fmt: skip
     got = topology.placement(tmp_path, cpus=[0], env=env)["thread_env"]
-    assert got == {"KMP_AFFINITY": "compact", "OMP_NUM_THREADS": "4"}
+    assert got == {"KMP_AFFINITY": "compact", "LD_PRELOAD": "/l/libtcmalloc.so",
+                   "OMP_NUM_THREADS": "4"}  # fmt: skip
 
 
 def _cpu_device(cpus="0-3", mems="0", llc=1 << 20):

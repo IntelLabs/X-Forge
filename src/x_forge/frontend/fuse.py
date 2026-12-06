@@ -38,7 +38,9 @@ def origin(patch: Path) -> tuple[str, str]:
 
 def stack(patches: list[Path], out: Path) -> dict[str, str]:
     """{origin: clone}: each repository the patches touch, cloned at their base commit with
-    them applied in order and committed. STACK.json records what each clone is made of."""
+    them applied in order and committed. A patch that conflicts with those before it (each was
+    made on the base alone) is left out, not the whole stack: STACK.json records what each
+    clone is made of and what was left out."""
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     made: dict[str, dict] = {}
@@ -48,13 +50,20 @@ def stack(patches: list[Path], out: Path) -> dict[str, str]:
             clone = out / f"{len(made)}-{Path(repo).name}"  # repositories may share a basename
             _git("clone", "--quiet", "--shared", "--no-checkout", repo, str(clone))
             _git("-C", str(clone), "checkout", "--quiet", "--detach", base)
-            made[repo] = {"clone": str(clone), "origin": repo, "base": base, "patches": []}
+            made[repo] = {"clone": str(clone), "origin": repo, "base": base, "patches": [],
+                          "left_out": []}  # fmt: skip
         elif made[repo]["base"] != base:
             raise ValueError(
                 f"{p}: base {base}, but earlier patches to {repo} are on {made[repo]['base']}"
             )
         clone = made[repo]["clone"]
-        _git("-C", clone, "apply", "--index", str(p))
+        try:
+            _git("-C", clone, "apply", "--3way", "--index", str(p))
+        except subprocess.CalledProcessError:
+            _git("-C", clone, "reset", "--quiet", "--hard")
+            made[repo]["left_out"].append(str(p))
+            print(f"fuse: {p} conflicts with the patches before it; left out of the stack")
+            continue
         # Who and when fixed by the base: the same base and patches rebuild the same commit,
         # so a clone that borrowed it from an earlier build still finds it.
         when = _git("-C", clone, "show", "-s", "--format=%cI", base).strip()

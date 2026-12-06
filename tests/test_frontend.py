@@ -2719,6 +2719,21 @@ def test_fusions_build_on_the_kernels_winning_patches_applied_in_order(tmp_path)
     assert (tmp_path / "origin" / "a.txt").read_text() == "a\n"  # the origin is untouched
 
 
+def test_a_patch_that_conflicts_with_those_before_it_is_left_out_not_the_stack(tmp_path):
+    """Each kernel's patch is made on the base alone; two that change the same line cannot
+    both stack. The later one is left out and named, and the rest still stack."""
+    from x_forge.frontend import fuse
+
+    base = _git_repo(tmp_path / "origin")
+    p1 = _winning_patch(tmp_path / "results", "k1", tmp_path / "origin", base, "a", "b")
+    p2 = _winning_patch(tmp_path / "results", "k2", tmp_path / "origin", base, "a", "x")
+    stacked = fuse.stack([p1, p2], tmp_path / "stacked")
+    clone = Path(stacked[str(tmp_path / "origin")])
+    assert (clone / "a.txt").read_text() == "b\n"
+    made = json.loads((tmp_path / "stacked" / "STACK.json").read_text())
+    assert made[0]["patches"] == [str(p1)] and made[0]["left_out"] == [str(p2)]
+
+
 def test_a_rebuilt_stack_keeps_the_commit_clones_of_it_borrow(tmp_path):
     from x_forge.frontend import fuse
 

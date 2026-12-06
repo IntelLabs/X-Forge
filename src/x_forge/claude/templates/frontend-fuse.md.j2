@@ -21,6 +21,8 @@ What the run established, all under {{ run_dir }}:
 {%- for origin, clone in stacked.items() %}
    {{ clone }} (from {{ origin }})
 {%- endfor %}
+   STACK.json beside them lists the patches each holds; one under "left_out" conflicted with
+   those before it, so its kernel is the original there.
 {%- endif %}
 The kernel repositories are in {{ repos }}.
 

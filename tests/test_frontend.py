@@ -3934,6 +3934,26 @@ def test_a_measurement_in_runtime_does_not_split_an_arm(tmp_path, capsys):
     assert "load_s" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("runs, says", [
+    # the same input content read from another path in each repeat: one arm, checked by content
+    ([{"inputs": {"p": {"file": f"/r{i}/p.txt", "sha256": "aa"}}} for i in range(2)], None),
+    # different input content between repeats, other paths too: never mistaken for a measurement
+    ([{"inputs": {"p": {"file": f"/r{i}/p.txt", "sha256": "ab"[i]}}} for i in range(2)], "one arm"),
+    # a setting (an integer) that differs between repeats still splits the arm
+    ([{"batch": 1 + i} for i in range(2)], "one arm"),
+])  # fmt: skip
+def test_only_a_float_that_differs_between_repeats_is_a_measurement(tmp_path, runs, says):
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, rt, 200.0) for i, rt in enumerate(runs)]
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, rt, 100.0) for i, rt in enumerate(runs)]
+    if says is None:
+        assert compare.compare(pa, pb)[0]["speedup"] == 2.0
+    else:
+        with pytest.raises(SystemExit, match=says):
+            compare.compare(pa, pb)
+
+
 def test_a_setting_that_differs_between_the_arms_is_still_different_work(tmp_path):
     from x_forge.frontend import compare
 

@@ -87,9 +87,69 @@ def test_a_memory_policy_is_part_of_the_placement(tmp_path):
 
 def test_a_placement_keeps_only_threading_settings_from_the_environment(tmp_path):
     _host(tmp_path)
-    env = {"OMP_NUM_THREADS": "4", "KMP_AFFINITY": "compact", "HOME": "/h", "TOKEN": "x"}
+    env = {"OMP_NUM_THREADS": "4", "KMP_AFFINITY": "compact", "HOME": "/h", "TOKEN": "x",
+           "LD_PRELOAD": "/l/libtcmalloc.so", "LD_LIBRARY_PATH": "/l"}  # fmt: skip
     got = topology.placement(tmp_path, cpus=[0], env=env)["thread_env"]
-    assert got == {"KMP_AFFINITY": "compact", "OMP_NUM_THREADS": "4"}
+    assert got == {"KMP_AFFINITY": "compact", "LD_PRELOAD": "/l/libtcmalloc.so",
+                   "OMP_NUM_THREADS": "4"}  # fmt: skip
+
+
+_RELEASED = """
+from x_forge.core import topology as t
+x = [bytearray(64 << 20) for _ in range(4)]
+before = t.resident_bytes()
+del x
+ok = t.release_freed()
+print(ok, (before - t.resident_bytes()) >> 20)
+"""
+
+
+@pytest.mark.parametrize("lib", ["", "/usr/lib*/libtcmalloc.so.4", "/usr/lib*/libjemalloc.so.2"])
+def test_freed_memory_is_released_by_the_allocator_that_serves_malloc(lib):
+    """glibc's trim does not reach what a preloaded allocator keeps, so each is asked its own
+    way: freed memory leaves the resident size, and a rotation's growth is its copies'."""
+    import glob
+    import os
+    import subprocess
+    import sys
+
+    found = sorted(glob.glob(lib)) if lib else [""]
+    if not found:
+        pytest.skip(f"no {lib} on this host")
+    env = {**os.environ, "LD_PRELOAD": found[0]} if found[0] else dict(os.environ)
+    out = subprocess.run([sys.executable, "-c", _RELEASED], env=env, capture_output=True,
+                         text=True, check=True).stdout.split()  # fmt: skip
+    assert out[0] == "True" and int(out[1]) >= 200  # most of the 256 MB freed is handed back
+
+
+def test_an_allocator_with_no_release_call_falls_back_to_flushing():
+    """malloc served by an allocator that offers no release call: glibc's trim would not reach
+    it, so release_freed says it cannot and rotations fall back to flushing."""
+
+    class Fn:
+        argtypes = restype = None
+
+        def __call__(self, *a):
+            return 0
+
+    class Lib:
+        def __init__(self, **fns):
+            self.__dict__.update(fns)
+
+    import ctypes
+
+    glibc_malloc = Fn()
+    libc = Lib(malloc=glibc_malloc, malloc_trim=Fn())
+    real = ctypes.cast
+    ctypes.cast = lambda f, _t: type("P", (), {"value": id(f)})()
+    try:
+        assert topology._release_call(Lib(malloc=Fn()), libc) is False
+        assert topology._release_call(Lib(malloc=glibc_malloc), libc)() is True
+        assert topology._release_call(Lib(malloc=Fn(), mallctl=Fn()), libc)() is True
+        assert topology._release_call(Lib(malloc=Fn(), MallocExtension_ReleaseFreeMemory=Fn()),
+                                      libc)() is True  # fmt: skip
+    finally:
+        ctypes.cast = real
 
 
 def _cpu_device(cpus="0-3", mems="0", llc=1 << 20):

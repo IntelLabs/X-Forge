@@ -58,6 +58,22 @@ Practice for `x-forge run` on a real model, beyond the flags themselves
   yourself (for example `numactl` on one socket, one hardware thread per physical core), set
   the thread count, and say both in `--framework-note` so the capture agent runs the model
   the same way.
+- **Restrict, don't pin, through the job's environment.** Restricting the job to a set of
+  cores (`numactl --physcpubind`, `taskset`) carries to every process it starts. Pinning
+  threads with `OMP_PROC_BIND` / `OMP_PLACES` in the job's environment does not: x-forge
+  starts the engine in child processes (builds, benchmarks, scoring), and a child started
+  from a parent whose OpenMP master is pinned inherits that one core, so its whole team runs
+  there and every time it measures is one core's. The symptom is a process with many threads
+  and about one CPU of usage (`ps -o nlwp,pcpu`).
+- **Give the framework the CPU tuning guide's runtime settings**
+  ([PyTorch tuning guide, CPU](https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html#cpu-specific-optimizations)),
+  so the baseline is the framework at its best. A caching allocator
+  (`LD_PRELOAD=<libtcmalloc.so or libjemalloc.so>`) serves a framework's many per-op
+  allocations without going to the OS each time, and Intel OpenMP (`libiomp5.so` first in
+  `LD_PRELOAD`, `KMP_BLOCKTIME=1`) may help further. Both are safe in the job's environment:
+  every process inherits them, the capture and both prove arms alike. Its affinity
+  settings (`KMP_AFFINITY`, `GOMP_CPU_AFFINITY`) are pinning: not in the job's environment
+  (above). Say what you set in `--framework-note`; the placement record lists it.
 - **Keep an OpenMP team awake between calls** (`OMP_WAIT_POLICY=ACTIVE` in the job). Inside
   the model a kernel's threads go from one call to the next; timed on its own, with other
   work between samples, a sleeping team is woken on every call. For a decode-size call that

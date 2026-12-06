@@ -61,10 +61,16 @@ patterns:
       sees, often counting every hardware thread. Two hardware threads of one core share
       its execution units and caches: a compute-bound kernel often gains nothing from the
       second, a latency-bound one may. Binding threads to CPUs (OMP_PROC_BIND, OMP_PLACES,
-      KMP_AFFINITY) keeps a thread's cache and its first-touched pages local.
+      KMP_AFFINITY) keeps a thread's cache and its first-touched pages local. A process
+      started from a bound thread inherits that thread's affinity: with binding in the
+      environment, a parent whose OpenMP master is bound to one place hands every child it
+      starts (a build, a benchmark, a scoring run) that one place, and the child's whole
+      team then shares it.
     rationale: |
       An unbound team migrates between CPUs and sockets; an oversubscribed one time-slices.
-      Both show as run-to-run variation and as remote accesses.
+      Both show as run-to-run variation and as remote accesses. A team confined to one place
+      by an inherited affinity shows as a process with many threads and about one CPU's
+      worth of usage (ps: nlwp against %cpu), and every timing it makes is of that.
     pattern_before: "Leave the team size and binding to whatever the environment happens to set."
     pattern_after: |
       Choose the team size and binding inside the trial (for example omp_set_num_threads,
@@ -75,6 +81,8 @@ patterns:
       - The structural trials have a verdict first (structural_trials_before_parameter_sweeps). A
         team size is a fix for a team that cannot be kept busy. It does not replace
         removing atomics or putting items in lanes.
+      - Bind inside the process that runs the kernel, not through the environment of one that
+        starts others.
 
   - id: parallel_region_overhead
     name: A parallel region has a fixed cost; small work pays it every call

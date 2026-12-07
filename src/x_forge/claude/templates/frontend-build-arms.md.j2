@@ -7,8 +7,10 @@ Patches, each with the PORT.txt beside it naming its repository and base commit:
 {%- if stack %}
 - Some patches were made on a stack: a clone that is another repository at its base commit
   with earlier patches of this list committed on top ({{ stack }} names each one's origin,
-  base and patches). For those, arm A is the origin at that base, and arm B applies every
-  patch to the origin in the order listed.
+  base and patches; its "left_out" are not in the stack, nor in this list). For those, arm A
+  is the origin at that base, and arm B applies every patch of this list to the origin in
+  the order listed, with `git apply --3way` as the stack was built: each of the earlier
+  patches was made on the base alone.
 {%- endif %}
 - Build both the same way, as the repository builds, into venv-A and venv-B here, each
   layered over the framework's venv and holding only what you rebuilt. Build arm A first,

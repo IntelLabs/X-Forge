@@ -54,7 +54,7 @@ picks them itself; `capture parse` checks that the trace ran what was declared.
 | analyze | code (`frontend/analyze.py`) | `analysis.json`, `kernels.yaml`, `specs/`, `records/` | bound arithmetic: GEMM roofline, counter speed-of-light, the costs the namer stated; the whole model against its roofline (`Model roofline:` in the output and SUMMARY.md: every bounded workload's bound summed, over the time the model took: on a host its wall time with the per-node hook off, else all the device time) |
 | inputs | agent (`frontend-inputs.md.j2`): per kernel, one shape per group of captured shapes that take the same path, with weights | `inputs/inputs.json`, the specs' `weights:` | `inputs check`: every captured shape in one group, a group within one configuration, weights summing to 1 |
 | optimize | one X-Forge run per kernel | `workspaces/`, `results/` | the benchmark gates below; for a repository the run's stack built with a build script (a generated framework), on a host, each trial is built into it, its kernel checked and timed there on its own against the baseline's (`x-forge-skill inmodel`); only `--prove` times the whole engine |
-| fuse (`--fuse`) | agent (`frontend-fuse.md.j2`): chains of ops one kernel could replace, each with a `_pytorch.py` reference; each passing one is optimized as a kernel, on clones carrying the winning patches | `fuse/` | `fuse check`: the ops were captured, the reference takes the anchor's dims; ranked by the chain's time after the kernels' wins |
+| fuse (`--fuse`) | agent (`frontend-fuse.md.j2`): chains of ops one kernel could replace, each with a `_pytorch.py` reference; each passing one is optimized as a kernel, on clones carrying the winning patches (a kernel whose patch conflicts with those before it is left out, `fuse/stacked/STACK.json`) | `fuse/` | `fuse check`: the ops were captured, the reference takes the anchor's dims; ranked by the chain's time after the kernels' wins |
 | prove (`--prove`) | agent (`frontend-build-arms.md.j2`) builds an unpatched and a patched stack; code re-runs the launcher in each | `prove/` | device time over `--prove-repeat` captures per arm, in ABBA order; on a patched framework, the tokens scored again on the patched arm (`patch score`) before any capture, judged against arm A |
 
 **Name.** Each op gets a route: `kernel` (a kernel in a repository X-Forge can rewrite),
@@ -78,7 +78,9 @@ not one over that kernel.
 
 **Prove.** When the patches together fail in the model, each is proved alone; one that fails
 alone is marked "not proven in the model" and not mergeable in `results/`, and the rest are
-proved without it. On a patched framework (`stack.json`), the patched arm's output is scored
+proved without it. Fusions are proved on the kernel patches they were made on: one the
+fusion step left out (`fuse/stacked/STACK.json`) is named and not proved with them. On a
+patched framework (`stack.json`), the patched arm's output is scored
 again by the patch check's scoring, with the arguments the check had
 (`patch-<n>/check-args.json`), before anything is timed. What is scored is `generate.sh`'s run
 of the model on the check's prompt, so a kernel the launcher reaches and `generate.sh` does not

@@ -81,17 +81,26 @@ def winners(results: Path) -> list[Path]:
 
 def prove(run_dir: Path, recapture, python: str, repeat: int, max_turns: int) -> str:
     """Build, capture both arms, compare; returns the SUMMARY.md section. The fusions'
-    patches (fuse/), made on the kernels' patched repositories, apply after them.
+    patches (fuse/), made on the kernels' patched repositories, apply after them, without
+    the kernel patches those repositories left out.
 
     When the patches together do not prove, each is proved alone: one that fails alone is
     marked in the results table and the rest are proved without it."""
+    from x_forge.frontend.fuse import left_out
+
     fused = winners(run_dir / "fuse" / "results")
-    patches = winners(run_dir / "results") + fused
+    stack = run_dir / "fuse" / "stacked" / "STACK.json" if fused else None
+    # A fusion is proved on the stack it was made on, without what that left out.
+    kernels, out = winners(run_dir / "results"), left_out(stack)
+    patches = [p for p in kernels if str(p) not in out] + fused
     if not patches:
         return "## In model\n\nnot run: no winning patch to prove\n"
-    stack = run_dir / "fuse" / "stacked" / "STACK.json" if fused else None
     section, got = _prove(run_dir, run_dir / "prove", patches, recapture, python, repeat,
                           max_turns, stack)  # fmt: skip
+    for p in kernels:
+        if str(p) in out:
+            section += (f"\n`{os.path.relpath(p, run_dir)}` is not proved here: the repositories "
+                        "the fusions are made on leave it out (`fuse/stacked/STACK.json`).\n")  # fmt: skip
     # Only the patched side failing is the patches'; a fusion is made on the kernels'
     # patches, so it has no "alone".
     if got != "patched" or fused:

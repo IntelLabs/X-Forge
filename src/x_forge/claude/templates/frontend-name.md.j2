@@ -39,12 +39,16 @@ detached or modified checkout was put there on purpose: leave it. Then write nam
            a rewrite's output may differ from the kernel's and still be correct, judged from
            the op's dtypes, how the kernel accumulates and rounds, and the tolerance the
            repository's own test checks it at (say which in "via").
-{%- if (framework_facts | default({}) or {}).get("trial_build") and in_model_trials | default(false) %} For an op on low-bit
-           weights (an integer of a few bits per weight times a block scale), allow what quantizing its
+{%- if (framework_facts | default({}) or {}).get("trial_build") and low_bit_repos | default([]) %} For an op on low-bit
+           weights (an integer of a few bits per weight times a block scale) whose kernel is in
+           {{ low_bit_repos | join(", ") }} (each trial of a kernel there is built into the engine and checked in
+           it), allow what quantizing its
            activations to int8 per block of K inside the kernel costs, as the scheme's own
            kernels do, even when the repository's test holds it to fp32 accuracy: holding it
            there forbids integer dot products and multiplies the work, and the tokens gate
-           judges the model.{% elif (framework_facts | default({}) or {}).get("trial_build") %} An op on low-bit weights is held to
+           judges the model. Such an op in any other repository stays at fp32 accuracy,
+           whatever a test of the repository's allows its quantized activations: nothing
+           checks its trials in the engine.{% elif (framework_facts | default({}) or {}).get("trial_build") %} An op on low-bit weights is held to
            fp32 accuracy, whatever a test of the repository's allows its quantized
            activations.{% endif %} Without it the op is not optimized;
    "call": for a kernel route whose kernel a library launches when the repository calls it:

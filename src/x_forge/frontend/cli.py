@@ -522,7 +522,7 @@ def capture(
         if not done:
             work.mkdir(parents=True, exist_ok=True)
             request = {k: got.get(k) for k in ("unsupported", "what", "reason", "where")}
-            # in_model_trials: what the patch's build tests were written for (low_bit_allowed).
+            # in_model_trials: what the patch's build tests were written for (low_bit_repos).
             (work / "request.json").write_text(json.dumps(
                 {**request, "python": python, "model": a.model, "workload": workload(a),
                  "in_model_trials": context["in_model_trials"]}, indent=1) + "\n")  # fmt: skip
@@ -581,18 +581,16 @@ def name_and_read(a, cap, run_dir: Path, python: str, turns: int, repos: Path) -
 
     capture_path, names = run_dir / "capture.json", run_dir / "names.json"
     for attempt in (1, 2):
-        in_model = low_bit_allowed(a, run_dir)  # in the loop: a capture again may patch again
+        low_bit = low_bit_repos(a, run_dir)  # in the loop: a capture again may patch again
         kept = json.loads(names.read_text()) if names.is_file() else None
-        # Its tolerances were judged for one way of checking a trial; a names.json without
-        # the record was judged for neither.
         if kept is not None and (kept.get("capture") != _stamp(cap)
-                                 or kept.get("in_model_trials", in_model) != in_model):  # fmt: skip
-            print(f"run: {names} was written for another capture or another way of checking "
-                  "its trials; naming again", file=sys.stderr)  # fmt: skip
+                                 or _named_low_bit(kept, low_bit) != low_bit):  # fmt: skip
+            print(f"run: {names} was written for another capture or for other repositories' "
+                  "trials checked in the engine; naming again", file=sys.stderr)  # fmt: skip
             names.unlink()
         if not names.is_file():
             trial_build = framework_kb(getattr(a, "framework", ""))[1].get("trial_build")
-            if trial_build and trials_in_model(a) and not in_model:
+            if trial_build and trials_in_model(a) and not low_bit:
                 print("run: no patch of this run was built with tests that allow low-bit "
                       "kernels int8 activations; their ops are held to fp32 accuracy",
                       file=sys.stderr)  # fmt: skip
@@ -609,7 +607,7 @@ def name_and_read(a, cap, run_dir: Path, python: str, turns: int, repos: Path) -
 
             name(capture_path, run_dir, python, turns, repos, a.name_coverage, a.calibration,
                  cap=cap, measure_peaks=measure_peaks if a.calibration else None,
-                 in_model=in_model)  # fmt: skip
+                 low_bit_repos=low_bit)  # fmt: skip
             if not names.is_file():
                 print("run: no names.json; the ops stay unnamed", file=sys.stderr)
                 return 0, python
@@ -699,12 +697,13 @@ def name(
     calibration: Path | None = None,
     cap=None,
     measure_peaks=None,
-    in_model: bool = False,
+    low_bit_repos: list[str] | tuple[str, ...] = (),
 ) -> Path | None:
     """Run the naming agent over the costliest ops; the written names.json, or None.
     ``measure_peaks(dtypes)``: measures the compute dtypes the answer's costs declare into the
     calibration and returns its path, so the costs are checked at their own peak.
-    ``in_model``: whether a low-bit op's tolerance may allow int8 activations (low_bit_allowed)."""
+    ``low_bit_repos``: the repositories whose low-bit ops' tolerance may allow int8
+    activations (:func:`low_bit_repos`)."""
     from x_forge.frontend import ir, naming
     from x_forge.frontend.canonical import _named_dims as named_dims
     from x_forge.frontend.canonical import arg_label
@@ -765,7 +764,7 @@ def name(
         "framework": cap.run.get("framework"),
         "framework_kb": str(kb) if kb else None,
         "framework_facts": facts,
-        "in_model_trials": in_model,
+        "low_bit_repos": sorted(low_bit_repos),
         "coverage": f"{covered:.0%}",
         "repos": repos,
         "routes": naming.ROUTES,
@@ -812,10 +811,21 @@ def name(
     if missing:
         print(f"name: {len(missing)} ops left unnamed: {', '.join(missing[:5])}", file=sys.stderr)
     answer["capture"] = _stamp(cap)
-    answer["in_model_trials"] = in_model
+    answer["low_bit_repos"] = sorted(low_bit_repos)
     path = run_dir / "names.json"
     path.write_text(json.dumps(answer, indent=1) + "\n")
     return path
+
+
+def _named_low_bit(kept: dict, now: list[str]) -> list[str] | None:
+    """The repositories a kept names.json judged low-bit ops wider for. Without the record
+    it was written before any could be: ``now``, so it is kept. Recorded for the run as a
+    whole, an op of any repository may be wider: none unless it says no, else unknown."""
+    if "low_bit_repos" in kept:
+        return sorted(kept["low_bit_repos"] or [])
+    if "in_model_trials" in kept:
+        return None if kept["in_model_trials"] else []
+    return now
 
 
 def _stamp(cap) -> dict:
@@ -975,25 +985,86 @@ def trials_in_model(opts) -> bool:
     return on_host(opts) and getattr(opts, "engine", None) in agents.BACKENDS
 
 
-def low_bit_allowed(opts, run_dir: Path) -> bool:
-    """Whether a kernel on low-bit weights may be held to its block-quantized int8
-    activations' error instead of fp32 accuracy: the run builds its trials into the engine
-    (trials_in_model), with a build script on its stack, and each repository's latest build
-    script was written with tests that allow it (request.json, beside it). A patch kept from
-    a run that checked its trials another way, or from before the record, holds fp32
-    accuracy in its tests: a trial that quantizes would fail there, at its build."""
+def _build_tests(run_dir: Path) -> dict[str, dict[str, bool]]:
+    """{repository name: {patch directory: whether its build script's tests were written to
+    allow low-bit kernels int8 activations (request.json, beside it)}}, over the stack's
+    patches that carry a build script."""
     stack = run_dir / "stack.json"
-    if not (trials_in_model(opts) and stack.is_file()):
-        return False
-    written_for: dict[str, bool] = {}
-    for d in json.loads(stack.read_text()).get("patches") or []:
+    out: dict[str, dict[str, bool]] = {}
+    for d in (json.loads(stack.read_text()).get("patches") or []) if stack.is_file() else []:
         meta, asked = (
             json.loads((Path(d) / f).read_text()) if (Path(d) / f).is_file() else {}
             for f in ("patch.json", "request.json")
         )
         if meta.get("build"):
-            written_for[Path(str(meta.get("repo"))).name] = asked.get("in_model_trials") is True
-    return bool(written_for) and all(written_for.values())
+            name = Path(str(meta.get("repo"))).name
+            out.setdefault(name, {})[str(d)] = asked.get("in_model_trials") is True
+    return out
+
+
+def low_bit_repos(opts, run_dir: Path) -> list[str]:
+    """The repositories (by directory name) whose kernels on low-bit weights may be held to
+    their block-quantized int8 activations' error instead of fp32 accuracy: the run builds
+    each trial of that repository into its engine and checks it there (trials_in_model,
+    ``inmodel.provider``), with a build script whose tests were written to allow it. A
+    repository the run builds no trial of has no such check, and a patch kept from a run
+    that checked its trials another way, or from before the record, holds fp32 accuracy in
+    its tests, where a trial that quantizes would fail at its build: their kernels stay at
+    fp32 accuracy, whatever another repository's may do."""
+    from x_forge.frontend import inmodel
+
+    if not trials_in_model(opts):
+        return []
+    allowed = []
+    for name, tests in _build_tests(run_dir).items():
+        builds = inmodel.provider(run_dir, Path(name))
+        if builds is not None and tests.get(str(builds["patch"])):
+            allowed.append(name)
+    return sorted(allowed)
+
+
+def _judged(entry: dict, low_bit: bool) -> dict:
+    """What a workspace's trials are judged at: the tolerances of its spec's shapes, and
+    whether they may be a low-bit kernel's with int8 activations (:func:`low_bit_repos`)."""
+    import yaml
+
+    spec = Path(entry.get("spec") or "")
+    shapes = (yaml.safe_load(spec.read_text()) or {}) if spec.is_file() else {}
+    tolerance = {
+        variant: [{"rtol": s.get("rtol"), "atol": s.get("atol")} for s in at]
+        for variant, at in shapes.items()
+        if isinstance(at, list) and at and all(isinstance(s, dict) for s in at)
+    }
+    return json.loads(json.dumps({"low_bit": low_bit, "tolerance": tolerance}))
+
+
+def _judged_otherwise(was, now: dict, once_low_bit: bool) -> bool:
+    """Whether a kept workspace's trials were accepted on another judgement than ``now``,
+    where either allows a low-bit kernel int8 activations: such a trial is not a result of a
+    run that holds its op to fp32 accuracy, nor is an fp32-accurate one what a run that
+    allows them was asked for. ``was``: the workspace's record, None when it has none --
+    then only a repository once built with tests that allow them (``once_low_bit``) can
+    have had a trial accepted with them. Two judgements at fp32 accuracy are never told
+    apart: a finished workspace is kept."""
+    if not isinstance(was, dict):
+        return once_low_bit
+    return bool(was.get("low_bit") or now["low_bit"]) and was != now
+
+
+def _set_aside(workspace: Path, result: Path) -> Path:
+    """Move a workspace, its status and its log out of the run's way and drop the result
+    collected from it: its trial tree would otherwise be read with the next session's."""
+    from x_forge.frontend import manifest
+
+    n = 1
+    while (aside := workspace.with_name(f"{workspace.name}.judged-otherwise-{n}")).exists():
+        n += 1
+    workspace.rename(aside)
+    for suffix in (".status.json", ".log"):
+        if manifest.sidecar(workspace, suffix).is_file():
+            manifest.sidecar(workspace, suffix).rename(manifest.sidecar(aside, suffix))
+    shutil.rmtree(result, ignore_errors=True)
+    return aside
 
 
 def inmodel_flags(run_dir: Path, entry: dict, repo: Path, opts) -> list[str]:
@@ -1059,8 +1130,13 @@ def x_forge_command(entry: dict, variant: str, repo: Path, workspace: Path, opts
     return cmd + list(inmodel or []) + list(opts.passthrough)
 
 
-def optimize(manifest_path: Path, run_dir: Path, opts) -> list[tuple[str, str]]:
-    """One X-Forge run per enabled (kernel, variant), in sequence; returns the pairs."""
+def optimize(
+    manifest_path: Path, run_dir: Path, opts, built: Path | None = None
+) -> list[tuple[str, str]]:
+    """One X-Forge run per enabled (kernel, variant), in sequence; returns the pairs.
+    ``built``: the run whose stack built the repositories, when that is not ``run_dir``: a
+    fusion's, made on that run's winning patches in copies of its repositories, so judged
+    with any of them."""
     from x_forge.frontend import manifest
     from x_forge.skills.capture import on_host
 
@@ -1081,6 +1157,8 @@ def optimize(manifest_path: Path, run_dir: Path, opts) -> list[tuple[str, str]]:
         raise SystemExit(f"optimize: profiling needs unitrace ({unitrace!r} not found); "
                          "set UNITRACE_BIN, or pass -- --no-unitrace")  # fmt: skip
 
+    low_bit = set(low_bit_repos(opts, built or run_dir))
+    once = {name for name, tests in _build_tests(built or run_dir).items() if any(tests.values())}
     pairs = []
     for entry in data["kernels"]:
         key = manifest.key(entry)
@@ -1091,11 +1169,18 @@ def optimize(manifest_path: Path, run_dir: Path, opts) -> list[tuple[str, str]]:
             workspace = ws_root / f"{key}__{variant}"
             status_path = manifest.sidecar(workspace, ".status.json")
             done = json.loads(status_path.read_text()) if status_path.is_file() else {}
+            repo = manifest.resolve_repo(entry["repo"], repos_dir)
+            judged = _judged(entry, bool(low_bit) if built else repo.name in low_bit)
+            suspect = bool(once) if built else repo.name in once
+            if workspace.is_dir() and _judged_otherwise(done.get("judged"), judged, suspect):
+                aside = _set_aside(workspace, run_dir / "results" / f"{key}__{variant}")
+                print(f"optimize: {entry['name']} ({variant}) ran before on another tolerance "
+                      f"for low-bit kernels; set aside in {aside}, optimized again")  # fmt: skip
+                done = {}
             if done.get("exit_code") == 0 and workspace.is_dir():
                 print(f"optimize: {entry['name']} ({variant}) ran before in {workspace}; "
                       "kept (remove it to run again)")  # fmt: skip
                 continue
-            repo = manifest.resolve_repo(entry["repo"], repos_dir)
             if not repo.is_dir():
                 status = {"skipped": f"kernel repo not found: {repo}"}
                 status_path.write_text(json.dumps(status, indent=1) + "\n")
@@ -1108,6 +1193,8 @@ def optimize(manifest_path: Path, run_dir: Path, opts) -> list[tuple[str, str]]:
                 f"optimize: {entry['name']} ({variant}) -> {workspace}\n  {shlex.join(cmd)}",
                 flush=True,
             )
+            if judged["low_bit"] or suspect:  # its trials' judgement, even if it never ends
+                status_path.write_text(json.dumps({"judged": judged}, indent=1) + "\n")
             started = time.time()
             with open(log, "w") as f:
                 code = subprocess.call(
@@ -1119,6 +1206,7 @@ def optimize(manifest_path: Path, run_dir: Path, opts) -> list[tuple[str, str]]:
                 "command": shlex.join(cmd),
                 "log": str(log),
                 "repo": _git_revision(repo),
+                "judged": judged,
             }
             status_path.write_text(json.dumps(status, indent=1) + "\n")
             print(
@@ -1162,14 +1250,19 @@ def fuse(capture_path: Path, run_dir: Path, a, python, turns, repos) -> Path | N
         print(f"fuse: dropped: {p}", file=sys.stderr)
     if not passed:
         return None
-    found = fusion.analysis(passed, cap, work, a.fuse_top, a.min_gain)
+    # A fusion's trials are not built into the engine: none on a tolerance judged for that.
+    named = run_dir / "names.json"
+    ungated = (
+        set(json.loads(named.read_text()).get("low_bit_repos") or []) if named.is_file() else set()
+    )
+    found = fusion.analysis(passed, cap, work, a.fuse_top, a.min_gain, ungated)
     path = manifest.emit(found, cap, capture_path, work)
     path = manifest.emit(
         found, cap, capture_path, work, inputs(path, work, a, python, turns, repos)
     )
     print(f"fuse: {len(passed)} passed, enabled: "
           f"{', '.join(e.name for e in found.entries if e.enabled) or 'none'} -> {path}")  # fmt: skip
-    pairs = optimize(path, work, a)
+    pairs = optimize(path, work, a, built=run_dir)
     return collect.collect(work, manifest.load(path), pairs)
 
 

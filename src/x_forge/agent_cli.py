@@ -68,8 +68,8 @@ class Claude:
     name, binary, instructions = "claude", "claude", "CLAUDE.md"
     # How many times a kernel session that failed (not one that stopped) is resumed.
     retries = 0
-    # Whether a kernel session is stopped at X_FORGE_AGENT_TIMEOUT; claude and codex are not,
-    # unless that variable is set, as before.
+    # Whether a kernel session is stopped at X_FORGE_AGENT_TIMEOUT even when that variable is
+    # unset; claude is not, its turn limit bounds it.
     bounded = False
 
     def usage(self, text: str) -> dict:
@@ -196,6 +196,7 @@ class Codex(Claude):
 
     name, binary, instructions = "codex", "codex", "AGENTS.md"
     _EXEC = ("--json", "--skip-git-repo-check")
+    bounded = True  # no turn limit: only the deadline ends a session that does not stop itself
 
     def env(self, config) -> dict[str, str]:
         env = os.environ.copy()
@@ -227,10 +228,11 @@ class Codex(Claude):
     def interactive(self, kernel_name: str, workspace: Path | None = None) -> str:
         """The command a person runs in the workspace to start the loop, with its agents named
         as the auto-launched session names them (codex reads no config from an untrusted
-        directory)."""
+        directory). The task is quoted for the shell, which would otherwise expand
+        ``$ARGUMENTS``, the command file's placeholder, to nothing."""
         agents = shlex.join(self.agent_args(workspace)) + " " if workspace else ""
-        return (f'codex {agents}"Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = '
-                f'{kernel_name}"')  # fmt: skip
+        task = f"Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = {kernel_name}"
+        return f"codex {agents}{shlex.quote(task)}"
 
     def task(self, workspace: Path, kernel_name: str) -> str:
         text = (workspace / ".claude" / "commands" / "optimize-kernel.md").read_text()
@@ -310,9 +312,19 @@ class Codex(Claude):
         sessions = re.findall(r'"thread_id":\s*"([^"]+)"', text)
         why = f"exit {returncode}"
         failed = returncode != 0
+        # codex reports a retry it is about to make ("Reconnecting... 1/5") as an error
+        # event too, so an error is a failure only when no turn completed after it; a turn
+        # that failed says so with turn.failed.
+        pending = None
         for line in text.splitlines():
-            if '"turn.failed"' in line or '"type":"error"' in line or '"type": "error"' in line:
-                failed, why = True, line[:300]
+            if '"turn.failed"' in line:
+                failed, why, pending = True, line[:300], None
+            elif '"type":"error"' in line or '"type": "error"' in line:
+                pending = line[:300]
+            elif '"turn.completed"' in line:
+                pending = None
+        if pending is not None:
+            failed, why = True, pending
         return (sessions[-1] if sessions else None), failed, why
 
     def auth_failed(self, line: str) -> bool:
@@ -379,8 +391,8 @@ class Copilot(Codex):
         return self._session(prompt, max_turns, f"--resume={session}")
 
     def interactive(self, kernel_name: str, workspace: Path | None = None) -> str:
-        return (f'copilot -i "Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = '
-                f'{kernel_name}"')  # fmt: skip
+        task = f"Follow .claude/commands/optimize-kernel.md with $ARGUMENTS = {kernel_name}"
+        return f"copilot -i {shlex.quote(task)}"
 
     def oneshot(self, prompt: str, schema: Path, answer: Path, profile: dict, config=None):
         # Copilot has no schema-constrained output: the schema rides in the prompt and the

@@ -12,10 +12,11 @@ from pathlib import Path
 from x_forge.frontend import ir
 
 
-def _key(c: ir.CaptureRun) -> tuple:
-    """What a capture ran: inputs by content, not by where they were read from."""
+def _key(c: ir.CaptureRun, measured: frozenset = frozenset()) -> tuple:
+    """What a capture ran: inputs by content, not by where they were read from; without the
+    ``measured`` runtime fields."""
     model = c.run.get("model") or {}
-    rt = dict(c.run.get("runtime") or {})
+    rt = {k: v for k, v in (c.run.get("runtime") or {}).items() if k not in measured}
     if isinstance(rt.get("inputs"), dict):
         rt["inputs"] = {
             k: (v.get("sha256") or v) if isinstance(v, dict) else v for k, v in rt["inputs"].items()
@@ -28,13 +29,25 @@ def _key(c: ir.CaptureRun) -> tuple:
     )
 
 
-def _arm(paths: list[Path]) -> tuple[list[ir.CaptureRun], dict]:
-    caps = [ir.load(p) for p in paths]
-    if len({_key(c) for c in caps}) != 1:
-        raise SystemExit(
-            f"captures in one arm differ in framework/model/run: {[_key(c) for c in caps]}"
-        )
-    return caps, dict(zip(("framework", "model", "config", "run"), _key(caps[0]), strict=True))
+def _measured(caps: list[ir.CaptureRun]) -> frozenset:
+    """Runtime fields that hold a measurement: a float (a load time) whose value differs between
+    an arm's repeats, which runtime is not for. Only a float every capture records can be one: a
+    setting that differs between repeats -- a count, a name, the inputs -- still splits the arm,
+    and so does a field some captures lack."""
+    seen: dict[str, list] = {}
+    for c in caps:
+        for k, v in (c.run.get("runtime") or {}).items():
+            seen.setdefault(k, []).append(v)
+    return frozenset(k for k, vals in seen.items() if len(vals) == len(caps)
+                     and all(type(v) is float for v in vals) and len(set(vals)) > 1)  # fmt: skip
+
+
+def _arm(caps: list[ir.CaptureRun], measured: frozenset) -> dict:
+    if len({_key(c, measured) for c in caps}) != 1:
+        raise SystemExit(f"captures in one arm differ in framework/model/run: "
+                         f"{[_key(c, measured) for c in caps]}")  # fmt: skip
+    keys = ("framework", "model", "config", "run")
+    return dict(zip(keys, _key(caps[0], measured), strict=True))
 
 
 def _reduce(caps: list[ir.CaptureRun]) -> tuple[dict, dict, dict]:
@@ -62,8 +75,14 @@ def _reduce(caps: list[ir.CaptureRun]) -> tuple[dict, dict, dict]:
 
 
 def compare(a_paths: list[Path], b_paths: list[Path]) -> list[dict]:
-    a_caps, a_key = _arm(a_paths)
-    b_caps, b_key = _arm(b_paths)
+    a_caps, b_caps = [ir.load(p) for p in a_paths], [ir.load(p) for p in b_paths]
+    # Differs within an arm, and a float in every capture of both arms: one arm's floats must not
+    # hide a setting the other arm records as an integer.
+    measured = (_measured(a_caps) | _measured(b_caps)) & _measured(a_caps + b_caps)
+    if measured:
+        print(f"compare: runtime {', '.join(sorted(measured))} differs between repeats of one "
+              "arm: a measurement, not a setting -- left out of what the arms must share")  # fmt: skip
+    a_key, b_key = _arm(a_caps, measured), _arm(b_caps, measured)
     if a_key != b_key:
         raise SystemExit(f"arms ran different work: a={a_key} b={b_key}")
     a, a_meta, a_tot = _reduce(a_caps)

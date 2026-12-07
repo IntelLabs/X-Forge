@@ -3943,6 +3943,75 @@ def test_compare_keys_arms_by_config_and_input_content(tmp_path, a, b, same):
             compare.compare(pa, pb)
 
 
+def test_a_measurement_in_runtime_does_not_split_an_arm(tmp_path, capsys):
+    """A field that differs between repeats of one launcher is measured, not set: left out."""
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, {"batch": 1, "load_s": 1.3 + i / 100},
+                       200.0) for i in range(3)]  # fmt: skip
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, {"batch": 1, "load_s": 0.9 + i / 100},
+                       100.0) for i in range(3)]  # fmt: skip
+    assert compare.compare(pa, pb)[0]["speedup"] == 2.0
+    assert "load_s" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("runs, says", [
+    # the same input content read from another path in each repeat: one arm, checked by content
+    ([{"inputs": {"p": {"file": f"/r{i}/p.txt", "sha256": "aa"}}} for i in range(2)], None),
+    # different input content between repeats, other paths too: never mistaken for a measurement
+    ([{"inputs": {"p": {"file": f"/r{i}/p.txt", "sha256": "ab"[i]}}} for i in range(2)], "one arm"),
+    # a setting (an integer) that differs between repeats still splits the arm
+    ([{"batch": 1 + i} for i in range(2)], "one arm"),
+])  # fmt: skip
+def test_only_a_float_that_differs_between_repeats_is_a_measurement(tmp_path, runs, says):
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, rt, 200.0) for i, rt in enumerate(runs)]
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, rt, 100.0) for i, rt in enumerate(runs)]
+    if says is None:
+        assert compare.compare(pa, pb)[0]["speedup"] == 2.0
+    else:
+        with pytest.raises(SystemExit, match=says):
+            compare.compare(pa, pb)
+
+
+def test_floats_in_one_arm_do_not_hide_a_setting_the_other_arm_records_as_an_integer(tmp_path):
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, {"batch": 1.0 + i}, 200.0) for i in range(2)]
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, {"batch": 1 + 7 * i}, 100.0) for i in range(2)]
+    with pytest.raises(SystemExit, match="one arm"):
+        compare.compare(pa, pb)
+
+
+@pytest.mark.parametrize("a_runs, b_runs, says", [
+    # recorded in one arm only: the other arm never says what it ran with
+    ([{"x": 1.1}, {"x": 1.2}], [{}, {}], "one arm"),
+    # missing from one repeat of an arm: that repeat is not known to match the others
+    ([{"x": 1.1}, {"x": 1.2}, {}], [{"x": 1.1}, {"x": 1.2}, {}], "one arm"),
+    # recorded as null in one repeat
+    ([{"x": 1.1}, {"x": 1.2}, {"x": None}], [{"x": 1.1}, {"x": 1.2}, {"x": 1.3}], "one arm"),
+])  # fmt: skip
+def test_a_field_some_captures_do_not_record_is_not_a_measurement(tmp_path, a_runs, b_runs, says):
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, rt, 200.0) for i, rt in enumerate(a_runs)]
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, rt, 100.0) for i, rt in enumerate(b_runs)]
+    with pytest.raises(SystemExit, match=says):
+        compare.compare(pa, pb)
+
+
+def test_a_setting_that_differs_between_the_arms_is_still_different_work(tmp_path):
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, {"batch": 1, "load_s": 1.0 + i},
+                       200.0) for i in range(2)]  # fmt: skip
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, {"batch": 8, "load_s": 1.0 + i},
+                       100.0) for i in range(2)]  # fmt: skip
+    with pytest.raises(SystemExit, match="different work"):
+        compare.compare(pa, pb)
+
+
 @pytest.mark.parametrize("us_b, calls_b, says", [
     (995.0, 10, "no difference beyond the captures' spread or the noise band (2.0%)"),
     (500.0, 10, "x2.0"),

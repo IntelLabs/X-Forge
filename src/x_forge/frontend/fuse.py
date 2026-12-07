@@ -69,6 +69,9 @@ def _stack(patches: list[Path], out: Path, dropped: set[Path]) -> dict[str, dict
             )
         clone = made[repo]["clone"]
         if p.parent in dropped:
+            why = _on_base(clone, base, p)
+            if why:
+                raise ValueError(f"{p} does not apply on its base {base}: {why}") from None
             made[repo]["left_out"].append(str(p))
             continue
         try:

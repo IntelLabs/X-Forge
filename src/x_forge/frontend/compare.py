@@ -75,7 +75,9 @@ def _reduce(caps: list[ir.CaptureRun]) -> tuple[dict, dict, dict]:
 
 def compare(a_paths: list[Path], b_paths: list[Path]) -> list[dict]:
     a_caps, b_caps = [ir.load(p) for p in a_paths], [ir.load(p) for p in b_paths]
-    measured = _measured(a_caps) | _measured(b_caps)
+    # Differs within an arm, and a float in every capture of both arms: one arm's floats must not
+    # hide a setting the other arm records as an integer.
+    measured = (_measured(a_caps) | _measured(b_caps)) & _measured(a_caps + b_caps)
     if measured:
         print(f"compare: runtime {', '.join(sorted(measured))} differs between repeats of one "
               "arm: a measurement, not a setting -- left out of what the arms must share")  # fmt: skip

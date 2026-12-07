@@ -3954,6 +3954,15 @@ def test_only_a_float_that_differs_between_repeats_is_a_measurement(tmp_path, ru
             compare.compare(pa, pb)
 
 
+def test_floats_in_one_arm_do_not_hide_a_setting_the_other_arm_records_as_an_integer(tmp_path):
+    from x_forge.frontend import compare
+
+    pa = [_compare_cap(tmp_path / f"a{i}.json", {}, {"batch": 1.0 + i}, 200.0) for i in range(2)]
+    pb = [_compare_cap(tmp_path / f"b{i}.json", {}, {"batch": 1 + 7 * i}, 100.0) for i in range(2)]
+    with pytest.raises(SystemExit, match="one arm"):
+        compare.compare(pa, pb)
+
+
 def test_a_setting_that_differs_between_the_arms_is_still_different_work(tmp_path):
     from x_forge.frontend import compare
 

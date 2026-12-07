@@ -1684,6 +1684,62 @@ def test_low_bit_tolerance_is_widened_only_where_trials_are_built_into_the_engin
     assert ("activations to int8 per block" in " ".join(text.split())) is allowed
 
 
+@pytest.mark.parametrize(("device", "engine", "relaxed"), [
+    ("cpu", "claude", True), ("cpu", "dspy-agent", False), ("xpu", "claude", False),
+])  # fmt: skip
+def test_build_tests_are_relaxed_for_low_bit_only_where_trials_are_built_into_the_engine(
+    tmp_path, monkeypatch, device, engine, relaxed
+):
+    from x_forge.claude.generator import render
+    from x_forge.frontend import cli
+
+    contexts = []
+    answers = iter([{"unsupported": "precision", "what": "bfloat16", "reason": "fp32 only"},
+                    {"notes": "a bf16 path"}, {"launcher": "launcher/run.sh"}])  # fmt: skip
+
+    def agent(step, template, ctx, cwd, answer, python, turns):
+        if step == "patch":
+            contexts.append(ctx)
+            cwd.mkdir(parents=True, exist_ok=True)
+            (cwd / "patch.json").write_text('{"python": "/patched/python"}')
+        return next(answers)
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    monkeypatch.setattr(cli, "_tool", lambda py, *argv, **env: 0)
+    a = SimpleNamespace(model="m", framework="native", workload="text", batch=1, input_len=4,
+                        output_len=2, precision="bfloat16", device=device, engine=engine)  # fmt: skip
+    assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")[0] == 0
+    text = render("frontend-patch.md.j2", python="/p", answer="patched.json", **contexts[0])
+    assert ("activations to int8 per block" in " ".join(text.split())) is relaxed
+
+
+@pytest.mark.parametrize(("stored", "engine", "renamed"), [
+    ({"in_model_trials": True}, "claude", False), ({"in_model_trials": True}, "dspy-agent", True),
+    ({"in_model_trials": False}, "claude", True), ({}, "claude", False), ({}, "dspy-agent", False),
+])  # fmt: skip
+def test_names_are_written_again_when_the_run_scores_its_trials_another_way(
+    tmp_path, monkeypatch, stored, engine, renamed
+):
+    """Their tolerances were judged for one way of checking a trial: a names.json that
+    predates the record was judged for neither and is kept."""
+    from x_forge.frontend import cli
+
+    seen = []
+    (tmp_path / "names.json").write_text(json.dumps({"capture": "same", "ops": {}, **stored}))
+    monkeypatch.setattr(cli, "_stamp", lambda c: "same")
+
+    def name(*args, in_model=None, **kw):
+        seen.append(in_model)
+        (tmp_path / "names.json").write_text(json.dumps({"capture": "same", "ops": {}}))
+
+    monkeypatch.setattr(cli, "name", name)
+    monkeypatch.setattr(cli, "_tool", lambda *argv, **kw: 0)
+    a = SimpleNamespace(name_coverage=0.99, calibration=None, device="cpu", engine=engine)
+    cap = SimpleNamespace(ops=[])
+    assert cli.name_and_read(a, cap, tmp_path, "/fw/python", 5, tmp_path)[0] == 0
+    assert seen == ([engine == "claude"] if renamed else [])
+
+
 def test_a_framework_without_upstream_patches_a_precision_it_lacks(tmp_path, monkeypatch):
     """Its engine is the patch agent's own code: a compute format it lacks is added, not a stop."""
     from x_forge.frontend import cli

@@ -74,10 +74,11 @@ when the build or a test fails. The run builds every kernel trial with it, each 
 its own, and times the trial's kernel on that build on its own, at the shapes the run's
 workloads give it, against the baseline's kernel; only `--prove` runs the whole engine. Keep the tests
 quick (seconds) and covering every kernel at the shapes the model serves, decode and prefill:
-they are each trial's numeric check beside the tokens. A kernel on low-bit weights is tested
-at the tolerance its kernel check allows (its activations quantized to int8 per block, see
-Costs), not at fp32 accuracy: a tighter test fails such a trial at the build, before its
-check and the tokens.
+they are each trial's numeric check beside the tokens. Where the run builds each trial into
+the engine and checks it there (the run's instructions say when), a kernel on low-bit
+weights is tested at the tolerance its kernel check allows (its activations quantized to
+int8 per block, see Costs), not at fp32 accuracy: a tighter test fails such a trial at the
+build, before its check and the tokens. Everywhere else its tests hold it to fp32 accuracy.
 
 ## Kernel references and checks
 
@@ -140,9 +141,10 @@ activations hold. Low-bit weights take the dtype their products run in (integer 
 products). The flops stay the operation's count. A kernel that splits the activations to
 keep their accuracy does a multiple of that work, and its efficiency shows the multiple.
 A kernel on low-bit weights that are integers times a block scale may quantize its
-activations to int8 per block of K inside the kernel (the interface stays float); its
-kernel check's tolerance allows that block quantization's error, and the tokens gate judges
-the model.
+activations to int8 per block of K inside the kernel (the interface stays float) where the
+run builds each trial into the engine and checks it there: its kernel check's tolerance
+then allows that block quantization's error, and the tokens gate judges the model.
+Everywhere else the check holds it to fp32 accuracy.
 
 ## Threads and placement
 

@@ -457,7 +457,7 @@ def capture(
 
     dev = getattr(a, "device", None) or os.environ.get("X_FORGE_DEVICE") or ""
     context = {"model": a.model, "framework": a.framework, "cache": CACHE,
-               "device": dev, "on_host": on_host(a),
+               "device": dev, "on_host": on_host(a), "in_model_trials": trials_in_model(a),
                "workload": a.workload, "runtime_keys": WORKLOADS[a.workload],
                "framework_notes": getattr(a, "framework_note", []) or [],
                **workload(a), "inputs": getattr(a, "inputs", None) or {},
@@ -578,8 +578,14 @@ def name_and_read(a, cap, run_dir: Path, python: str, turns: int, repos: Path) -
 
     capture_path, names = run_dir / "capture.json", run_dir / "names.json"
     for attempt in (1, 2):
-        if names.is_file() and json.loads(names.read_text()).get("capture") != _stamp(cap):
-            print(f"run: {names} was written for another capture; naming again", file=sys.stderr)
+        in_model = trials_in_model(a)
+        kept = json.loads(names.read_text()) if names.is_file() else None
+        # Its tolerances were judged for one way of checking a trial; a names.json without
+        # the record was judged for neither.
+        if kept and (kept.get("capture") != _stamp(cap)
+                     or kept.get("in_model_trials", in_model) != in_model):  # fmt: skip
+            print(f"run: {names} was written for another capture or another way of checking "
+                  "its trials; naming again", file=sys.stderr)  # fmt: skip
             names.unlink()
         if not names.is_file():
             # A capture.json a previous names.json annotated would show the namer its own old
@@ -595,7 +601,7 @@ def name_and_read(a, cap, run_dir: Path, python: str, turns: int, repos: Path) -
 
             name(capture_path, run_dir, python, turns, repos, a.name_coverage, a.calibration,
                  cap=cap, measure_peaks=measure_peaks if a.calibration else None,
-                 in_model=trials_in_model(a))  # fmt: skip
+                 in_model=in_model)  # fmt: skip
             if not names.is_file():
                 print("run: no names.json; the ops stay unnamed", file=sys.stderr)
                 return 0, python
@@ -798,6 +804,7 @@ def name(
     if missing:
         print(f"name: {len(missing)} ops left unnamed: {', '.join(missing[:5])}", file=sys.stderr)
     answer["capture"] = _stamp(cap)
+    answer["in_model_trials"] = in_model
     path = run_dir / "names.json"
     path.write_text(json.dumps(answer, indent=1) + "\n")
     return path

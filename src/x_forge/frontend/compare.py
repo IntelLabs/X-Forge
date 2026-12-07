@@ -31,14 +31,15 @@ def _key(c: ir.CaptureRun, measured: frozenset = frozenset()) -> tuple:
 
 def _measured(caps: list[ir.CaptureRun]) -> frozenset:
     """Runtime fields that hold a measurement: a float (a load time) whose value differs between
-    an arm's repeats, which runtime is not for. Only a float can be one: a setting that differs
-    between repeats -- a count, a name, the inputs -- still splits the arm."""
+    an arm's repeats, which runtime is not for. Only a float every capture records can be one: a
+    setting that differs between repeats -- a count, a name, the inputs -- still splits the arm,
+    and so does a field some captures lack."""
     seen: dict[str, list] = {}
     for c in caps:
         for k, v in (c.run.get("runtime") or {}).items():
             seen.setdefault(k, []).append(v)
-    return frozenset(k for k, vals in seen.items()
-                     if all(type(v) is float for v in vals) and len(set(vals)) > 1)  # fmt: skip
+    return frozenset(k for k, vals in seen.items() if len(vals) == len(caps)
+                     and all(type(v) is float for v in vals) and len(set(vals)) > 1)  # fmt: skip
 
 
 def _arm(caps: list[ir.CaptureRun], measured: frozenset) -> dict:

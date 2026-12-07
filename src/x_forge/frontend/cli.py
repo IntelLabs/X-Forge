@@ -517,12 +517,15 @@ def capture(
         done = kept is not None and all(
             (work / f).is_file() for f in ("patched.json", "patch.json")
         )
+        if done:  # its build tests stay what they were written for
+            ctx["in_model_trials"] = kept.get("in_model_trials") is True
         if not done:
             work.mkdir(parents=True, exist_ok=True)
             request = {k: got.get(k) for k in ("unsupported", "what", "reason", "where")}
+            # in_model_trials: what the patch's build tests were written for (low_bit_allowed).
             (work / "request.json").write_text(json.dumps(
-                {**request, "python": python, "model": a.model, "workload": workload(a)},
-                indent=1) + "\n")  # fmt: skip
+                {**request, "python": python, "model": a.model, "workload": workload(a),
+                 "in_model_trials": context["in_model_trials"]}, indent=1) + "\n")  # fmt: skip
             if _agent("patch", "frontend-patch.md.j2", ctx, work, "patched.json", python,
                       turns) is None:  # fmt: skip
                 return 1, python
@@ -578,16 +581,21 @@ def name_and_read(a, cap, run_dir: Path, python: str, turns: int, repos: Path) -
 
     capture_path, names = run_dir / "capture.json", run_dir / "names.json"
     for attempt in (1, 2):
-        in_model = trials_in_model(a)
+        in_model = low_bit_allowed(a, run_dir)  # in the loop: a capture again may patch again
         kept = json.loads(names.read_text()) if names.is_file() else None
         # Its tolerances were judged for one way of checking a trial; a names.json without
         # the record was judged for neither.
-        if kept and (kept.get("capture") != _stamp(cap)
-                     or kept.get("in_model_trials", in_model) != in_model):  # fmt: skip
+        if kept is not None and (kept.get("capture") != _stamp(cap)
+                                 or kept.get("in_model_trials", in_model) != in_model):  # fmt: skip
             print(f"run: {names} was written for another capture or another way of checking "
                   "its trials; naming again", file=sys.stderr)  # fmt: skip
             names.unlink()
         if not names.is_file():
+            trial_build = framework_kb(getattr(a, "framework", ""))[1].get("trial_build")
+            if trial_build and trials_in_model(a) and not in_model:
+                print("run: no patch of this run was built with tests that allow low-bit "
+                      "kernels int8 activations; their ops are held to fp32 accuracy",
+                      file=sys.stderr)  # fmt: skip
             # A capture.json a previous names.json annotated would show the namer its own old
             # answers (an op's "gemm" as given) and it would leave them out: name a clean one.
             if any("named" in o.framework_meta for o in cap.ops):
@@ -696,7 +704,7 @@ def name(
     """Run the naming agent over the costliest ops; the written names.json, or None.
     ``measure_peaks(dtypes)``: measures the compute dtypes the answer's costs declare into the
     calibration and returns its path, so the costs are checked at their own peak.
-    ``in_model``: whether the run builds its kernel trials into the engine (trials_in_model)."""
+    ``in_model``: whether a low-bit op's tolerance may allow int8 activations (low_bit_allowed)."""
     from x_forge.frontend import ir, naming
     from x_forge.frontend.canonical import _named_dims as named_dims
     from x_forge.frontend.canonical import arg_label
@@ -965,6 +973,27 @@ def trials_in_model(opts) -> bool:
     from x_forge.skills.capture import on_host
 
     return on_host(opts) and getattr(opts, "engine", None) in agents.BACKENDS
+
+
+def low_bit_allowed(opts, run_dir: Path) -> bool:
+    """Whether a kernel on low-bit weights may be held to its block-quantized int8
+    activations' error instead of fp32 accuracy: the run builds its trials into the engine
+    (trials_in_model), with a build script on its stack, and each repository's latest build
+    script was written with tests that allow it (request.json, beside it). A patch kept from
+    a run that checked its trials another way, or from before the record, holds fp32
+    accuracy in its tests: a trial that quantizes would fail there, at its build."""
+    stack = run_dir / "stack.json"
+    if not (trials_in_model(opts) and stack.is_file()):
+        return False
+    written_for: dict[str, bool] = {}
+    for d in json.loads(stack.read_text()).get("patches") or []:
+        meta, asked = (
+            json.loads((Path(d) / f).read_text()) if (Path(d) / f).is_file() else {}
+            for f in ("patch.json", "request.json")
+        )
+        if meta.get("build"):
+            written_for[Path(str(meta.get("repo"))).name] = asked.get("in_model_trials") is True
+    return bool(written_for) and all(written_for.values())
 
 
 def inmodel_flags(run_dir: Path, entry: dict, repo: Path, opts) -> list[str]:

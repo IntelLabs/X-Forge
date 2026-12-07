@@ -44,7 +44,9 @@ detached or modified checkout was put there on purpose: leave it. Then write nam
            activations to int8 per block of K inside the kernel costs, as the scheme's own
            kernels do, even when the repository's test holds it to fp32 accuracy: holding it
            there forbids integer dot products and multiplies the work, and the tokens gate
-           judges the model.{% endif %} Without it the op is not optimized;
+           judges the model.{% elif (framework_facts | default({}) or {}).get("trial_build") %} An op on low-bit weights is held to
+           fp32 accuracy, whatever a test of the repository's allows its quantized
+           activations.{% endif %} Without it the op is not optimized;
    "call": for a kernel route whose kernel a library launches when the repository calls it:
            {"name", "repo", "dsl", "via"} of the function making that call, as for a library
            route. That call is then tuned too -- its shapes, layouts, attributes, what is

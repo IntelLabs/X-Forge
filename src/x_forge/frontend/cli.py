@@ -1099,8 +1099,9 @@ def fuse(capture_path: Path, run_dir: Path, a, python, turns, repos) -> Path | N
         print(f"fuse: the winning patches do not stack: {exc}", file=sys.stderr)
         return None
     results = run_dir / "results" / "summary.json"
+    stack = work / "stacked" / "STACK.json"
     check = ["x-forge-skill", "fuse", "check", str(work / "fusions.json"), "--capture",
-             str(capture_path), "--results", str(results)]  # fmt: skip
+             str(capture_path), "--results", str(results), "--stack", str(stack)]  # fmt: skip
     ctx = {"model": a.model, "framework": a.framework, "run_dir": run_dir,
            "capture": capture_path, "stacked": stacked, "repos": repos,
            "dsls": [d.value for d in DSL], "check_cmd": shlex.join(check),
@@ -1110,7 +1111,8 @@ def fuse(capture_path: Path, run_dir: Path, a, python, turns, repos) -> Path | N
         print(f"fuse: none proposed: {(answer or {}).get('why', 'no answer')}")
         return None
     cap = ir.load(capture_path)
-    problems, passed = tool.check(answer, cap, tool.wins(results), work)  # the tool's verdict
+    won = tool.wins(results, stack)
+    problems, passed = tool.check(answer, cap, won, work)  # the tool's verdict
     for p in problems:
         print(f"fuse: dropped: {p}", file=sys.stderr)
     if not passed:

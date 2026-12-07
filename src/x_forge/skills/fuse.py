@@ -9,7 +9,8 @@ of several rows has the chain's ops in every row, and the reference's ``get_inpu
 ``get_init_inputs`` between them take exactly its dims and ``dtype``, as a spec passes them
 (``core/reference_workload``); the repositories exist (relative paths are read
 from fusions.json's directory). Ranks the fusions by the time their ops took, each divided
-by the speedup its kernel already won (``--results``). Exit 0 passes.
+by the speedup its kernel already won (``--results``), unless its patch was left out of the
+stacked repositories (``--stack``, their STACK.json). Exit 0 passes.
 """
 
 from __future__ import annotations
@@ -50,13 +51,25 @@ def _reference(path: Path, dims: set[str]) -> list[str]:
     return bad
 
 
-def wins(summary: Path | None) -> dict[str, float]:
+def wins(summary: Path | None, stack: Path | None = None) -> dict[str, float]:
     """{kernel: speedup} of the kernels optimized before whose patches the stacked
-    repositories carry, from results/summary.json."""
+    repositories carry, from results/summary.json: each kernel's best win, as
+    ``prove.winners`` stacks it, and not one ``stack`` (their STACK.json) left out."""
+    from x_forge.frontend.fuse import left_out
     from x_forge.frontend.prove import applied
 
     rows = json.loads(summary.read_text()) if summary and summary.is_file() else []
-    return {r["kernel"]: r["speedup"] for r in rows if applied(r) and r.get("speedup")}
+    best: dict[str, dict] = {}
+    for r in rows:
+        if applied(r) and r.get("speedup"):
+            if r["speedup"] >= best.get(r["kernel"], {}).get("speedup", 0):
+                best[r["kernel"]] = r
+    out = left_out(stack)
+    return {
+        k: r["speedup"]
+        for k, r in best.items()
+        if not any(str(Path(r.get("result", "")) / p) in out for p in r["patches"])
+    }
 
 
 def check(answer: dict, capture, won: dict[str, float], base: Path) -> tuple[list[str], list[dict]]:
@@ -139,7 +152,8 @@ def run(args) -> int:
         print(f"fuse check: PROBLEM cannot read {path}: {exc}")
         return 1
     answer = answer if isinstance(answer, dict) else {}
-    won = wins(Path(args.results) if args.results else None)
+    stack = getattr(args, "stack", None)
+    won = wins(Path(args.results) if args.results else None, Path(stack) if stack else None)
     problems, passed = check(answer, ir.load(args.capture), won, path.parent)
     for f in passed:
         print(f"fuse check: {f['name']}: {len(f['ops'])} ops, {f['chain_us']} us "

@@ -2734,6 +2734,100 @@ def test_a_patch_that_conflicts_with_those_before_it_is_left_out_not_the_stack(t
     assert made[0]["patches"] == [str(p1)] and made[0]["left_out"] == [str(p2)]
 
 
+def test_a_patch_that_changes_what_an_earlier_one_already_did_still_stacks(tmp_path):
+    """Two patches made on the base can make the same change: the second merges to nothing,
+    which is not a conflict, and the patches after it still stack."""
+    from x_forge.frontend import fuse
+
+    origin = tmp_path / "origin"
+    base = _git_repo(origin)
+    (origin / "a.txt").write_text("b\n")
+    diff = subprocess.run(["git", "-C", str(origin), "diff"], check=True, capture_output=True,
+                          text=True).stdout  # fmt: skip
+    subprocess.run(["git", "-C", str(origin), "checkout", "-q", "a.txt"], check=True)
+    patches = [_winning_patch(tmp_path / "results", k, origin, base, "a", "b") for k in "123"]
+    for p in patches[:2]:  # as a port writes it, naming the blobs it changes
+        p.write_text(diff)
+    patches[2].write_text("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-b\n+c\n")
+    stacked = fuse.stack(patches, tmp_path / "stacked")
+    assert (Path(stacked[str(origin)]) / "a.txt").read_text() == "c\n"
+    made = json.loads((tmp_path / "stacked" / "STACK.json").read_text())
+    assert made[0]["patches"] == [str(p) for p in patches] and made[0]["left_out"] == []
+
+
+def _a_stack_that_left_one_out(run_dir: Path) -> tuple[Path, Path]:
+    """Two kernels' wins in results/, the second left out of fuse/stacked: (held, left out)."""
+    rows, patches = [], []
+    for kernel, speedup in (("rms", 4.0), ("mul", 2.0)):
+        res = run_dir / "results" / kernel
+        (res / "output").mkdir(parents=True)
+        (res / "output" / "upstream.patch").write_text("diff\n")
+        patches.append(res / "output/upstream.patch")
+        rows.append({"kernel": kernel, "outcome": "win", "speedup": speedup, "result": str(res),
+                     "patches": ["output/upstream.patch"]})  # fmt: skip
+    (run_dir / "results" / "summary.json").write_text(json.dumps(rows))
+    (run_dir / "fuse" / "stacked").mkdir(parents=True)
+    (run_dir / "fuse" / "stacked" / "STACK.json").write_text(json.dumps([
+        {"clone": "c", "origin": "o", "base": "b", "patches": [str(patches[0])],
+         "left_out": [str(patches[1])]}]))  # fmt: skip
+    return patches[0], patches[1]
+
+
+def test_fusion_ranking_does_not_count_a_win_left_out_of_the_stack(tmp_path):
+    from x_forge.skills import fuse
+
+    _a_stack_that_left_one_out(tmp_path)
+    summary = tmp_path / "results" / "summary.json"
+    stack = tmp_path / "fuse" / "stacked" / "STACK.json"
+    assert fuse.wins(summary) == {"rms": 4.0, "mul": 2.0}
+    assert fuse.wins(summary, stack) == {"rms": 4.0}
+    # a variant's lesser win is not on the stack either: the kernel's best is what was stacked
+    rows = json.loads(summary.read_text())
+    lesser = {**rows[1], "speedup": 1.5, "result": str(tmp_path / "results" / "mul__v")}
+    summary.write_text(json.dumps([*rows, lesser]))
+    assert fuse.wins(summary) == {"rms": 4.0, "mul": 2.0}
+    assert fuse.wins(summary, stack) == {"rms": 4.0}
+
+
+def test_fuse_check_ranks_on_the_stack_it_is_given(tmp_path, capsys, monkeypatch):
+    from x_forge.frontend import ir
+    from x_forge.skills import fuse
+
+    _a_stack_that_left_one_out(tmp_path)
+    (tmp_path / "fusions.json").write_text(json.dumps(_fusion(tmp_path)))
+    monkeypatch.setattr(ir, "load", lambda path: _fusion_capture())
+    args = SimpleNamespace(fusions=str(tmp_path / "fusions.json"), capture="capture.json",
+                           results=str(tmp_path / "results" / "summary.json"),
+                           stack=str(tmp_path / "fuse" / "stacked" / "STACK.json"))  # fmt: skip
+    assert fuse.run(args) == 0
+    assert "150.0 us" in capsys.readouterr().out  # 200 / 4 + 100: mul's win is not there
+    args.stack = None
+    assert fuse.run(args) == 0
+    assert "100.0 us" in capsys.readouterr().out  # 200 / 4 + 100 / 2
+
+
+def test_prove_leaves_out_of_a_fusions_stack_what_the_stack_left_out(tmp_path, monkeypatch):
+    from x_forge.frontend import agent, prove
+
+    held, left = _a_stack_that_left_one_out(tmp_path)
+    res = tmp_path / "fuse" / "results" / "f"
+    (res / "output").mkdir(parents=True)
+    (res / "output" / "upstream.patch").write_text("diff\n")
+    (tmp_path / "fuse" / "results" / "summary.json").write_text(json.dumps([
+        {"kernel": "f", "outcome": "win", "speedup": 1.5, "result": str(res),
+         "patches": ["output/upstream.patch"]}]))  # fmt: skip
+    seen = {}
+
+    def build(template, ctx, cwd, answer, python, turns):
+        seen.update(ctx)
+        return {"error": "stop here"}
+
+    monkeypatch.setattr(agent, "run", build)
+    section = prove.prove(tmp_path, None, sys.executable, 1, 5)
+    assert seen["patches"] == [held, res / "output/upstream.patch"]
+    assert str(left.relative_to(tmp_path)) in section  # and says so: it is not proved here
+
+
 def test_a_rebuilt_stack_keeps_the_commit_clones_of_it_borrow(tmp_path):
     from x_forge.frontend import fuse
 

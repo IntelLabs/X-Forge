@@ -70,13 +70,20 @@ def stack(patches: list[Path], out: Path) -> dict[str, str]:
         who = {"GIT_AUTHOR_NAME": "x-forge", "GIT_AUTHOR_EMAIL": "x-forge@localhost",
                "GIT_COMMITTER_NAME": "x-forge", "GIT_COMMITTER_EMAIL": "x-forge@localhost",
                "GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}  # fmt: skip
+        # --allow-empty: a patch whose change an earlier one already made merges to nothing.
         _git("-C", clone, "-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify",
-             "-m", f"x-forge: {p}", env=who)  # fmt: skip
+             "--allow-empty", "-m", f"x-forge: {p}", env=who)  # fmt: skip
         made[repo]["patches"].append(str(p))
     for m in made.values():
         m["commit"] = _git("-C", m["clone"], "rev-parse", "HEAD").strip()
     (out / "STACK.json").write_text(json.dumps(list(made.values()), indent=1) + "\n")
     return {repo: m["clone"] for repo, m in made.items()}
+
+
+def left_out(stack: Path | None) -> set[str]:
+    """The patches a STACK.json says its clones do not hold; none without one."""
+    made = json.loads(stack.read_text()) if stack and stack.is_file() else []
+    return {p for m in made for p in m.get("left_out") or []}
 
 
 def analysis(passed: list[dict], capture, base: Path, top: int, min_gain: float) -> Analysis:

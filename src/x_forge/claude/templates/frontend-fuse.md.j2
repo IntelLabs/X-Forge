@@ -22,7 +22,7 @@ What the run established, all under {{ run_dir }}:
    {{ clone }} (from {{ origin }})
 {%- endfor %}
    STACK.json beside them lists the patches each holds; one under "left_out" conflicted with
-   those before it, so its kernel is the original there.
+   those before it and is not applied there: read the clone for what its kernel is.
 {%- endif %}
 The kernel repositories are in {{ repos }}.
 

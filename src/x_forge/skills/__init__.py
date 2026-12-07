@@ -457,6 +457,7 @@ def main():
     fc.add_argument("fusions", help="fusions.json: {fusions: [{name, repo, dsl, ops, ...}]}")
     fc.add_argument("--capture", required=True, help="capture.json")
     fc.add_argument("--results", help="results/summary.json of the kernels optimized before")
+    fc.add_argument("--stack", help="STACK.json of the repositories stacked with their patches")
 
     args = parser.parse_args()
 

@@ -740,6 +740,7 @@ def name(
     (work / "config.json").write_text(json.dumps(model.get("config") or {}, indent=1) + "\n")
     from x_forge.frontend import calibrate
     from x_forge.models import DSL
+    from x_forge.skills.capture import on_host
 
     calib = json.loads(calibration.read_text()) if calibration else None
     kb, facts = framework_kb(cap.run.get("framework") or "")
@@ -748,6 +749,7 @@ def name(
         "framework": cap.run.get("framework"),
         "framework_kb": str(kb) if kb else None,
         "framework_facts": facts,
+        "on_host": on_host(),  # where a trial is built into the engine and checked there
         "coverage": f"{covered:.0%}",
         "repos": repos,
         "routes": naming.ROUTES,

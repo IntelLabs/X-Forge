@@ -1664,6 +1664,21 @@ def test_a_declared_compute_precision_leaves_a_declared_kv_cache_its_own(kv_cach
     assert says in " ".join(text.split())
 
 
+@pytest.mark.parametrize(("trial_build", "on_host", "allowed"), [
+    (True, True, True), (True, False, False), (False, True, False),
+])  # fmt: skip
+def test_low_bit_tolerance_is_widened_only_where_trials_are_built_into_the_engine(
+    trial_build, on_host, allowed
+):
+    from x_forge.claude.generator import render
+
+    text = render("frontend-name.md.j2", model="m", framework="fw", framework_kb=None,
+                  framework_facts={"trial_build": trial_build}, on_host=on_host,
+                  coverage="90%", repos="/r", routes=["kernel"], rows=[], dsls=["sycl"],
+                  calibration=None, bound_cmd="x-forge-skill bound")  # fmt: skip
+    assert ("activations to int8 per block" in " ".join(text.split())) is allowed
+
+
 def test_a_framework_without_upstream_patches_a_precision_it_lacks(tmp_path, monkeypatch):
     """Its engine is the patch agent's own code: a compute format it lacks is added, not a stop."""
     from x_forge.frontend import cli

@@ -4200,3 +4200,23 @@ print(json.dumps({{"type": "result", "exitCode": 0, "usage": {{"premiumRequests"
     code, err = ClaudeEngine(cfg)._launch_claude(ws, "k")
     assert (code, err) == (0, None)
     assert json.loads((ws / "usage.json").read_text())["premium_requests"] == 5
+
+
+def test_a_codex_kernel_session_has_a_deadline_by_default(tmp_path, monkeypatch):
+    """codex exec has no turn limit, so the deadline bounds its kernel session by default."""
+    from x_forge.config import Config
+    from x_forge.engines.claude_engine import ClaudeEngine
+    from x_forge.frontend import agent
+
+    _stub_cli(tmp_path, monkeypatch, "codex", "#!/bin/sh\nsleep 60\n")
+    monkeypatch.delenv("X_FORGE_AGENT_TIMEOUT", raising=False)
+    monkeypatch.setattr(agent, "TIMEOUT", 1)
+    ws = tmp_path / "ws"
+    (ws / ".claude" / "commands").mkdir(parents=True)
+    (ws / ".claude" / "commands" / "optimize-kernel.md").write_text("Optimize `$ARGUMENTS`.")
+    config = Config()
+    config.engine.engine = "codex"
+    start = time.monotonic()
+    code, err = ClaudeEngine(config)._launch_claude(ws, "k")
+    assert time.monotonic() - start < 15
+    assert code == 1 and "timed out" in err

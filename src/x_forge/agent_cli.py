@@ -68,8 +68,8 @@ class Claude:
     name, binary, instructions = "claude", "claude", "CLAUDE.md"
     # How many times a kernel session that failed (not one that stopped) is resumed.
     retries = 0
-    # Whether a kernel session is stopped at X_FORGE_AGENT_TIMEOUT; claude and codex are not,
-    # unless that variable is set, as before.
+    # Whether a kernel session is stopped at X_FORGE_AGENT_TIMEOUT even when that variable is
+    # unset; claude is not, its turn limit bounds it.
     bounded = False
 
     def usage(self, text: str) -> dict:
@@ -196,6 +196,7 @@ class Codex(Claude):
 
     name, binary, instructions = "codex", "codex", "AGENTS.md"
     _EXEC = ("--json", "--skip-git-repo-check")
+    bounded = True  # no turn limit: only the deadline ends a session that does not stop itself
 
     def env(self, config) -> dict[str, str]:
         env = os.environ.copy()

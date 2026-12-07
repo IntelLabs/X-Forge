@@ -325,6 +325,7 @@ with a `why` passes.
 |---|---|---|
 | `--capture` | required | `capture.json` |
 | `--results` | none | `results/summary.json` of the kernels optimized before |
+| `--stack` | none | `fuse/stacked/STACK.json`: a win whose patch it left out is not counted in the ranking |
 
 ## Environment variables
 

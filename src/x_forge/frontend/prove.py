@@ -99,8 +99,8 @@ def prove(run_dir: Path, recapture, python: str, repeat: int, max_turns: int) ->
                           max_turns, stack)  # fmt: skip
     for p in kernels:
         if str(p) in out:
-            section += (f"\n`{os.path.relpath(p, run_dir)}` is not in this stack: it conflicts "
-                        "with the patches before it, which the fusions are made on.\n")  # fmt: skip
+            section += (f"\n`{os.path.relpath(p, run_dir)}` is not proved here: the repositories "
+                        "the fusions are made on leave it out (`fuse/stacked/STACK.json`).\n")  # fmt: skip
     # Only the patched side failing is the patches'; a fusion is made on the kernels'
     # patches, so it has no "alone".
     if got != "patched" or fused:

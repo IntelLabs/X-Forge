@@ -2755,6 +2755,51 @@ def test_a_patch_that_changes_what_an_earlier_one_already_did_still_stacks(tmp_p
     assert made[0]["patches"] == [str(p) for p in patches] and made[0]["left_out"] == []
 
 
+def test_a_patch_that_does_not_apply_on_its_own_base_fails_the_stack(tmp_path):
+    """Only a patch that applies on its base alone can be said to conflict with those before
+    it. One that is unreadable, or missing, is a broken result: the stack says so."""
+    from x_forge.frontend import fuse
+
+    base = _git_repo(tmp_path / "origin")
+    p1 = _winning_patch(tmp_path / "results", "k1", tmp_path / "origin", base, "a", "b")
+    p2 = _winning_patch(tmp_path / "results", "k2", tmp_path / "origin", base, "a", "x")
+    p2.write_text("not a diff\n")
+    with pytest.raises(ValueError, match="does not apply on its base"):
+        fuse.stack([p1, p2], tmp_path / "stacked")
+    p2.unlink()
+    with pytest.raises(ValueError, match="does not apply on its base"):
+        fuse.stack([p1, p2], tmp_path / "stacked")
+    p2.write_text("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-q\n+x\n")  # not this base's line
+    with pytest.raises(ValueError, match="does not apply on its base"):
+        fuse.stack([p2], tmp_path / "stacked")
+
+
+def test_a_kernel_with_one_patch_left_out_has_none_of_its_patches_stacked(tmp_path):
+    """A kernel's port can be patches to several repositories, which work together: when one
+    conflicts, the ones already applied elsewhere come out with it."""
+    from x_forge.frontend import fuse
+
+    one, two = tmp_path / "one", tmp_path / "two"
+    base1, base2 = _git_repo(one), _git_repo(two)
+    p1 = _winning_patch(tmp_path / "results", "k1", one, base1, "a", "b")
+    out = tmp_path / "results" / "k2" / "output"
+    out.mkdir(parents=True)
+    (out / "1.patch").write_text("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+y\n")
+    (out / "2.patch").write_text("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+x\n")
+    (out / "PORT.txt").write_text(
+        f"output/1.patch:\n  repository: {two}\n  base commit: {base2}\n"
+        f"output/2.patch:\n  repository: {one}\n  base commit: {base1}\n"
+    )
+    stacked = fuse.stack([p1, out / "1.patch", out / "2.patch"], tmp_path / "stacked")
+    assert (Path(stacked[str(one)]) / "a.txt").read_text() == "b\n"
+    assert (Path(stacked[str(two)]) / "a.txt").read_text() == "a\n"
+    made = {m["origin"]: m for m in json.loads((tmp_path / "stacked/STACK.json").read_text())}
+    assert made[str(one)]["patches"] == [str(p1)]
+    assert made[str(one)]["left_out"] == [str(out / "2.patch")]
+    assert made[str(two)]["patches"] == []
+    assert made[str(two)]["left_out"] == [str(out / "1.patch")]
+
+
 def _a_stack_that_left_one_out(run_dir: Path) -> tuple[Path, Path]:
     """Two kernels' wins in results/, the second left out of fuse/stacked: (held, left out)."""
     rows, patches = [], []

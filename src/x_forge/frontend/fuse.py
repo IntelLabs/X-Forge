@@ -36,11 +36,22 @@ def origin(patch: Path) -> tuple[str, str]:
     return repo.group(1).strip(), base.group(1)
 
 
-def stack(patches: list[Path], out: Path) -> dict[str, str]:
-    """{origin: clone}: each repository the patches touch, cloned at their base commit with
-    them applied in order and committed. A patch that conflicts with those before it (each was
-    made on the base alone) is left out, not the whole stack: STACK.json records what each
-    clone is made of and what was left out."""
+def _on_base(clone: str, base: str, patch: Path) -> str:
+    """Why ``patch`` does not apply on ``base`` alone, in an index of its own; "" if it does."""
+    env = {"GIT_INDEX_FILE": str(Path(clone) / ".git" / "x-forge-base-index")}
+    try:
+        _git("-C", clone, "read-tree", base, env=env)
+        _git("-C", clone, "apply", "--check", "--cached", str(patch), env=env)
+    except subprocess.CalledProcessError as exc:
+        return (exc.stderr or "").strip() or str(exc)
+    finally:
+        Path(env["GIT_INDEX_FILE"]).unlink(missing_ok=True)
+    return ""
+
+
+def _stack(patches: list[Path], out: Path, dropped: set[Path]) -> dict[str, dict] | None:
+    """One pass of ``stack`` without the kernels in ``dropped``, which a conflict adds to;
+    None when that kernel has a patch this pass already committed."""
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     made: dict[str, dict] = {}
@@ -57,12 +68,23 @@ def stack(patches: list[Path], out: Path) -> dict[str, str]:
                 f"{p}: base {base}, but earlier patches to {repo} are on {made[repo]['base']}"
             )
         clone = made[repo]["clone"]
+        if p.parent in dropped:
+            made[repo]["left_out"].append(str(p))
+            continue
         try:
             _git("-C", clone, "apply", "--3way", "--index", str(p))
         except subprocess.CalledProcessError:
             _git("-C", clone, "reset", "--quiet", "--hard")
+            # A conflict is with the patches before it: alone on the base it applies.
+            why = _on_base(clone, base, p)
+            if why:
+                raise ValueError(f"{p} does not apply on its base {base}: {why}") from None
+            print(f"fuse: {p} conflicts with the patches before it; its kernel's patches are "
+                  "left out of the stack")  # fmt: skip
+            dropped.add(p.parent)
+            if any(Path(q).parent == p.parent for m in made.values() for q in m["patches"]):
+                return None
             made[repo]["left_out"].append(str(p))
-            print(f"fuse: {p} conflicts with the patches before it; left out of the stack")
             continue
         # Who and when fixed by the base: the same base and patches rebuild the same commit,
         # so a clone that borrowed it from an earlier build still finds it.
@@ -74,6 +96,18 @@ def stack(patches: list[Path], out: Path) -> dict[str, str]:
         _git("-C", clone, "-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify",
              "--allow-empty", "-m", f"x-forge: {p}", env=who)  # fmt: skip
         made[repo]["patches"].append(str(p))
+    return made
+
+
+def stack(patches: list[Path], out: Path) -> dict[str, str]:
+    """{origin: clone}: each repository the patches touch, cloned at their base commit with
+    them applied in order and committed. A patch that conflicts with those before it (each was
+    made on the base alone) is left out, not the whole stack, and with it the other patches
+    beside it, its kernel's: they work together. STACK.json records what each clone is made
+    of and what was left out. A patch that does not apply on its base either is an error."""
+    dropped: set[Path] = set()  # kernels left out, by the directory their patches are in
+    while (made := _stack(patches, out, dropped)) is None:
+        pass  # again from the bases, without the kernel a conflict just dropped
     for m in made.values():
         m["commit"] = _git("-C", m["clone"], "rev-parse", "HEAD").strip()
     (out / "STACK.json").write_text(json.dumps(list(made.values()), indent=1) + "\n")

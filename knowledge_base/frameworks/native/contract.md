@@ -74,7 +74,10 @@ when the build or a test fails. The run builds every kernel trial with it, each 
 its own, and times the trial's kernel on that build on its own, at the shapes the run's
 workloads give it, against the baseline's kernel; only `--prove` runs the whole engine. Keep the tests
 quick (seconds) and covering every kernel at the shapes the model serves, decode and prefill:
-they are each trial's numeric check beside the tokens.
+they are each trial's numeric check beside the tokens. A kernel on low-bit weights is tested
+at the tolerance its kernel check allows (its activations quantized to int8 per block, see
+Costs), not at fp32 accuracy: a tighter test fails such a trial at the build, before its
+check and the tokens.
 
 ## Kernel references and checks
 

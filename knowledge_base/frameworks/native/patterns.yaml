@@ -122,7 +122,7 @@ patterns:
   - id: lowbit_prefill_tiles
     name: Prefill unpacks a weight tile once and reuses it
     rule: At prefill many rows share each weight tile, so the arithmetic is the bound, and the narrowest product the weights allow sets it.
-    pattern: Unpack a weight tile's codes to int8 (scale x code where both are small integers) in an L2-resident buffer and run AMX tdpbusd/tdpbssd over all tokens against their block-quantized int8 activations (lowbit_int8_activations), applying the scales per block in fp32. A bf16 tile with tdpbf16ps (hi/lo split x) only when the scheme specifies float activations at fp32 accuracy; it does two passes at half the integer rate.
+    pattern: Unpack a weight tile's codes to int8 in an L2-resident buffer and run AMX tdpbusd/tdpbssd over all tokens against their block-quantized int8 activations (lowbit_int8_activations), applying the scales per block in fp32. Fold a sub-block scale into the codes only when every scale x code product fits the tile's int8 type (a 6-bit scale times a 4-bit code, as in Q4_K, reaches 945 and does not); otherwise accumulate each sub-block's unscaled codes against x in integers on their own (a K-step no longer than the sub-block) and apply its scale to that sum. A bf16 tile with tdpbf16ps (hi/lo split x) only when the scheme specifies float activations at fp32 accuracy; it does two passes at half the integer rate.
     check: profile improves at T=prompt; the checks pass; the kernel's efficiency is measured against the integer matmul peak.
   - id: lowbit_moe_gather
     name: A routed MoE reads only the chosen experts

@@ -594,7 +594,8 @@ def name_and_read(a, cap, run_dir: Path, python: str, turns: int, repos: Path) -
                 return a.calibration
 
             name(capture_path, run_dir, python, turns, repos, a.name_coverage, a.calibration,
-                 cap=cap, measure_peaks=measure_peaks if a.calibration else None)  # fmt: skip
+                 cap=cap, measure_peaks=measure_peaks if a.calibration else None,
+                 in_model=trials_in_model(a))  # fmt: skip
             if not names.is_file():
                 print("run: no names.json; the ops stay unnamed", file=sys.stderr)
                 return 0, python
@@ -684,10 +685,12 @@ def name(
     calibration: Path | None = None,
     cap=None,
     measure_peaks=None,
+    in_model: bool = False,
 ) -> Path | None:
     """Run the naming agent over the costliest ops; the written names.json, or None.
     ``measure_peaks(dtypes)``: measures the compute dtypes the answer's costs declare into the
-    calibration and returns its path, so the costs are checked at their own peak."""
+    calibration and returns its path, so the costs are checked at their own peak.
+    ``in_model``: whether the run builds its kernel trials into the engine (trials_in_model)."""
     from x_forge.frontend import ir, naming
     from x_forge.frontend.canonical import _named_dims as named_dims
     from x_forge.frontend.canonical import arg_label
@@ -740,7 +743,6 @@ def name(
     (work / "config.json").write_text(json.dumps(model.get("config") or {}, indent=1) + "\n")
     from x_forge.frontend import calibrate
     from x_forge.models import DSL
-    from x_forge.skills.capture import on_host
 
     calib = json.loads(calibration.read_text()) if calibration else None
     kb, facts = framework_kb(cap.run.get("framework") or "")
@@ -749,7 +751,7 @@ def name(
         "framework": cap.run.get("framework"),
         "framework_kb": str(kb) if kb else None,
         "framework_facts": facts,
-        "on_host": on_host(),  # where a trial is built into the engine and checked there
+        "in_model_trials": in_model,
         "coverage": f"{covered:.0%}",
         "repos": repos,
         "routes": naming.ROUTES,
@@ -949,16 +951,23 @@ def inputs(manifest_path: Path, run_dir: Path, a, python, turns, repos) -> dict:
 # ── optimize ───────────────────────────────────────────────────────────────
 
 
+def trials_in_model(opts) -> bool:
+    """Whether this run can build a kernel trial into its engine and check it there: on a
+    host, under an agent CLI."""
+    from x_forge import agent_cli as agents
+    from x_forge.skills.capture import on_host
+
+    return on_host(opts) and getattr(opts, "engine", None) in agents.BACKENDS
+
+
 def inmodel_flags(run_dir: Path, entry: dict, repo: Path, opts) -> list[str]:
     """The workspace's flags that build each trial into the run's engine and check and time
     its kernel there on its own (``x-forge-skill inmodel``): for a kernel of a repository the
     run built into its stack with a build script and a kernel_check module, on a host, under
     an agent CLI. None of them otherwise."""
-    from x_forge import agent_cli as agents
     from x_forge.frontend import inmodel
-    from x_forge.skills.capture import on_host
 
-    if not (on_host(opts) and agents.BACKENDS.get(opts.engine) and entry.get("record")):
+    if not (trials_in_model(opts) and entry.get("record")):
         return []
     if inmodel.provider(run_dir.resolve(), repo) is None:
         return []

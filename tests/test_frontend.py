@@ -1664,16 +1664,21 @@ def test_a_declared_compute_precision_leaves_a_declared_kv_cache_its_own(kv_cach
     assert says in " ".join(text.split())
 
 
-@pytest.mark.parametrize(("trial_build", "on_host", "allowed"), [
-    (True, True, True), (True, False, False), (False, True, False),
+@pytest.mark.parametrize(("trial_build", "device", "engine", "allowed"), [
+    (True, "cpu", "claude", True), (True, "xpu", "claude", False),
+    (True, "cpu", "dspy-agent", False), (False, "cpu", "claude", False),
 ])  # fmt: skip
 def test_low_bit_tolerance_is_widened_only_where_trials_are_built_into_the_engine(
-    trial_build, on_host, allowed
+    trial_build, device, engine, allowed
 ):
-    from x_forge.claude.generator import render
+    from types import SimpleNamespace
 
+    from x_forge.claude.generator import render
+    from x_forge.frontend import cli
+
+    in_model = cli.trials_in_model(SimpleNamespace(device=device, engine=engine))
     text = render("frontend-name.md.j2", model="m", framework="fw", framework_kb=None,
-                  framework_facts={"trial_build": trial_build}, on_host=on_host,
+                  framework_facts={"trial_build": trial_build}, in_model_trials=in_model,
                   coverage="90%", repos="/r", routes=["kernel"], rows=[], dsls=["sycl"],
                   calibration=None, bound_cmd="x-forge-skill bound")  # fmt: skip
     assert ("activations to int8 per block" in " ".join(text.split())) is allowed

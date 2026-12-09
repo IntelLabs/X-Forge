@@ -173,22 +173,27 @@ patterns:
           registers), made once and read contiguously. C is M rows of 16 fp32.
         - Two matrices over one input (gate and up) use two C tiles and the same x tile;
           the activation runs on the stored C rows in vector registers.
-        - A last group of fewer than 16 rows is a tile of fewer rows: change the row count
-          in the configuration and reload it only when it changes; `_tile_release` at the
-          end of the thread's work.
+        - A last group of fewer than 16 weight rows is a smaller tile, and which field
+          shrinks follows the weights' role. Weights as A: the row count of A and C.
+          Weights as B: `colsb` of B and C, 4 per weight row, while the rows of A and C
+          stay the rows of x. Reload the configuration only when the count changes;
+          `_tile_release` at the end of the thread's work.
       `_tile_dpbssd` is the same with 64 int8 per row along K and quads in B.
     rationale: |
       At one row the step is bound by reading the weights; a pack per call would write and
-      read them a second time, and a tile-layout copy alone would force x to be transposed
-      per call. Keeping both layouts doubles those weights' memory, which is the trade for
-      a batched step that reads the weights once for all its rows. Paths that must agree
+      read them a second time. The tile-layout copy would serve one row as well (x is then
+      a one-row A tile, still in place), so two layouts are never required. The row-major
+      one is what is stored: a process that only ever runs one row needs no copy, and its
+      rows split between threads to the row, where a tile-layout group is 16 rows. Keeping
+      both doubles those weights' memory; once the copy exists, measure the one-row step
+      on each layout before paying for two. Paths that must agree
       bit for bit accumulate the same K ranges in the same order (the whole K in the tile,
       or K parts zeroed and added in part order in both).
     prerequisites:
       - K is a multiple of 32 (bf16) or 64 (int8), and the output rows of the copied layout a multiple of 16.
       - The flags list the tile extension for the dtype (matrix_extensions_through_a_library_or_intrinsics).
-    pattern_before: "Weights packed into B tiles on every call, or one tile layout serving every row count with the other operand transposed per call."
-    pattern_after: "One row: weight rows as A tiles in place, x as a one-column B tile in place. Several rows: x as the A tile in place, weights from a tile-layout copy made once."
+    pattern_before: "Weights packed into B tiles on every call, or a tile-layout copy made for a process that only ever runs one row."
+    pattern_after: "One row: weight rows as A tiles in place, x as a one-column B tile in place, no copy. Several rows: x as the A tile in place, weights from a tile-layout copy made once; whether the one-row path then keeps the row-major layout is measured."
 
   - id: strided_rows_alias_in_l1
     name: Rows a multiple of 4 KB apart share a first-level cache set
@@ -276,7 +281,9 @@ patterns:
           `dl[s_i] * c - ml[s_i]` for code c = 0..3: two permutes of `dl` and `ml` and one
           `fmsub`.
         - The codes of 32 consecutive weights are one bit pair of the same 32 bytes
-          (Q2_K: weight `32 j + l` is bits `2 j` of byte l), so a shift by `2 j` and a
+          (Q2_K: weight `128 h + 32 j + l`, with h = 0..1, j = 0..3 and l = 0..31, is
+          bits `2 j` of code byte `32 h + l`: each half of the super-block has its own
+          32 bytes), so a shift by `2 j` and a
           mask of the loaded bytes give 16 codes per vector; OR in `4 * i` for the
           lane's sub-block and `vpermps` the table. One permute per 16 weights yields the
           finished fp32 values, the minimum included.
@@ -324,7 +331,14 @@ patterns:
       weight to 8 bits, since `d * scale * code - dmin * min` is not a bf16 value: that is
       a precision change on the weights, on top of whatever the activations lose, and
       belongs behind a switch with the tokens gate. With the integer factors on the tile
-      the only error is the activations' own. A fold of the sub-block scale into the code
+      the weights add no error. What is left against a reference that dequantizes each
+      weight is the activations' representation and ordinary fp32 rounding: the reference
+      rounds every weight once and sums in its own order, the factored form rounds each
+      block's sum times `d` and its minimum term, and those two can each be much larger
+      than their difference. A tolerance therefore scales with the terms' magnitudes
+      (`|d| sum |scale code x|` plus `|dmin| sum |min X|`), not with the output; test
+      that cancellation with activations the kernel represents exactly. A fold of the
+      sub-block scale into the code
       needs the product to fit the tile's type; where it does not, each sub-block is its
       own K step and the scale goes to the epilogue, which costs an epilogue per
       sub-block (count it before porting).
@@ -354,9 +368,13 @@ patterns:
       remainder: twice the products of a one-limb kernel, for an error that follows the
       block's largest activation at about 2^-16 instead of 2^-7. It is not fp32 accuracy:
       a test that holds the kernel to an fp32 reference takes its tolerance from the
-      bound (`s / 508` times the sum of the row's absolute integer factors, per block),
-      absolute against the output's scale, because a relative tolerance fails wherever
-      an output is near zero.
+      bound: per block, `|d| * (s / 508)` times the sum of the row's absolute integer
+      factors, `d` being the weight's block scale the epilogue applies, summed over the
+      blocks. A minimum term computed from the reconstructed activations adds
+      `|dmin| * (s / 508) * 16 * sum_s min_s` per block; one computed from x itself adds
+      only its own error. Add the fp32 rounding of the epilogue and the accumulation
+      (integer_factors_exact_on_tiles). The tolerance is absolute against the output's
+      scale, because a relative one fails wherever an output is near zero.
     prerequisites:
       - The weights are exact as int8 factors (integer_factors_exact_on_tiles); float weights rounded to int8 lose more than the second limb restores.
     pattern_before: "One int8 per activation with a scale per row or block, or a float kernel kept only because one limb moved the tokens."

@@ -67,8 +67,10 @@ patterns:
           (`unc_upi_txl_flits.all_data`) need `--system-wide`; add
           `--collector-arg=--per-socket` (or `--per-node`) to split them. Divide by the
           window's span for a rate, and remember they count every process on the socket.
-          Divided by the calls in the window they give the bytes one call read from
-          memory: near the data's size means one pass, above it re-reads, below it cache.
+          Convert to bytes first (the scaled aliases report MiB, so times 2^20; a raw CAS
+          count is one 64-byte line each, so times 64); bytes divided by the calls in the
+          window are what one call read from memory: near the data's size means one pass,
+          above it re-reads, below it cache.
         - Clock and power: `cycles` against `ref-cycles`, or `msr/aperf/` against
           `msr/mperf/`, for the frequency actually run; `power/energy-pkg/` (system-wide)
           for package energy over the window (sustained_load_lowers_the_clock).

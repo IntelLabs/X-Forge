@@ -23,7 +23,10 @@ build, generate.sh and anything you make for it too:
    the engine. Follow the contract's conventions, leave nothing uncommitted, and name neither
    X-Forge nor this workspace in the commits; add no `Signed-off-by` or other trailer.
  - Write it as the contract lays it out, for {{ dev }}. A plain, correct implementation first;
-   making it fast is X-Forge's job later. Nothing that only hides the gap:{% else %} - Clone the upstream source of the package that needs the change (the one {{ python }} has
+   making it fast is X-Forge's job later.{% if facts.host_team | default(false) and on_host | default(false) %} Its structure is not left for later: the
+   decode step is one parallel region over the whole forward on the knowledge base's team,
+   a team barrier between ops, and every host kernel a function each thread of the team
+   calls for its share -- no kernel opens a parallel region of its own.{% endif %} Nothing that only hides the gap:{% else %} - Clone the upstream source of the package that needs the change (the one {{ python }} has
    installed, at its latest default branch) into {{ repos }}/<its name>, unless a clone is
    there; record its HEAD as the base. Work on a branch `x-forge/<what>` and commit the patch
    there, so HEAD is the base plus the patch.

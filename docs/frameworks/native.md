@@ -4,7 +4,9 @@
 
 A model's own inference engine, written by X-Forge's patch agent for that model: a C++ core,
 C++ kernels on the host and SYCL kernels on an Intel GPU, behind one small kernel interface.
-It has no upstream; its knowledge base is
+On a host its decode step is one parallel region over the whole forward: a team of threads
+runs every op in turn with a barrier between two ops, and a kernel is a function each thread
+calls for its share. It has no upstream; its knowledge base is
 [knowledge_base/frameworks/native/](../../knowledge_base/frameworks/native/README.md), and
 its contract is that directory's `contract.md`.
 

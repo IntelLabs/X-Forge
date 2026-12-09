@@ -12,14 +12,20 @@ run's output and in `results/SUMMARY.md`): the time every step would take at the
 measured bandwidth and peak, against the time the model took (on a host, its wall time with
 the timeline off, so what runs between steps counts). A framework that dispatches each small
 op on its own pays a fixed cost per op that no kernel change removes; an engine written for one
-model can pay it once per step instead (`decode_single_region`, `spinning_pool`).
+model pays it once per step instead. So on the host the engine is one parallel region per
+decode step from the start: every thread of a team runs the whole forward, a barrier ends
+each op, and a kernel is a function each of those threads calls for its share of the op
+(`contract.md`, "Structure"; `decode_single_region`). It is the engine's structure, kept by
+every later change to a kernel, not a pattern to adopt once the profile asks for it.
 
 - `framework.yaml` -- facts the run's code reads: no upstream to clone, and the quantized gate.
 - `contract.md` -- what the tools and the run expect of an engine. Not negotiable.
 - `runtime/` -- runtime C to start from: safetensors index (`xf_st.c`), weight binding with
-  bf16 / raw-byte storage (`xf_bind.c`), dump and profile hooks (`xf_hooks.c`), a command line
-  (`xf_run.c`), and the shared header (`xf.h`). Bring it into the C++ core and adapt it to
-  `contract.md`; it predates the kernel interface and the timeline.
+  bf16 / raw-byte storage (`xf_bind.c`), dump and profile hooks (`xf_hooks.c`), the host team
+  (`xf_team.h`, `xf_team.c`: one region per forward, the barrier between ops, sub-teams, how
+  a thread waits; it builds as C or C++ and binds no thread), a command line (`xf_run.c`),
+  and the shared header (`xf.h`). Bring it into the C++ core and adapt it to `contract.md`;
+  apart from the team it predates the kernel interface and the timeline.
 - `patterns.yaml` -- what earlier engines established: a rule, the pattern, how to check it.
   Add to it what this engine establishes, in its form, with no measured numbers, model names
   or device names.
@@ -28,8 +34,17 @@ model can pay it once per step instead (`decode_single_region`, `spinning_pool`)
   once at load, activations packed once per call into a reused buffer, output tiles along a
   space-filling curve in rounds over K, each accumulated in place by the same thread), with a
   plain-C inner kernel where the engine's own goes and a self-test. `attention_decode_avx512f.c`: full-team decode attention with a
-  vector exp2 and split-K partials; it opens its own parallel region, which an engine with one
-  region per forward (`decode_single_region`, `spinning_pool`) folds into its own. The
+  vector exp2 and split-K partials. `team_decode_step.c`: the structure every host engine
+  has -- a forward as one region on the team, kernels as the functions its threads call, the
+  end of a step with and without hooks, a sub-team step -- with a self-test. The two older
+  examples predate the team and open a region of their own; in an engine they are called
+  from the team instead. The body of the region is the thread's share: its thread index and
+  count come from the team (`xf_team_tid`, `xf_team_nth`), an `omp for schedule(static)`
+  becomes the thread's range (`xf_team_share`), and an implicit barrier between two phases
+  becomes `xf_team_barrier`. What the example sets up before its region -- one buffer of
+  partials from the caller's scratch, counters zeroed -- cannot be done by every thread:
+  the buffer comes from the core's arena, sized once, and whoever consumes a counter resets
+  it. The rest of the
   engine's structure comes from the patterns: fused projections and epilogues
   (`virtual_concat_projections`, `gemm_epilogue_activation`, `normalize_while_packing`),
   weights in the kernel's layout (`repack_weights_once_at_load`) and one activation arena

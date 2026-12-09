@@ -7,7 +7,8 @@
 typedef struct xf_hooks xf_hooks;
 
 typedef struct {          /* passed to every kernel; read-only for kernels */
-    int nthreads;         /* kernels never set thread counts themselves */
+    int nthreads;         /* the team's resolved size; kernels never set thread counts */
+    struct xf_team *team; /* the threads a host forward runs on (xf_team.h) */
     uint32_t isa;
     xf_hooks *hooks;      /* NULL unless XF_DUMP or XF_PROFILE is set */
 } xf_ctx;
@@ -38,7 +39,9 @@ typedef struct { const char *name; int ndim; int64_t shape[4]; int dtype; int co
 void **xf_bind(xf_st *st, const xf_weight_spec *spec, int n);
 void xf_unbind(void **w, int n);
 
-/* hooks (xf_hooks.c): XF_DUMP=dir writes step outputs, XF_PROFILE=file per-step times */
+/* hooks (xf_hooks.c): XF_DUMP=dir writes step outputs, XF_PROFILE=file per-step times.
+   Inside the forward's region one thread calls them, between two barriers (xf_team.h); a
+   step's time is then the team's, from the report before to its own barrier. */
 xf_hooks *xf_hooks_from_env(void);
 void xf_hooks_close(xf_hooks *h);
 void xf_hook_begin(xf_hooks *h, int64_t T, int64_t pos);
@@ -46,7 +49,8 @@ void xf_hook_step(xf_hooks *h, const char *block, int64_t layer, const char *ste
                   const char *op, const char *module, const float *y, int64_t numel, int64_t rows);
 void xf_hook_end(xf_hooks *h);
 
-/* kernels: one prototype per op the engine implements */
+/* kernels: one prototype per op the engine implements. A host kernel is called by every
+   thread of the team and does that thread's share (xf_team.h); it opens no parallel region */
 
 /* model (model.c) */
 typedef struct xf_model xf_model;

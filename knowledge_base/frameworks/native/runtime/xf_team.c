@@ -4,6 +4,7 @@
 #include "xf.h"
 #include <sched.h>
 #include <stdlib.h>
+#include <string.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -111,8 +112,11 @@ static int resolve(int nthreads)
 
 xf_team *xf_team_new(int nthreads)
 {
-    xf_team *t = (xf_team *)calloc(1, sizeof *t);
+    /* its barrier lines are cache-line aligned, so the team is too; a struct's size is a
+       multiple of its alignment, as aligned_alloc needs */
+    xf_team *t = (xf_team *)aligned_alloc(XF_LINE, sizeof *t);
     if (!t) xf_fatal("out of memory (team)");
+    memset(t, 0, sizeof *t);
     t->nth = resolve(nthreads);
     barrier_init(&t->bar, t->nth);
     barrier_init(&t->sub, t->nth);
@@ -172,13 +176,14 @@ int xf_team_sub_enter(xf_team *t, int members, int groups)
     (void)t;
     if (tls_sub) xf_fatal("xf_team_sub_enter inside a sub-team");
     int nth = tls_nth, tid = tls_tid;
+    if (members >= nth) return 1;                 /* the team itself */
     if (members < 1) members = 1;
     if (groups < 1) groups = 1;
     if (groups > members) groups = members;
     if (groups > nth) groups = nth;
     int per = members / groups;
     if (per > nth / groups) per = nth / groups;   /* no more than the smallest run holds */
-    if (per * groups >= nth) return 1;            /* the team itself */
+    if (per * groups >= nth) return 1;            /* every thread a member: the team */
     int g = (int)((int64_t)tid * groups / nth);
     while ((int64_t)nth * (g + 1) / groups <= tid) g++;
     while ((int64_t)nth * g / groups > tid) g--;

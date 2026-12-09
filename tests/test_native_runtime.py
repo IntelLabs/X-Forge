@@ -90,6 +90,52 @@ def test_the_team_builds_and_runs_as_cpp(tmp_path):
     assert got.returncode == 0 and got.stdout.strip() == "OK", got.stdout + got.stderr
 
 
+SUB_TEAMS = r"""
+#include "xf_team.h"
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+void xf_fatal(const char *fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); exit(2); }
+static xf_team *team;
+static int got[3];
+static void count(void *arg)
+{
+    const int (*ask)[2] = (const int (*)[2])arg;
+    for (int i = 0; i < 3; i++) {
+        if (xf_team_sub_enter(team, ask[i][0], ask[i][1])) {
+            __atomic_fetch_add(&got[i], 1, __ATOMIC_RELAXED);
+            xf_team_sub_leave(team);
+        }
+        xf_team_barrier(team);
+    }
+}
+int main(void)
+{
+    const int ask[3][2] = {{5, 2}, {9, 3}, {4, 2}};   /* members, groups */
+    team = xf_team_new(5);
+    if ((uintptr_t)team % 64) { puts("misaligned team"); return 1; }
+    xf_team_run(team, count, (void *)ask);
+    printf("%d %d %d\n", got[0], got[1], got[2]);
+    xf_team_free(team);
+    return 0;
+}
+"""
+
+
+def test_a_sub_team_no_smaller_than_the_team_is_the_team(tmp_path):
+    """Asking for every thread keeps every thread, whatever the groups; a smaller ask is cut."""
+    cc = _cc("gcc", tmp_path)
+    src, exe = tmp_path / "sub.c", tmp_path / "sub"
+    src.write_text(SUB_TEAMS)
+    subprocess.run([cc, "-std=gnu11", "-O2", "-fopenmp", "-Wall", "-Werror", f"-I{RUNTIME}",
+                    str(src), str(RUNTIME / "xf_team.c"), "-o", str(exe)], check=True)  # fmt: skip
+    got = subprocess.run([str(exe)], env=_env(OMP_NUM_THREADS="5", OMP_DYNAMIC="false"),
+                         capture_output=True, text=True, timeout=300)  # fmt: skip
+    assert got.returncode == 0, got.stdout + got.stderr
+    assert got.stdout.split() == ["5", "5", "4"]
+
+
 def test_no_host_kernel_of_the_contract_opens_a_region_of_its_own():
     """The contract, the framework's facts, the example and the team's header agree on it."""
     contract = " ".join((NATIVE / "contract.md").read_text().split())

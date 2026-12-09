@@ -26,7 +26,7 @@ patterns:
     check: GB/s from the profile approaches the node's memory bandwidth.
   - id: amx_fp32_accuracy
     name: AMX with fp32 accuracy
-    rule: Rounding fp32 activations to bf16 fails an fp32 check.
+    rule: Rounding fp32 activations to bf16 fails an fp32 check. This is for float weights held to fp32 accuracy; low-bit weights take block-quantized int8 activations instead where their check allows it (lowbit_int8_activations).
     pattern: Split x into a bf16 high part and a bf16 remainder, and run tdpbf16ps on both against bf16 weights.
     check: the step dump's error against the reference stays near 1e-6.
   - id: decode_prefill_dispatch
@@ -105,20 +105,25 @@ patterns:
     pattern: Load a block's packed codes, expand them with vpshufb/vpermb table lookups, apply the block scale, and FMA against fp32 x in registers.
     check: GB/s of packed bytes from the profile approaches the node's memory bandwidth; the step dump's error stays near the fp32 path's.
   - id: lowbit_int8_activations
-    name: Integer dot products are a precision choice
-    rule: Quantizing x to int8 (once per row) unlocks VNNI (vpdpbusd), but it is no longer the reference's arithmetic.
-    pattern: Keep the exact fp32 path as the fallback; add the int8-activation path behind a switch.
-    check: keep it only if the tokens gate (patch check) still passes; record the switch as a precision change.
+    name: Low-bit weights multiply int8 activations quantized per block
+    rule: A low-bit weight stored as a small integer times a block scale (K-quants, ternary, intN) is exact as an integer, so its products belong in integer dot products. A format whose codes index a nonuniform float codebook (NF4) is not one, since rounding its levels to integers adds a weight error no activation tolerance covers, and it keeps its decoded-float products (lowbit_decode_in_registers). Quantizing x inside the kernel to int8 per block of K (128-256, aligned to the weight's (super-)block, one fp32 scale per block) keeps the op's interface (float activations in, float out) and costs little accuracy, as the low-bit schemes' own kernels do (llama.cpp pairs its K-quants with Q8_K activations). Holding x to fp32 accuracy instead (hi/lo splits) multiplies the work for an accuracy the weights do not have. It applies where the op's check allows the block quantization's error (contract.md, Costs); where the check holds the op to fp32 accuracy, the op keeps its decoded-float products.
+    pattern: Quantize x once per block of K (max-abs scale, round to int8), fused into the norm or elementwise op that produces x (fuse_elementwise_into_quantize), with the per-block sums the minimums need (kquant_block_sums). Then sum code x int8 in integers per block (AMX tdpbusd/tdpbssd at prefill, VNNI vpdpbusd at decode) and apply weight scale x activation scale per block in fp32.
+    check: the kernel's error against the fp32 reference matches the block quantization's own, not a bug's (it does not grow with K beyond that); the tokens gate (patch check) passes; the profile drops at T=prompt.
+  - id: lowbit_compute_bound_decode
+    name: On few cores low-bit decode is compute-bound
+    rule: With few cores (client parts) and 2-bit or ternary weights, the bytes per token are small enough that the FMA throughput, not memory, bounds a decode GEMV that dequantizes to float.
+    pattern: Where lowbit_int8_activations applies, use int8 activations quantized per block at T=1 as well and integer dot products on the packed codes, so each instruction does 4x the products of an fp32 FMA.
+    check: compare the decode GEMV's time against both bounds (bytes / bandwidth, products / integer dot product peak); after the change it is within reach of the memory bound.
   - id: kquant_block_sums
     name: Fold K-quant minimums into precomputed sums
     rule: K-quant super-blocks of 256 carry per-sub-block scales and minimums; applying the minimum per weight wastes work.
     pattern: Precompute sum(x) per sub-block once per row (llama.cpp's bsums); out = d*sum(scale_j*q.x) - dmin*sum(min_j*bsum_j).
-    check: the result matches dequantize-then-dot within fp32 rounding at the edge shapes.
+    check: the result matches dequantize-then-dot over the same activations (the int8 ones, when the kernel quantizes x per block) within fp32 rounding at the edge shapes.
   - id: lowbit_prefill_tiles
-    name: Prefill dequantizes a tile once and reuses it
-    rule: At prefill many rows share each weight tile, so the arithmetic is the bound.
-    pattern: Dequantize a weight tile to bf16 in an L2-resident buffer and run AMX tdpbf16ps over all rows (hi/lo split x for fp32 accuracy).
-    check: profile improves at T=prompt; the checks pass.
+    name: Prefill unpacks a weight tile once and reuses it
+    rule: At prefill many rows share each weight tile, so the arithmetic is the bound, and the narrowest product the weights allow sets it.
+    pattern: For weights that are integers times a block scale, unpack a weight tile's codes to int8 in an L2-resident buffer and run AMX tdpbusd/tdpbssd over all tokens against their block-quantized int8 activations (lowbit_int8_activations), applying the scales per block in fp32. Fold a sub-block scale into the codes only when every scale x code product fits the tile's int8 type (a 6-bit scale times a 4-bit code, as in Q4_K, reaches 945 and does not); otherwise accumulate each sub-block's unscaled codes against x in integers on their own (a K-step no longer than the sub-block) and apply its scale to that sum. A bf16 tile of decoded weights with tdpbf16ps (hi/lo split x) only when the codes index a float codebook, the scheme specifies float activations at fp32 accuracy, or the op's check holds it to fp32 accuracy; it does two passes at half the integer rate.
+    check: profile improves at T=prompt; the checks pass; the kernel's efficiency is measured against the integer matmul peak.
   - id: lowbit_moe_gather
     name: A routed MoE reads only the chosen experts
     rule: At one token, only the top-k experts' blocks need to leave memory.

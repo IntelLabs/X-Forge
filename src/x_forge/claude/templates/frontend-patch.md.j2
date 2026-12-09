@@ -113,7 +113,10 @@ build, generate.sh and anything you make for it too:
    its own code.{% if facts.trial_build | default(false) %} Add "build": "build.sh" and write build.sh here: it builds the
    repository tree at $SRC (default: the clone) into the venv at $VENV (default: ./venv),
    out of tree -- nothing written into $SRC -- layered over {{ python }}, then runs the
-   repository's own kernel tests against that build and exits nonzero when either fails.
+   repository's own kernel tests against that build and exits nonzero when either fails.{% if in_model_trials | default(false) %}
+   Those tests hold a kernel on low-bit weights (an integer of a few bits per weight times a
+   block scale) to what quantizing its activations to int8 per block of K costs, not to fp32
+   accuracy: a tighter test fails a trial that does so at its build, before its check.{% endif %}
    The run builds every kernel trial of this repository with it, in a tree of its own. Add
    "kernel_check": "<module>" too: the module that checks one built kernel against its PyTorch
    reference at given shapes, as the knowledge base's contract says.{% endif %} When no transformers loads it at all, add "reference": "<a Python file here>"

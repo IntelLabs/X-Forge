@@ -70,19 +70,29 @@ def stack(patches: list[Path], out: Path) -> dict[str, str]:
     return {repo: m["clone"] for repo, m in made.items()}
 
 
-def analysis(passed: list[dict], capture, base: Path, top: int, min_gain: float) -> Analysis:
+def analysis(
+    passed: list[dict], capture, base: Path, top: int, min_gain: float, ungated=frozenset()
+) -> Analysis:
     """The passing fusions as manifest entries on their anchor's workload, the costliest
-    ``top`` of those worth ``min_gain`` enabled."""
+    ``top`` of those worth ``min_gain`` enabled. ``ungated``: the repositories (directory
+    names) whose low-bit ops' tolerances allow int8 activations because the run checks their
+    trials built into its engine; a fusion's trials are not, so one anchored there (it is
+    checked at its anchor's tolerance) is not enabled and takes none of the ``top``."""
     owner = {i: w for w in capture.workloads for i in w.ops}
-    entries = []
+    entries, left_out = [], 0
     for rank, f in enumerate(passed, 1):
         e = Entry(f["name"], str((base / f["repo"]).resolve()), f["dsl"], [owner[f["anchor"]]], [])
-        e.enabled = rank <= top and f["share"] >= min_gain
+        gated = Path(str(owner[f["anchor"]].naming.repo)).name not in ungated
+        e.enabled = gated and rank - left_out <= top and f["share"] >= min_gain
         e.priority = f["share"]
         e.reason = (
             f"fusion of {len(f['ops'])} ops, {f['share']:.2%} of device time: {f.get('why', '')}"
         )
-        if not e.enabled:
+        if not gated:
+            left_out += 1
+            e.reason += ("; its anchor's tolerance is judged for trials built into the engine, "
+                         "which a fusion's are not")  # fmt: skip
+        elif not e.enabled:
             e.reason += f"; rank {rank}, beyond --fuse-top {top} or below --min-gain {min_gain}"
         e.extra = {
             "reference": str((base / f["reference"]).resolve()),

@@ -1685,6 +1685,359 @@ def test_a_declared_compute_precision_leaves_a_declared_kv_cache_its_own(kv_cach
     assert says in " ".join(text.split())
 
 
+@pytest.mark.parametrize(("trial_build", "device", "engine", "allowed"), [
+    (True, "cpu", "claude", True), (True, "xpu", "claude", False),
+    (True, "cpu", "dspy-agent", False), (False, "cpu", "claude", False),
+])  # fmt: skip
+def test_low_bit_tolerance_is_widened_only_where_trials_are_built_into_the_engine(
+    trial_build, device, engine, allowed
+):
+    from types import SimpleNamespace
+
+    from x_forge.claude.generator import render
+    from x_forge.frontend import cli
+
+    in_model = cli.trials_in_model(SimpleNamespace(device=device, engine=engine))
+    text = render("frontend-name.md.j2", model="m", framework="fw", framework_kb=None,
+                  framework_facts={"trial_build": trial_build},
+                  low_bit_repos=["eng"] if in_model else [],
+                  coverage="90%", repos="/r", routes=["kernel"], rows=[], dsls=["sycl"],
+                  calibration=None, bound_cmd="x-forge-skill bound")  # fmt: skip
+    flat = " ".join(text.split())
+    assert ("activations to int8 per block" in flat) is allowed
+    # Only in the repositories whose trials are built into the engine: named, the rest tight.
+    assert ("whose kernel is in eng " in flat) is allowed
+    assert ("any other repository stays at fp32 accuracy" in flat) is allowed
+    # A generated engine's tests may allow it from a run that did: not this run's tolerance.
+    assert ("low-bit weights is held to fp32 accuracy" in flat) is (trial_build and not allowed)
+
+
+@pytest.mark.parametrize(("device", "engine", "relaxed"), [
+    ("cpu", "claude", True), ("cpu", "dspy-agent", False), ("xpu", "claude", False),
+])  # fmt: skip
+def test_build_tests_are_relaxed_for_low_bit_only_where_trials_are_built_into_the_engine(
+    tmp_path, monkeypatch, device, engine, relaxed
+):
+    from x_forge.claude.generator import render
+    from x_forge.frontend import cli
+
+    contexts = []
+    answers = iter([{"unsupported": "precision", "what": "bfloat16", "reason": "fp32 only"},
+                    {"notes": "a bf16 path"}, {"launcher": "launcher/run.sh"}])  # fmt: skip
+
+    def agent(step, template, ctx, cwd, answer, python, turns):
+        if step == "patch":
+            contexts.append(ctx)
+            cwd.mkdir(parents=True, exist_ok=True)
+            (cwd / "patch.json").write_text('{"python": "/patched/python"}')
+        return next(answers)
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    monkeypatch.setattr(cli, "_tool", lambda py, *argv, **env: 0)
+    a = SimpleNamespace(model="m", framework="native", workload="text", batch=1, input_len=4,
+                        output_len=2, precision="bfloat16", device=device, engine=engine)  # fmt: skip
+    assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")[0] == 0
+    text = render("frontend-patch.md.j2", python="/p", answer="patched.json", **contexts[0])
+    assert ("activations to int8 per block" in " ".join(text.split())) is relaxed
+    # What its build tests were written for stays with the patch, for a resume in another mode.
+    asked = json.loads((tmp_path / "patch-1" / "request.json").read_text())
+    assert asked["in_model_trials"] is relaxed
+
+
+def _stacked(run_dir, *patches):
+    """A stack of patches, each (repository, the request's record or None, has a build): one
+    with a build is what its repository's trials are built and checked with."""
+    dirs = []
+    for i, (repo, record, build) in enumerate(patches, 1):
+        work = run_dir / f"patch-{i}"
+        work.mkdir()
+        meta = {"repo": repo, "package": "pkg", "kernel_check": "pkg.check",
+                **({"build": "build.sh"} if build else {})}  # fmt: skip
+        (work / "patch.json").write_text(json.dumps(meta))
+        for f in ("build.sh", "check.json", "check-args.json"):
+            (work / f).write_text("{}")
+        asked = {} if record is None else {"in_model_trials": record}
+        (work / "request.json").write_text(json.dumps(asked))
+        dirs.append(str(work))
+    (run_dir / "stack.json").write_text(json.dumps({"python": "/p", "patches": dirs}))
+
+
+@pytest.mark.parametrize(("patches", "engine", "allowed"), [
+    ([("eng", True, True)], "claude", ["eng"]),
+    ([("eng", True, True)], "dspy-agent", []),
+    ([("eng", False, True)], "claude", []),  # its build tests hold fp32 accuracy
+    ([("eng", None, True)], "claude", []),  # written before the record: fp32 accuracy
+    ([("eng", True, False)], "claude", []),  # no build script: no trial is built
+    (None, "claude", []),  # no stack: no trial is built
+    ([("eng", False, True), ("eng", True, True)], "claude", ["eng"]),  # the later one's tests
+    ([("eng", True, True), ("eng", False, True)], "claude", []),
+    # Each repository on its own build's tests: one's never widen another's.
+    ([("eng", True, True), ("other", False, True)], "claude", ["eng"]),
+    ([("eng", True, True), ("other", True, False)], "claude", ["eng"]),
+    ([("b", True, True), ("a", True, True)], "claude", ["a", "b"]),
+])  # fmt: skip
+def test_low_bit_allowance_is_each_repositorys_whose_build_tests_were_written_for_it(
+    tmp_path, patches, engine, allowed
+):
+    """A resume that builds its trials into the engine on a patch whose build tests hold
+    fp32 accuracy would fail every such trial at its build: the tolerance stays theirs. A
+    repository the run builds no trial of has no check in the engine at all."""
+    from x_forge.frontend import cli
+
+    if patches is not None:
+        _stacked(tmp_path, *patches)
+    a = SimpleNamespace(device="cpu", engine=engine)
+    assert cli.low_bit_repos(a, tmp_path) == allowed
+
+
+def test_low_bit_allowance_needs_what_checks_a_trial_in_the_engine(tmp_path):
+    """A build script without the module that checks its kernels builds no trial into the
+    engine (inmodel.provider): its repository stays at fp32 accuracy."""
+    from x_forge.frontend import cli
+
+    _stacked(tmp_path, ("eng", True, True))
+    (tmp_path / "patch-1" / "check.json").unlink()
+    assert cli.low_bit_repos(SimpleNamespace(device="cpu", engine="claude"), tmp_path) == []
+
+
+@pytest.mark.parametrize(("stored", "engine", "patch", "renamed"), [
+    ({"low_bit_repos": ["eng"]}, "claude", True, False),
+    ({"low_bit_repos": ["eng"]}, "dspy-agent", True, True),
+    ({"low_bit_repos": []}, "claude", True, True),
+    ({"low_bit_repos": ["eng"]}, "claude", False, True),  # the patch's tests hold fp32 accuracy
+    ({"low_bit_repos": []}, "claude", False, False),
+    ({"low_bit_repos": ["eng", "other"]}, "claude", True, True),  # other's has no check now
+    ({"low_bit_repos": ["other"]}, "claude", True, True),
+    # Recorded for the run as a whole: any repository's op may have been widened.
+    ({"in_model_trials": True}, "claude", True, True),
+    ({"in_model_trials": True}, "dspy-agent", True, True),
+    ({"in_model_trials": False}, "claude", True, True),
+    ({"in_model_trials": False}, "dspy-agent", True, False),
+    ({}, "claude", True, False), ({}, "dspy-agent", True, False),
+])  # fmt: skip
+def test_names_are_written_again_when_the_run_scores_its_trials_another_way(
+    tmp_path, monkeypatch, stored, engine, patch, renamed
+):
+    """Their tolerances were judged for the repositories whose trials were checked in the
+    engine: a names.json that predates the record was judged for none and is kept."""
+    from x_forge.frontend import cli
+
+    seen = []
+    _stacked(tmp_path, ("eng", patch, True))
+    (tmp_path / "names.json").write_text(json.dumps({"capture": "same", "ops": {}, **stored}))
+    monkeypatch.setattr(cli, "_stamp", lambda c: "same")
+
+    def name(*args, low_bit_repos=None, **kw):
+        seen.append(low_bit_repos)
+        (tmp_path / "names.json").write_text(json.dumps({"capture": "same", "ops": {}}))
+
+    monkeypatch.setattr(cli, "name", name)
+    monkeypatch.setattr(cli, "_tool", lambda *argv, **kw: 0)
+    a = SimpleNamespace(name_coverage=0.99, calibration=None, device="cpu", engine=engine)
+    cap = SimpleNamespace(ops=[])
+    assert cli.name_and_read(a, cap, tmp_path, "/fw/python", 5, tmp_path)[0] == 0
+    assert seen == ([["eng"] if engine == "claude" and patch else []] if renamed else [])
+
+
+def test_names_record_the_repositories_whose_low_bit_ops_they_judged_wider(tmp_path, monkeypatch):
+    from x_forge.frontend import cli
+    from x_forge.frontend.ir import CapturedOp, CaptureRun, TensorArg
+
+    op = CapturedOp(id="o", framework_op="K", args=[TensorArg([4, 4], "float32")], calls=1,
+                    device_us=60.0, kernel_symbols={"k": 60.0})  # fmt: skip
+    contexts = []
+
+    def agent(step, template, ctx, *rest):
+        contexts.append(ctx)
+        return {"ops": {"K": {"route": "aten"}}}
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    for repos in (["eng"], []):
+        got = cli.name(tmp_path / "capture.json", tmp_path, "py", 5, tmp_path, 1.0,
+                       cap=CaptureRun(run={}, ops=[op]), low_bit_repos=repos)  # fmt: skip
+        assert json.loads(got.read_text())["low_bit_repos"] == repos
+        assert contexts[-1]["low_bit_repos"] == repos
+
+
+def _one_kernel(run_dir, rtol, repo="eng", name="k"):
+    """An enabled kernel of ``repo`` whose spec checks a trial at ``rtol``; its workspace."""
+    import yaml
+
+    (run_dir / repo).mkdir(exist_ok=True)
+    (run_dir / f"{name}.yaml").write_text(yaml.safe_dump({
+        "default_variant": "bench", "weights": {"bench": 1.0},
+        "bench": [{"dtype": "float32", "rtol": rtol, "atol": 1e-6, "dims": {"N": 4}}]}))  # fmt: skip
+    listed = run_dir / "kernels.yaml"
+    kernels = yaml.safe_load(listed.read_text())["kernels"] if listed.is_file() else []
+    kernels.append({"name": name, "repo": repo, "dsl": "cpp", "enabled": True,
+                    "spec": f"{name}.yaml", "record": f"{name}.json", "variants": ["bench"]})  # fmt: skip
+    listed.write_text(yaml.safe_dump({"kernels": kernels}))
+    return run_dir / "workspaces" / f"{name}__bench"
+
+
+def _judged(low_bit, rtol):
+    return {"low_bit": low_bit, "tolerance": {"bench": [{"rtol": rtol, "atol": 1e-6}]}}
+
+
+def _optimized(monkeypatch, run_dir, engine, built=None):
+    """optimize() with the workspaces' sessions stubbed; the workspaces it ran."""
+    from x_forge.frontend import cli
+
+    ran = []
+
+    def call(cmd, **kw):
+        ran.append(Path(cmd[cmd.index("--workspace") + 1]))
+        ran[-1].mkdir(parents=True, exist_ok=True)
+        return 0
+
+    monkeypatch.setattr(cli.subprocess, "call", call)
+    monkeypatch.setattr(cli.shutil, "which", lambda b: "/bin/agent")
+    opts = SimpleNamespace(kernel_repos=str(run_dir), engine=engine, device="cpu", only=None,
+                           max_turns=5, compiler_flags=None, passthrough=[])  # fmt: skip
+    assert cli.optimize(run_dir / "kernels.yaml", run_dir, opts, built)
+    return ran
+
+
+WIDE, TIGHT = 0.05, 1e-5
+
+
+@pytest.mark.parametrize(("judged", "exit_code", "patch", "engine", "rtol", "again"), [
+    (_judged(True, WIDE), 0, True, "claude", WIDE, False),  # as it was judged: kept
+    (_judged(True, WIDE), 0, True, "dspy-agent", TIGHT, True),  # held to fp32 accuracy now
+    (_judged(True, WIDE), 0, True, "dspy-agent", WIDE, True),
+    (_judged(True, WIDE), 0, True, "claude", 0.02, True),  # named again, tighter
+    (_judged(False, TIGHT), 0, True, "claude", WIDE, True),  # may quantize now
+    (_judged(True, WIDE), 1, True, "dspy-agent", TIGHT, True),  # its trials are not this run's
+    # Without the record, from a repository once built with tests that allow int8 activations.
+    (None, 0, True, "claude", WIDE, True),
+    (None, 0, True, "dspy-agent", TIGHT, True),
+    # No low-bit allowance on either side: a finished workspace is kept, whatever its spec.
+    (None, 0, False, "claude", TIGHT, False),
+    (None, 0, None, "claude", TIGHT, False),
+    (_judged(False, TIGHT), 0, False, "claude", 1e-4, False),
+    (_judged(False, TIGHT), 0, True, "dspy-agent", 1e-4, False),
+])  # fmt: skip
+def test_a_workspace_judged_at_another_low_bit_tolerance_is_optimized_again(
+    tmp_path, monkeypatch, judged, exit_code, patch, engine, rtol, again
+):
+    """A trial accepted with int8 activations must not be a winner of a run that holds its
+    op to fp32 accuracy, nor the other way round: the workspace is set aside, with its
+    results, and the kernel is optimized again."""
+    _stacked(tmp_path, ("eng", patch, True))
+    ws = _one_kernel(tmp_path, rtol)
+    (ws / "trials").mkdir(parents=True)
+    kept = {"exit_code": exit_code, **({"judged": judged} if judged else {})}
+    status = manifest.sidecar(ws, ".status.json")
+    status.write_text(json.dumps(kept))
+    result = tmp_path / "results" / "k__bench"
+    result.mkdir(parents=True)
+    ran = _optimized(monkeypatch, tmp_path, engine)
+    if not again and exit_code == 0:
+        assert ran == [] and (ws / "trials").is_dir() and result.is_dir()
+        assert json.loads(status.read_text()) == kept
+        return
+    assert ran == [ws]
+    assert not (ws / "trials").exists() and not result.exists()  # no trial of the other run
+    (aside,) = [d for d in ws.parent.iterdir() if d.is_dir() and d != ws]
+    assert (aside / "trials").is_dir()
+    assert json.loads(manifest.sidecar(aside, ".status.json").read_text()) == kept
+    now = json.loads(status.read_text())
+    assert now["exit_code"] == 0 and now["judged"] == _judged(engine == "claude", rtol)
+    assert _optimized(monkeypatch, tmp_path, engine) == []  # judged as this run does: kept
+
+
+def test_a_workspace_records_what_it_is_judged_at_before_its_session_ends(tmp_path, monkeypatch):
+    """A session that is killed leaves no exit code: its trials are still tied to the
+    tolerance they were checked at."""
+    from x_forge.frontend import cli
+
+    _stacked(tmp_path, ("eng", True, True))
+    ws = _one_kernel(tmp_path, WIDE)
+    seen = []
+
+    def call(cmd, **kw):
+        seen.append(json.loads(manifest.sidecar(ws, ".status.json").read_text()))
+        return 0
+
+    monkeypatch.setattr(cli.subprocess, "call", call)
+    monkeypatch.setattr(cli.shutil, "which", lambda b: "/bin/agent")
+    opts = SimpleNamespace(kernel_repos=str(tmp_path), engine="claude", device="cpu", only=None,
+                           max_turns=5, compiler_flags=None, passthrough=[])  # fmt: skip
+    cli.optimize(tmp_path / "kernels.yaml", tmp_path, opts)
+    assert seen == [{"judged": _judged(True, WIDE)}]
+
+
+def test_a_workspace_is_judged_by_its_own_repositorys_allowance(tmp_path, monkeypatch):
+    """One repository's trials built into the engine do not make another's low-bit."""
+    _stacked(tmp_path, ("eng", True, True))
+    in_engine = _one_kernel(tmp_path, WIDE)
+    elsewhere = _one_kernel(tmp_path, TIGHT, repo="lib", name="j")
+    assert _optimized(monkeypatch, tmp_path, "claude") == [in_engine, elsewhere]
+    judged = [json.loads(manifest.sidecar(w, ".status.json").read_text())["judged"]
+              for w in (in_engine, elsewhere)]  # fmt: skip
+    assert judged == [_judged(True, WIDE), _judged(False, TIGHT)]
+
+
+def test_a_fusion_is_not_optimized_on_a_tolerance_only_the_engine_checks(tmp_path):
+    """A fusion takes its anchor's tolerance and its trials are not built into the engine:
+    one anchored in a repository whose low-bit ops were judged wider is left out."""
+    from x_forge.frontend import fuse as fusion
+    from x_forge.frontend.ir import Naming
+
+    def workload(op, repo):
+        return SimpleNamespace(ops=[op], naming=Naming("kernel", "k", repo, "cpp"))
+
+    cap = SimpleNamespace(run={}, workloads=[workload("a", "eng"), workload("b", "lib")])
+    passed = [{"name": f"f{op}", "repo": "stacked/x", "dsl": "cpp", "anchor": op,
+               "ops": [op, "z"], "share": 0.5, "reference": "ref.py"} for op in ("a", "b")]  # fmt: skip
+    found = fusion.analysis(passed, cap, tmp_path, 1, 0.01, ungated={"eng"})
+    assert [e.enabled for e in found.entries] == [False, True]  # and it takes no --fuse-top
+    assert "built into the engine" in found.entries[0].reason
+    assert [e.enabled for e in fusion.analysis(passed, cap, tmp_path, 1, 0.01).entries] == [
+        True, False]  # fmt: skip
+
+
+@pytest.mark.parametrize(("judged", "patch", "engine", "again"), [
+    (_judged(False, TIGHT), True, "claude", True),  # its base may carry int8 winners now
+    (_judged(True, TIGHT), True, "dspy-agent", True),  # and may no longer
+    (_judged(True, TIGHT), True, "claude", False),
+    (None, True, "dspy-agent", True),
+    (None, False, "claude", False), (_judged(False, TIGHT), False, "claude", False),
+])  # fmt: skip
+def test_a_fusion_workspace_is_judged_with_the_run_its_base_was_built_by(
+    tmp_path, monkeypatch, judged, patch, engine, again
+):
+    """A fusion is made on the run's winning patches, under its own directory and on
+    copies of the repositories: what the run allows any of them is what its base holds."""
+    _stacked(tmp_path, ("eng", patch, True))
+    work = tmp_path / "fuse"
+    work.mkdir()
+    ws = _one_kernel(work, TIGHT, repo="stacked-copy", name="f")
+    ws.mkdir(parents=True)
+    manifest.sidecar(ws, ".status.json").write_text(
+        json.dumps({"exit_code": 0, **({"judged": judged} if judged else {})}))  # fmt: skip
+    assert _optimized(monkeypatch, work, engine, built=tmp_path) == ([ws] if again else [])
+
+
+def test_an_empty_names_json_is_written_again(tmp_path, monkeypatch):
+    """It names no capture, so it was not written for this one."""
+    from x_forge.frontend import cli
+
+    seen = []
+    (tmp_path / "names.json").write_text("{}")
+    monkeypatch.setattr(cli, "_stamp", lambda c: "same")
+
+    def name(*args, **kw):
+        seen.append(1)
+        (tmp_path / "names.json").write_text(json.dumps({"capture": "same", "ops": {}}))
+
+    monkeypatch.setattr(cli, "name", name)
+    monkeypatch.setattr(cli, "_tool", lambda *argv, **kw: 0)
+    a = SimpleNamespace(name_coverage=0.99, calibration=None, device="cpu", engine="claude")
+    assert cli.name_and_read(a, SimpleNamespace(ops=[]), tmp_path, "/p", 5, tmp_path)[0] == 0
+    assert seen == [1]
+
+
 def test_a_framework_without_upstream_patches_a_precision_it_lacks(tmp_path, monkeypatch):
     """Its engine is the patch agent's own code: a compute format it lacks is added, not a stop."""
     from x_forge.frontend import cli
@@ -3818,6 +4171,44 @@ def test_a_resume_checks_a_finished_patch_again_rather_than_redoing_it(tmp_path,
     assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")[0] == 0
     assert seen[1] == ("patch", "/fw/python", ("prompt_embeds does not match",))
     assert "do not start over" in render_patch_redo()
+
+
+def test_a_kept_patch_goes_back_to_its_agent_with_the_test_policy_it_was_written_for(
+    tmp_path, monkeypatch
+):
+    """Its build tests hold fp32 accuracy: a resume that builds trials into the engine does
+    not tell its agent otherwise, and the request keeps the record."""
+    from x_forge.frontend import cli
+
+    contexts, verdicts = [], iter([1, 0])
+
+    def agent(step, template, ctx, cwd, answer, python, turns):
+        if step == "patch":
+            contexts.append(ctx)
+            return {"notes": "patched"}
+        if python == "/fw/python":
+            return {"unsupported": "op", "what": "gqa", "reason": "attn.py:1"}
+        return {"launcher": "launcher/run.sh"}
+
+    monkeypatch.setattr(cli, "_agent", agent)
+    monkeypatch.setattr(
+        cli, "_tool", lambda py, *argv, **kw: next(verdicts) if argv[0] == "patch" else 0
+    )
+    a = SimpleNamespace(model="m", framework="fw", workload="action", batch=1, calls=8,
+                        steps=None, input_image=["/i/a.png"], state=None, prompt="go",
+                        device="cpu", engine="claude")  # fmt: skip
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw" / "actions.npy").write_bytes(b"x")
+    work = tmp_path / "patch-1"
+    work.mkdir()
+    (work / "patch.json").write_text('{"python": "/patched/python"}')
+    (work / "patched.json").write_text("{}")
+    asked = {"unsupported": "op", "what": "gqa", "python": "/fw/python", "model": "m",
+             "workload": cli.workload(a), "in_model_trials": False}  # fmt: skip
+    (work / "request.json").write_text(json.dumps(asked))
+    assert cli.capture(a, "/fw/python", tmp_path, 5, tmp_path / "repos")[0] == 0
+    assert [c["in_model_trials"] for c in contexts] == [False]
+    assert json.loads((work / "request.json").read_text())["in_model_trials"] is False
 
 
 def render_patch_redo():

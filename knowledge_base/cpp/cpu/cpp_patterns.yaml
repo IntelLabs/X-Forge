@@ -152,3 +152,246 @@ patterns:
       copy than torch's.
     pattern_before: "A serial loop over a large tensor, or an OpenMP region next to torch ops on another runtime."
     pattern_after: "at::parallel_for, or OpenMP from the same runtime torch loaded; check the hotspots profile shows one runtime."
+
+  - id: amx_operand_as_it_lies
+    name: Choose the tile roles so that an operand is loaded as it lies in memory
+    stage: device_specific
+    applies_to: [cpu, cpp, gemv, gemm, bf16, int8, amx, decode, weights, layout]
+    description: |
+      `_tile_dpbf16ps(C, A, B)` takes A row-major (up to 16 rows of 32 bf16 along K, loaded
+      with any row stride) and B as 16 rows of K pairs, one 4-byte pair per output column.
+      Which operand of y = x W^T plays A is a choice, and the number of rows of x decides it:
+        - One row of x. The weights are A: `_tile_loadd(A, w + n0 * K + ks * 32, 2 * K)`
+          loads the k-step of 16 consecutive weight rows straight from the row-major
+          matrix. x is B with a single column (`colsb` 4, 16 rows): its 32 bf16 of the
+          k-step are the 16 pairs as they lie, loaded with stride 4. C is 16 rows of one
+          fp32, stored with stride 4 into one vector, lane r for weight row n0 + r.
+          Neither operand is packed or copied.
+        - Up to 16 rows of x. x is A as it lies (M rows, stride 2 * K). The weights must
+          be B: per 16 weight rows and k-step, a 1 KB tile of 16 pair-rows by 16 dwords,
+          one per weight row. That is a transposed copy (a 16x16 dword transpose in
+          registers), made once and read contiguously. C is M rows of 16 fp32.
+        - Two matrices over one input (gate and up) use two C tiles and the same x tile;
+          the activation runs on the stored C rows in vector registers.
+        - A last group of fewer than 16 rows is a tile of fewer rows: change the row count
+          in the configuration and reload it only when it changes; `_tile_release` at the
+          end of the thread's work.
+      `_tile_dpbssd` is the same with 64 int8 per row along K and quads in B.
+    rationale: |
+      At one row the step is bound by reading the weights; a pack per call would write and
+      read them a second time, and a tile-layout copy alone would force x to be transposed
+      per call. Keeping both layouts doubles those weights' memory, which is the trade for
+      a batched step that reads the weights once for all its rows. Paths that must agree
+      bit for bit accumulate the same K ranges in the same order (the whole K in the tile,
+      or K parts zeroed and added in part order in both).
+    prerequisites:
+      - K is a multiple of 32 (bf16) or 64 (int8), and the output rows of the copied layout a multiple of 16.
+      - The flags list the tile extension for the dtype (matrix_extensions_through_a_library_or_intrinsics).
+    pattern_before: "Weights packed into B tiles on every call, or one tile layout serving every row count with the other operand transposed per call."
+    pattern_after: "One row: weight rows as A tiles in place, x as a one-column B tile in place. Several rows: x as the A tile in place, weights from a tile-layout copy made once."
+
+  - id: strided_rows_alias_in_l1
+    name: Rows a multiple of 4 KB apart share a first-level cache set
+    stage: memory_access
+    applies_to: [cpu, cpp, gemm, amx, cache, blocking, prefill]
+    description: |
+      A tile load, or a group of vector loads, that takes one line from each of 16 rows
+      puts all 16 lines in the same first-level set when the row stride in bytes is a
+      multiple of 4 KB (the set index comes from the address bits below the page size),
+      and a set holds fewer lines than that. A block read once (a decode step streaming
+      the weights) loses nothing: read it in place. A block reused across several blocks
+      of the other operand (prefill, the same weight rows for many token tiles) is evicted
+      between uses: copy the chunk once into contiguous tiles in the thread's scratch and
+      run every reuse from the copy.
+    rationale: |
+      Check the stride first (row bytes modulo 4096), then `L1-dcache-load-misses` or
+      `mem_load_retired.l1_miss` of the strided and the contiguous form in a microbenchmark
+      that reuses the block as the kernel does.
+    pattern_before: "A tile GEMM that reloads the same strided weight rows for every token block."
+    pattern_after: "Each chunk of weight rows copied into contiguous tiles before its token blocks; the decode path, which reads each row once, left in place."
+
+  - id: paced_prefetch_of_the_next_block
+    name: Prefetch the next block of rows, paced over the current block's loop
+    stage: memory_access
+    applies_to: [cpu, cpp, gemv, decode, prefetch, bandwidth, weights]
+    description: |
+      A matrix streamed in blocks of rows (16 rows by all of K) starts 16 new streams at
+      every block, each cold and more than a hardware prefetcher follows at once. While
+      block b is computed, prefetch block b + 1 into the second-level cache
+      (`_MM_HINT_T1`), its lines spread evenly over the K steps of block b (lines per step
+      with the remainder carried), so the requests are issued at the rate the data is
+      consumed and overlap instead of queueing behind the first miss. The first block of a
+      call has no block before it: issue its lines under whatever the thread does first
+      (a few per vector of the input's norm pass), after the input's own lines, which come
+      from other cores. Rows read with no stream at all (the key and value rows of a small
+      attention piece) are all prefetched before the piece starts.
+    rationale: |
+      A bandwidth-bound read is as fast as the number of memory requests in flight. Into
+      the second level, not the first, so the lines in use are not evicted; too far ahead
+      and the block is evicted before it is read. The bytes read do not change, so the
+      memory-controller count per call stays and the time moves.
+    prerequisites:
+      - The kernel is bound by reading the rows (decode), not by arithmetic.
+      - The prefetched block fits the thread's second-level cache beside the current one.
+    pattern_before: "Each block's rows requested when its loop reaches them, the first lines of every row a cold miss."
+    pattern_after: "The next block's lines prefetched at an even pace under the current block's K loop; the first block's under the prologue."
+
+  - id: exact_vector_function_with_scalar_redo
+    name: Vectorize a rounded transcendental exactly by computing wider and redoing the near-ties
+    stage: device_specific
+    applies_to: [cpu, cpp, simd, avx512, exactness, bf16, softcap, tanh]
+    description: |
+      When a transcendental's result is rounded to a coarse type (a logit cap,
+      y = round_bf16(tanh(x / c) * c)), a vector version need not reproduce the scalar
+      library's float result; it must round to the same coarse value. Keep in float what
+      the scalar expression does in float before the function (the quotient), compute the
+      function in double in vector registers (a polynomial exp, a series for small
+      arguments), convert the product to float and look at its bits: if it lies farther
+      from the midpoint between two coarse values than a margin of a few float steps, wider
+      than the scalar library's error and the vector path's together, both round alike and
+      the vector result stands. Lanes inside the margin, not finite, or tiny are redone
+      with the scalar expression itself. Those are a small share, so the loop runs at
+      vector speed and the output is the scalar loop's bit for bit.
+    rationale: |
+      A vector libm that differs from the scalar one by an ulp breaks an exact gate
+      (vector_libm_exactness in the native patterns) and the usual answer is to stay
+      scalar; this keeps exactness without depending on any library agreeing with another.
+      With bf16 inputs the domain is 65536 values: sweep all of them, for each cap in use,
+      bitwise against the scalar loop, and count the redone lanes.
+    pattern_before: "A scalar loop calling tanhf per element because the output must match bit for bit."
+    pattern_after: "A double-precision vector evaluation, rounded once, with a mask of near-midpoint lanes recomputed by the scalar expression."
+
+  - id: kquant_value_table_decode
+    name: Decode block-scaled 2-bit codes through a per-group table of finished values
+    stage: device_specific
+    applies_to: [cpu, cpp, simd, avx512, quantization, q2_k, gemv, decode, weights]
+    description: |
+      A K-quant weight is `(d * scale_s) * code - dmin * min_s`: a super-block of 256
+      weights has fp16 `d` and `dmin`, and each of its 16 sub-blocks a 4-bit scale and a
+      4-bit minimum sharing a byte. Decode it without a multiply per weight:
+        - Per super-block, widen the 16 scale bytes once and form `dl = d * (byte & 15)`
+          and `ml = dmin * (byte >> 4)` in two registers, lane s for sub-block s
+          (`_cvtsh_ss` or `vcvtph2ps` for the fp16 fields).
+        - Per group of 4 sub-blocks, build a 16-entry table whose lane `4 i + c` is
+          `dl[s_i] * c - ml[s_i]` for code c = 0..3: two permutes of `dl` and `ml` and one
+          `fmsub`.
+        - The codes of 32 consecutive weights are one bit pair of the same 32 bytes
+          (Q2_K: weight `32 j + l` is bits `2 j` of byte l), so a shift by `2 j` and a
+          mask of the loaded bytes give 16 codes per vector; OR in `4 * i` for the
+          lane's sub-block and `vpermps` the table. One permute per 16 weights yields the
+          finished fp32 values, the minimum included.
+      The table costs a few instructions per 64 weights and serves every row of x the
+      weights are multiplied into.
+    rationale: |
+      An fp16 scale times a 4-bit and a 2-bit integer fits an fp32 mantissa, so both
+      products are exact and the subtraction is the weight's only rounding: the table
+      holds bit for bit what the format's reference dequantization gives, whether or not
+      the multiply and subtract are fused. The minimum then needs no sums of x and no
+      second pass, which is what a one-row GEMV with float activations wants; a kernel
+      with integer products keeps the minimum as its own term instead
+      (integer_factors_exact_on_tiles).
+    prerequisites:
+      - AVX-512F for the 16-lane permute; the same table as two 8-lane halves on AVX2.
+      - Float activations; with quantized activations the products stay in integers.
+    pattern_before: "Each code converted to float, multiplied by its sub-block scale and offset by its minimum, per weight."
+    pattern_after: "Scales and minimums folded once per super-block into 16-entry tables; shift, mask and one permute per 16 weights, then the FMA with x."
+
+  - id: integer_factors_exact_on_tiles
+    name: Put a quantized weight's integer factors on the tile, its float scales in the epilogue
+    stage: device_specific
+    applies_to: [cpu, cpp, gemm, amx, bf16, int8, quantization, q2_k, prefill, exactness]
+    description: |
+      For weights of the form `d * (scale * code) - dmin * min` per sub-block, with `d` and
+      `dmin` floats per super-block, a row's dot product over one super-block is
+        `d * sum_k (scale * code)_k x_k  -  dmin * sum_s min_s X_s`,   `X_s` = sum of x over sub-block s.
+      `scale * code` and `min` are small integers. Where they fit, they are exact both as
+      int8 and as bf16 (a bf16 holds every integer up to 256), so the tile unit multiplies
+      them with no weight rounding at all:
+        - bf16 tiles (`tdpbf16ps`): integer factors as bf16, x as a bf16 high part and a
+          bf16 remainder (two passes), fp32 accumulation.
+        - int8 tiles (`tdpbssd`): integer factors as bytes, x as int8 limbs with a scale
+          per block (int8_two_limb_activations), int32 accumulation.
+      The K step of a tile product is one super-block. Its C tile is stored, scaled by the
+      row's `d` (and the activation scale) and added into an fp32 accumulator; start the
+      next super-block's tile products before that store is combined, and decode the next
+      super-block's weights while the tile unit works. The minimum terms are a second,
+      much smaller product, K / 16 wide, between `min` per sub-block and the sub-block
+      sums of x; the sums themselves are a tile product of x against tiles of ones and
+      zeros that select each sub-block, or an fp32 horizontal sum while x is packed.
+    rationale: |
+      Decoding each weight to bf16 first and running one bf16 GEMM over all of K is
+      simpler (one pass, no per-block epilogue, no minimum product) but rounds every
+      weight to 8 bits, since `d * scale * code - dmin * min` is not a bf16 value: that is
+      a precision change on the weights, on top of whatever the activations lose, and
+      belongs behind a switch with the tokens gate. With the integer factors on the tile
+      the only error is the activations' own. A fold of the sub-block scale into the code
+      needs the product to fit the tile's type; where it does not, each sub-block is its
+      own K step and the scale goes to the epilogue, which costs an epilogue per
+      sub-block (count it before porting).
+    prerequisites:
+      - The flags list the tile extension for the dtype used (`amx_bf16`, `amx_int8`).
+      - Many rows of x share each weight tile (prefill, or a batched decode step); at one row the float table decode is the path (kquant_value_table_decode).
+    pattern_before: "Weights dequantized to fp32 or bf16 panels and multiplied as floats, the scale and minimum applied per weight."
+    pattern_after: "Exact integer factors on the tile per super-block, the float scales applied to the stored sums in fp32, the minimums as a small product over sub-block sums of x."
+
+  - id: int8_two_limb_activations
+    name: Carry float activations into an int8 product as two limbs
+    stage: device_specific
+    applies_to: [cpu, cpp, gemm, amx, int8, vnni, quantization, activations, exactness]
+    description: |
+      An int8 dot product (`tdpbssd`, `vpdpbusd`) with one int8 per activation keeps at
+      most 7 bits of the block's largest value. Two limbs keep about 16. Per row of x and
+      block of K (the weight's super-block), with `s = max|x| / 127`:
+        `t = x / s`,  `a1 = round(t)`,  `a2 = round((t - a1) * 254)`,  `x ~= s * (a1 + a2 / 254)`,
+      both limbs in [-127, 127] and the error at most `s / 508` per element. The kernel
+      runs the integer weight factors against `a1` and against `a2` (two products, two C
+      tiles or accumulators), and the epilogue forms `s * (S1 + S2 / 254)` in fp32 times
+      the weight's block scale. Both integer sums are exact. The quantize is one pass
+      over x (max, scale, two conversions and narrowing stores), done once per call by
+      the team and shared by every weight row; a block of zeros gets scale 0.
+    rationale: |
+      This is the integer counterpart of splitting x into a bf16 high part and a
+      remainder: twice the products of a one-limb kernel, for an error that follows the
+      block's largest activation at about 2^-16 instead of 2^-7. It is not fp32 accuracy:
+      a test that holds the kernel to an fp32 reference takes its tolerance from the
+      bound (`s / 508` times the sum of the row's absolute integer factors, per block),
+      absolute against the output's scale, because a relative tolerance fails wherever
+      an output is near zero.
+    prerequisites:
+      - The weights are exact as int8 factors (integer_factors_exact_on_tiles); float weights rounded to int8 lose more than the second limb restores.
+    pattern_before: "One int8 per activation with a scale per row or block, or a float kernel kept only because one limb moved the tokens."
+    pattern_after: "Two int8 limbs per activation and one scale per (row, block); two integer products, combined with the scales in the fp32 epilogue."
+
+  - id: packed_codes_expand_into_tile_operands
+    name: Expand packed codes straight into the tile operand, with no transpose of the weights
+    stage: memory_access
+    applies_to: [cpu, cpp, gemm, amx, int8, bf16, quantization, weights, layout, vbmi]
+    description: |
+      Packed codes have to be expanded for a tile product anyway, so the expansion writes
+      whichever operand layout is wanted and the stored bytes stay in the checkpoint's
+      order:
+        - Weights as the row-major operand (a tile row is one weight row, 64 int8 or 32
+          bf16 along K). Per weight row and super-block, a 64-byte table whose byte
+          `4 s + c` is `scale_s * c` is built from the scale nibbles with masks and adds,
+          and `vpermb` (AVX-512 VBMI) maps the row's codes, shifted and masked into
+          indices `4 s + code`, to 64 finished bytes in K order. The few rows of x are
+          transposed instead, once per call, into the pair- or quad-interleaved operand.
+        - Weights as the interleaved operand (a tile row is one K pair or quad, one dword
+          per weight row). A gather of one dword from the same offset of each of 16
+          weight rows is already one tile row's columns: its bytes hold the codes of the
+          K steps that share those bytes, so a byte shuffle, a shift, the scale multiply
+          and a table lookup finish it, again with no transpose.
+      The expanded tiles of the block in work live in the thread's scratch (a few KB, in
+      the first-level cache) and are overwritten by the next block.
+    rationale: |
+      A float matrix needs a second, transposed copy to serve as the interleaved operand
+      (amx_operand_as_it_lies, repack_weights_once_at_load). Packed weights do not: the
+      per-call expansion is the pack, it is paid once per block for all rows of x, and
+      memory holds only the packed bytes. Choose the operand role by which side is
+      cheaper to rearrange: x when it has few rows, the weights' expansion when x is
+      large and already packed for the team.
+    prerequisites:
+      - Several rows of x per call, so the expansion is amortized; at one row decode in registers and multiply directly.
+      - The flags list `avx512vbmi` for the byte permute; without it, a 16-bit or 32-bit lookup per sub-block.
+    pattern_before: "Quantized weights repacked at load into tile layout, or dequantized to a float panel that is then packed."
+    pattern_after: "Codes expanded per (16 rows, block) in registers directly into the operand the product loads, from the bytes as stored."

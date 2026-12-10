@@ -368,7 +368,12 @@ units and coalesced on a GPU's sub-groups (`data_layout_simd.yaml`) and HPC kern
 (`hpc_kernel_classes.yaml`: stencils, SpMV, particles, reductions, solver updates, FFTs);
 `common/cpu/simd_isa.yaml` the ISA-specific part for AVX2, AVX-512, NEON and SVE, with the
 preferred compilers (icx, then clang, then GCC); `cpp/cpu/hpc_loop_kernel_recipes.yaml`
-the methodology applied to HPC loop kernels, one code skeleton per kernel shape.
+the methodology applied to HPC loop kernels, one code skeleton per kernel shape. For AI
+operators on a CPU, `common/cpu/ai_operators.yaml` holds the layouts, BRGEMM decomposition and
+fusion (FC/MLP, convolution, RNN, attention, normalizations, embeddings, low-bit rooflines),
+`cpp/cpu/ai_microkernels.yaml` the micro-kernels (register tiles, VNNI, AMX, vector
+transcendentals, low-bit weight decoding) and `cpp/cpu/llm_inference_recipes.yaml` the LLM
+engine recipes (kernels by token count, MoE, exact speculative decoding, tensor parallelism).
 
 The file format is in [DSL.md](DSL.md#step-7-knowledge-base).
 

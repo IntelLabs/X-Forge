@@ -224,3 +224,63 @@ patterns:
     rule: An engine with its dimensions compiled in can only be checked on the full checkpoint, where a defect costs a long run to find and the layer kinds are hard to isolate.
     pattern: Parse the config at load (hidden size, layers, heads, key/value heads, head dim, intermediate size, vocabulary, eps, rope theta, tying) and refuse the options the engine does not implement (rope scaling, sliding windows, another activation); size every buffer from the parsed values.
     check: a small random model of the same architecture, saved by the reference, runs on the same build and matches the reference before the real checkpoint is tried.
+  - id: batch_invariant_reductions
+    name: Fix every reduction's order so threads, ranks and token count do not change the bits
+    rule: An output that changes in its last bits with the thread count, the rank count or the number of tokens in a call cannot be compared byte for byte, and batched verification of draft tokens then no longer reproduces plain decoding.
+    pattern: One thread owns each output row (no split of K across threads or ranks); a fixed accumulator assignment and a fixed final tree within a row; per-token accumulators in multi-token kernels; norm statistics as fixed-size chunk sums combined in chunk order; exact integer block sums before float scaling; build without contraction or fast-math where outputs are compared bitwise.
+    check: dumped logits are byte-identical across thread counts, rank counts and batch sizes (cmp).
+  - id: matmul_by_token_count
+    name: Choose the linear kernel by the call's token count
+    rule: Memory bounds one token, weight decoding bounds a few, and matrix units pay only once their fixed costs are amortized; one kernel is not near its bound in all of them.
+    pattern: A GEMV for one token, a lane-per-token kernel that decodes each weight chunk once for a few tokens, integer tiles on the stored blocks for a few more, and a tile GEMM over weight panels decoded into the per-core cache for prefill; each threshold overridable so it can be swept.
+    check: the profile improves at each token count of the sweep, and no count gets slower.
+  - id: exact_speculative_verify
+    name: Verify draft tokens as one batch and roll recurrent state back by replay
+    rule: A verify pass reads the weights once for all drafted tokens, but a rejected suffix must leave no trace in any cache or state.
+    pattern: Run the pending token plus the drafts as one batch through batch-invariant kernels; accept the longest prefix whose argmax matches the drafts. Reset positional caches to the accepted length; for recurrent state, snapshot before the pass, record each layer's per-token recurrence inputs, and on partial acceptance restore the snapshot and replay only the accepted tokens with the same arithmetic. Draft only when the drafter is confident, since every partial acceptance pays a replay.
+    check: the generated tokens are byte-identical with and without speculation; tokens per second at the measured acceptance rate.
+  - id: decode_attention_fixed_chunks
+    name: Split decode attention over heads and fixed position chunks
+    rule: A loop over heads alone idles threads when heads are fewer than threads and reads the cache once per verify token.
+    pattern: Tasks of (head, chunk of a fixed number of positions) each produce a running max, a sum and a partial output; merge chunks in chunk order. With a few verify tokens, compute every token's partial while the chunk is in cache.
+    check: the attention step scales with threads at long contexts and its output is unchanged across thread counts.
+  - id: expert_row_spans
+    name: Spread the selected experts' rows evenly over the threads
+    rule: One task or region per expert leaves threads idle on short runs and uneven experts at one token.
+    pattern: Treat the selected experts' rows as one list and give each thread an equal contiguous share; each thread applies the gate activation to its own rows and quantizes the activations it reads itself; combine after one barrier in top-k order.
+    check: the routed-expert step's GB/s approaches the bandwidth floor at one token.
+  - id: quantize_once_per_reader_group
+    name: Quantize an activation once for all projections that read it
+    rule: q, k and v (or gate and up) quantizing the same input each repeat the pass and its barrier.
+    pattern: The team quantizes into one of two slots, keyed by the input pointer, shape and the barrier generation (the input can only change across a barrier); later readers reuse the slot.
+    check: one quantize step per input in the profile; outputs unchanged.
+  - id: prefetch_for_short_streams
+    name: Prefetch further ahead for short, scattered weight streams
+    rule: Routed experts are short streams at unrelated addresses; the hardware prefetcher ramps up after most of each stream has been read.
+    pattern: Software prefetch a sweepable distance ahead in the expert kernels, separately from the dense kernels, which stream long rows.
+    check: the expert step's GB/s over a sweep of distances; keep the best per stream type.
+  - id: tp_rows_and_allgather
+    name: Across ranks at small batch, shard output rows and allgather
+    rule: At one token activations are small and each collective is latency-bound; reductions across ranks also change the arithmetic.
+    pattern: Each rank computes its contiguous output rows (or heads) of every sharded matmul and allgathers the result, so every rank holds full activations and norms need no communication; experts split by rows inside each expert; router scores gathered in full precision and top-k run identically on every rank; lm_head split by vocabulary with a local argmax and a gather of value-index pairs for greedy decoding.
+    check: logits byte-identical to one rank; per-step communication time and the replicated steps' time reported separately.
+  - id: sequence_tagged_gather
+    name: One-sided gathers whose words carry the call's sequence number
+    rule: A flag message or handshake per collective doubles its latency when the payload is a few kilobytes.
+    pattern: Send each 4-byte value in an 8-byte word with the call's sequence number in the high half, into alternating window halves; receivers spin on their own memory until every word shows the current number; ranks with nothing to send still write one tagged word; intra-node, write whole lines with streaming stores so the writer never owns a line its reader spins on.
+    check: an isolated benchmark of the engine's collective shapes against the library's allgather; the engine's communication time per step.
+  - id: split_phase_collectives
+    name: Begin a collective, do independent work, then end it; send ready vectors together
+    rule: Hundreds of latency-bound collectives per step cost their count times their latency.
+    pattern: A begin call (barrier, send) and an end call (every thread receives its share), with work that does not need the result in between; vectors ready at the same point go into one collective as segments.
+    check: collectives per step drop, and communication time net of overlap drops in the phase profile.
+  - id: rank_per_memory_domain
+    name: One rank per memory domain, bound to its cores, its NIC and its memory
+    rule: Decode is bound by each memory domain's bandwidth; data read across the socket link, pages migrated by the kernel, or a NIC on the other socket lower it.
+    pattern: One rank per socket or sub-NUMA domain with threads bound one per core; each rank reads and first-touches only its own rows with its own threads on huge pages; the rank's NIC is the one on its socket; automatic NUMA balancing off.
+    check: per-rank GB/s on the weight-streaming phases against the domain's measured read bandwidth.
+  - id: profile_net_of_communication
+    name: Charge communication separately and decide payload changes in the engine
+    rule: Phase timers that include waiting on peers blame compute for skew and transport; a payload change that wins in isolation can do nothing when collectives are latency-bound.
+    pattern: Subtract accumulated communication time from each phase; optionally barrier before each collective to split rank skew from transfer; benchmark the engine's own collective shapes in isolation; compare end-to-end medians over repeated runs.
+    check: the phase profile's communication, skew and compute add up to the step time.

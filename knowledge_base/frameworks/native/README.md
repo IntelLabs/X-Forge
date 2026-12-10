@@ -36,6 +36,13 @@ model can pay it once per step instead (`decode_single_region`, `spinning_pool`)
   (`activation_arena_reuse`); the AMX setup is in `cpp/cpu`
   (`matrix_extensions_through_a_library_or_intrinsics`).
 
+The same rules with their code, sources and measured references: `cpp/cpu/ai_microkernels.yaml`
+(register tiles, BRGEMM, VNNI, AMX tile kernels, vector exp/tanh, and the in-register decoding
+of int2, ternary, MXFP4 and codebook formats), `cpp/cpu/llm_inference_recipes.yaml` (kernels by
+token count, MoE spans, split-K decode attention, exact speculative decoding, tensor
+parallelism with one-sided sequence-tagged gathers) and `common/cpu/ai_operators.yaml`
+(layouts, BRGEMM decomposition and fusion of AI operators).
+
 Implementations of low-bit formats worth reading before writing one: llama.cpp's CPU kernels
 (`ggml/src/ggml-cpu/`: the quants and the x86 paths), its SYCL backend (`ggml/src/ggml-sycl/`)
 and the format definitions in `ggml/src/ggml-quants.c`.

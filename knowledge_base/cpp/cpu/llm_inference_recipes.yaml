@@ -98,10 +98,16 @@ patterns:
     applies_to: [cpu, cpp, moe, gemv, decode, bandwidth, threads]
     description: |
       For T = 1, treat the selected experts' rows as one list (expert x rows) and give each
-      thread an equal contiguous share, so each thread streams at most a few long runs;
-      each thread applies the gate activation (SiLU/SwiGLU) to the rows it produced and
-      quantizes the activations it reads itself (no team barrier per matrix). The combine
-      (sum of weight_j * expert_j) after one barrier, per element, in top-k order. For
+      thread an equal contiguous share, so each thread streams at most a few long runs.
+      Synchronization: each thread applies the gate activation (SiLU/SwiGLU) to the gate/up
+      rows it produced itself, with no barrier in between; one team barrier after the
+      activation (in kimi-k3-in-c the tensor-parallel gather of the activations), because
+      the down projection's rows read the whole intermediate vector of their expert,
+      produced by other threads; and one barrier before the combine (sum of weight_j *
+      expert_j, per element, in top-k order), which reads every thread's down rows. What the
+      fusion removes is only the separate quantize step: each thread quantizes the
+      activations it reads itself, instead of a team-split quantize and a barrier per
+      matrix. For
       2 <= T <= 8 group (token, slot) pairs by distinct expert, decode each expert's rows
       once for its G tokens, and split work by G x rows. For prefill see
       llm_moe_prefill_grouped.

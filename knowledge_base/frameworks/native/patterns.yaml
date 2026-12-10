@@ -247,7 +247,7 @@ patterns:
   - id: expert_row_spans
     name: Spread the selected experts' rows evenly over the threads
     rule: One task or region per expert leaves threads idle on short runs and uneven experts at one token.
-    pattern: Treat the selected experts' rows as one list and give each thread an equal contiguous share; each thread applies the gate activation to its own rows and quantizes the activations it reads itself; combine after one barrier in top-k order.
+    pattern: Treat the selected experts' rows as one list and give each thread an equal contiguous share; each thread applies the gate activation to the gate/up rows it produced itself, without a barrier; keep one team barrier after the activation (the down projection reads the whole intermediate vector, produced by other threads) and one before the combine (in top-k order); each thread quantizes the activations it reads itself, which removes only the separate quantize step and its barrier.
     check: the routed-expert step's GB/s approaches the bandwidth floor at one token.
   - id: quantize_once_per_reader_group
     name: Quantize an activation once for all projections that read it

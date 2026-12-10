@@ -30,10 +30,10 @@ patterns:
       frameworks/native/examples/gemm_sfc_schedule.c. The source adds K-layers without a
       second loop: the task index runs over Mb*Nb*K_layers, layer = t / (Mb*Nb), layer l > 0
       accumulates into its own partial copy of C, and A/B are offset by l*K/K_layers. The
-      static `omp for nowait` split then gives whole layers to contiguous thread ranges, so
-      "K split across thread groups" needs no extra code (sfc_ca_gemm.cpp, run_gemm):
+      `omp for schedule(static) nowait` split then gives whole layers to contiguous thread
+      ranges, so "K split across thread groups" needs no extra code (sfc_ca_gemm.cpp, run_gemm):
         for (k0 = 0; k0 < Kb/K_layers; k0 += brcount)           // kbf K rounds
-          #pragma omp for nowait
+          #pragma omp for schedule(static) nowait          // same owner per tile every round
           for (t = 0; t < Mb*Nb*K_layers; t++) {
             (im, in) = sfc_map[t % (Mb*Nb)]; layer = t / (Mb*Nb);
             brgemm(A + panel(im) + layer*K/K_layers + k0, B + ..., layer ? partial[layer-1] : C); }

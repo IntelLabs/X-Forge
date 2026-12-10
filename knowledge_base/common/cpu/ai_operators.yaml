@@ -293,7 +293,16 @@ patterns:
         time steps as one large GEMM before the time loop.
       - Per time step, the recurrent projection U*h_{t-1} for all gates at once (gate
         weights stacked, blocked [K/bk][C/bc][bc][bk]) as a BRGEMM over the C blocks,
-        accumulated onto the precomputed input projection (beta = 1).
+        accumulated onto the precomputed input projection (beta = 1). That fusion holds
+        for RNN and LSTM gates and for the GRU's update and reset gates, not for the GRU
+        candidate n:
+          - reset-after (PyTorch/cuDNN default): n = tanh(W_n x + b_in + r * (U_n h +
+            b_hn)) -- compute U_n h into its own tile (beta = 0, not onto W_n x) and
+            combine after the reset gate r is known;
+          - reset-before (original GRU): n = tanh(W_n x + U_n (r * h)) -- U_n multiplies
+            r * h, so per step first the r/z BRGEMM and their activations, then r * h for
+            the whole hidden vector (a barrier: every thread's U_n rows read all of it),
+            then the U_n BRGEMM accumulated onto W_n x.
       - Apply sigmoid/tanh and the cell update on the gate tiles of that (n block, k block)
         right after its BRGEMM, while they are in registers or L1.
       - Loop the minibatch blocks innermost for a given weight block, so the weight block

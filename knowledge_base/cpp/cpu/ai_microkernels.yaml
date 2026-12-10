@@ -112,7 +112,9 @@ patterns:
     description: |
       - bf16 (AVX512_BF16): `_mm512_dpbf16_ps(acc, a, b)` multiplies 16 lane pairs and
         adds both products to fp32 lane accumulators. One operand is broadcast as a pair
-        (`_mm512_set1_epi32(*(const int *)&A[i][k])` reinterpreted as `__m512bh`), the other
+        (copy the pair into a 32-bit local -- `uint32_t p; memcpy(&p, &A[i][k], 4);
+        _mm512_set1_epi32(p)` -- not `*(const int *)&A[i][k]`, which breaks strict
+        aliasing and may be misaligned), reinterpreted as `__m512bh`; the other
         is VNNI-packed: Bv[K/2][N][2], i.e. for each column the two consecutive k values
         side by side. Pack weights to this layout once; K odd gets one zero pad.
       - int8 (AVX512_VNNI / AVX-VNNI): `_mm512_dpbusd_epi32(acc, u8, s8)` sums 4 products
@@ -210,7 +212,11 @@ patterns:
       once per pass can be loaded with `_tile_stream_loadd` (no L1 allocation) while the
       reused tiles use `_tile_loadd`. Keep the B (weight) tiles VNNI-packed at load. M or N
       not a multiple of 16: configure fewer rows / bytes for an edge kernel (a second
-      configuration), or pad the packed operand.
+      configuration), or pad the packed operand. Each tile multiply consumes 32 bf16 (64
+      int8) of K: zero-pad K of both A and B to that multiple when packing (with the
+      strides of the padded buffers), or run the K tail with a configuration of fewer
+      A bytes per row and B rows -- the loop below assumes K % 32 == 0 and reads past
+      unpadded operands otherwise.
     rationale: |
       bf16 tile multiplies offer up to 16x the FLOPs per cycle of fp32 AVX-512 FMAs
       (TPP paper), so everything around them (packing, configuration, epilogue) becomes
@@ -223,7 +229,7 @@ patterns:
       tilecfg cfg = {.palette = 1};
       for (int t = 0; t < 8; ++t) { cfg.rows[t] = 16; cfg.colsb[t] = 64; }
       _tile_loadconfig(&cfg);                       // once per thread per region
-      // A: bf16 [M][K] row-major (lda elements); Bv: bf16 VNNI [K/2][N][2]
+      // A: bf16 [M][K] row-major (lda elements); Bv: bf16 VNNI [K/2][N][2]; K zero-padded to a multiple of 32
       for (m0, n0 tiles of 32 x 32) {
         _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
         for (long k0 = 0; k0 < K; k0 += 32) {

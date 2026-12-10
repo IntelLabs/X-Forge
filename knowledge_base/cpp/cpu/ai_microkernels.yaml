@@ -250,9 +250,14 @@ patterns:
           version evaluates 2^f with a degree-3 polynomial (3 FMAs) and applies 2^n with
           `_mm512_scalef_ps`. libxsmm's more accurate exp_ps_5dts: n = round(x*log2 e),
           r = x - n*ln2 (one FNMADD), p = c0 + r*(c1 + r*(c2 + r*(c3 + r*(c4 + r*c5)))) with
-          c = {1.0000001, 1.0, 0.4999887, 0.1666650, 0.0419175, 0.0083691}, 2^n built as
-          ((int)n + 127) << 23; result p * 2^n. On NEON there is no scalef: build 2^n
-          with `vcvtmq_s32_f32`, add 127, shift left 23.
+          c = {1.0000001, 1.0, 0.4999887, 0.1666650, 0.0419175, 0.0083691}; result p * 2^n.
+          Apply 2^n with `_mm512_scalef_ps(p, n)` where available. Building 2^n directly
+          as ((int)n + 127) << 23 overflows at the top of the range (x = 88.5 gives n = 128,
+          an infinity although e^88.5 is finite) and flushes at the bottom: split the
+          exponent, p * 2^(n - n/2) * 2^(n/2), each factor built with the shift. On NEON
+          (no scalef) convert n with round-to-nearest (`vcvtnq_s32_f32`, matching the
+          rounding that produced n), not `vcvtmq_s32_f32`, which rounds down and can
+          disagree with r = x - n*ln2.
         - Pade rational [7/8] for tanh (two asymptotes defeat a low-degree Taylor
           polynomial): x2 = x*x; numerator and denominator by Horner FMAs in x2, numerator
           times x; result = num * `_mm512_rcp14_ps(den)` (no divide); then blend +1 / -1

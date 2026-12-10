@@ -220,13 +220,13 @@ patterns:
         - G so that G*bm*bn*sizeof(C) is about LLC/4 (32768-65536 tiles of 32x32 bf16);
           much smaller groups were slower; the best kbf with grouping is often 2x the vanilla one.
         - Keep the barrier between groups: without it threads drift and it falls below vanilla.
-        - Cost: each group re-reads 
+        - Cost: each group re-reads its A/B panels (A/B traffic ~ sqrt(#groups)); with C in
+          the LLC it is only slower.
       Other task orders tried (sfc_ca_gemm.cpp): per-thread chunks (each thread runs all K
       rounds on G tiles of its own static range before the next G -- C stays in L2, but the
       threads stop reading the same K slice together): worse with all layers; a barrier
       after every K round: an experiment only; groups taking G/K_layers tiles from every
-      layer (so teams still split K): did not beat K_layers = 1.its A/B panels (A/B traffic ~ sqrt(#groups)); with C in
-          the LLC it is only slower.
+      layer (so teams still split K): did not beat K_layers = 1.
     rationale: |
       Prefill with many tokens and a wide output (MLP up/gate projections) makes C the
       largest operand; bounding its live working set keeps the K rounds' C traffic in the LLC.

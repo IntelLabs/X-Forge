@@ -28,7 +28,15 @@ patterns:
           or the FMAs stall on their own results;
         - per k step, loads + broadcasts must not exceed the load ports (2 per cycle on
           most cores) over the FMAs issued: a taller tile amortizes the vector loads.
-      Tiles that satisfy them (fp32, vectorized dimension NR):
+      The TPP paper's (libxsmm's) canonical tiles, column-major C with the vectorized
+      dimension M and B broadcast per column:
+        - 32 registers (AVX-512, also AArch64 SVE): 24 accumulators v7-v30 as 4 vectors
+          of M x 6 columns, 6 broadcasts of a B sub-row v1-v6, 1 register v0 for the A
+          chunk; each B broadcast is reused 4 times, each A load 6 times: fp32 AVX-512
+          computes 64 x 6 += 64 x 1 * 1 x 6 per k.
+        - 16 registers (AVX2): 12 accumulators (4 x 3), 3 B broadcasts, 1 A load: fp32
+          32 x 3 per k.
+      Other tiles that satisfy them (fp32, row-major C, vectorized dimension NR):
         - AVX-512: MR x NR = 8 x 32 (8x2 zmm accumulators) or 4 x 64 (4x4); up to 14 x 32
           (28 accumulators) when K is long.
         - AVX2/FMA: 2 x 32 or 3 x 32 (8-12 ymm accumulators), or 6 x 16 (12 accumulators,
@@ -88,6 +96,10 @@ patterns:
       The batch loop inside the kernel keeps C out of memory for the whole reduction; the
       shape specialization removes the loop and tail overhead that dominates small blocks
       (LIBXSMM targets (M*N*K)^(1/3) up to about 64-80; larger GEMMs are tiled into it).
+      Even for a compiler-vectorized loop, sizes as compile-time constants help: in the TPP
+      paper they gave icc 1.3x on softmax and 1.9x on layernorm over runtime bounds; an
+      application whose shapes are known only at run time (CP2K's block-sparse DBCSR,
+      EDGE's 9 x 35 by 35 x 15 integrators) gets that by specializing at run time (JIT).
     pattern_after: |
       template <int MR, int NR>   // MR x NR tile, NR a multiple of 16
       void brgemm(int nblk, const float *const *A, const float *const *B, long K, float *C, long ldc, bool beta0);
@@ -130,7 +142,14 @@ patterns:
       (`_mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16)`). On a VNNI pair (one 32-bit
       lane holding k and k+1), get both without unpacking: even = `slli_epi32(v, 16)`,
       odd = `and_si(v, 0xFFFF0000)`; FMA the odd half with the broadcast of A[k+1] and the
-      even half with A[k] into the same accumulators. fp32 -> bf16 with round to nearest
+      even half with A[k] into the same accumulators. The TPP paper's AVX-512F sequence
+      (Fig. 4) does the odd half on the load: `_mm512_maskz_loadu_epi16(0xAAAAAAAA, p)`
+      zeroes the low 16 bits of every lane, so the load itself yields fp32 values; the
+      broadcast pair gets `_mm512_maskz_mov_epi16(0xAAAAAAAA, _mm512_set1_epi32(pair))`;
+      then an unmasked load plus `slli_epi32(.., 16)` gives the even half. Two rounds of
+      plain fp32 FMAs on the same accumulators reproduce `vdpbf16ps` bit-accurately at
+      close to fp32 peak with half the operand bytes; libxsmm emulates AMX bf16 the same
+      way for accuracy studies on machines without it. fp32 -> bf16 with round to nearest
       even: `u += 0x7FFF + ((u >> 16) & 1); bf = u >> 16`, with NaNs kept quiet
       (`(u & 0x7FFFFFFF) > 0x7F800000` -> `(u >> 16) | 0x40`); AVX512_BF16 has
       `_mm512_cvtne2ps_pbh`. Truncation (taking the high half) is a biased rounding:
@@ -141,6 +160,38 @@ patterns:
     rationale: |
       Keeping weights in bf16 halves the bytes a bandwidth-bound kernel reads, even when
       the arithmetic is fp32.
+      reference: bf16 GraphSAGE training with emulated bf16 BRGEMM on a CPU without bf16
+      FMAs was 1.66x faster than fp32, from the halved bytes of the aggregation (TPP paper).
+
+  - id: ukernel_transpose_shuffle_network
+    name: Transpose and VNNI reformatting through a log2(VL)-stage shuffle network
+    stage: device_specific
+    applies_to: [cpu, cpp, transpose, vnni, avx512, avx2, neon, sve, attention, packing]
+    description: |
+      A VL x VL block held in VL registers is transposed in log2(VL) stages, each doubling
+      the interleave width (32-bit, 64-bit, 128-bit, 256-bit) and the distance between the
+      paired registers. AVX-512 fp32: 16 x 16 (256 elements) in 4 stages of 16 shuffles,
+      64 instructions, using all 32 registers. 4 x 4 fp32 is two stages:
+      `_mm_unpacklo/hi_ps` then `_mm_unpacklo/hi_pd` on x86, `vtrn1q/vtrn2q_f32` then
+      `vtrn1q/vtrn2q_f64` on AArch64. Non-square or edge blocks: masked loads (or zeroed
+      registers), transpose the zeros too, masked stores. Larger transposes are outer loops
+      over this kernel. CPUs usually have a single shuffle port: do the first stage with
+      broadcast loads, which run on the load ports in parallel. VNNI formatting
+      ([K][N] -> [K/2][N][2] or [K/4][N][4]) and VNNI-to-VNNI-transpose are the same
+      network with 16- or 8-bit elements (`vpunpcklwd`/`vpunpckhwd`, `vpunpcklbw`).
+    rationale: |
+      Element-wise transposes are scalar loads and stores; the network keeps the block in
+      registers. Attention needs K^T (and its VNNI form in bf16) on every call, so this is
+      on the hot path, not setup.
+    pattern_after: |
+      __m128 r0 = _mm_loadu_ps(in + 0*ldi), r1 = _mm_loadu_ps(in + 1*ldi);
+      __m128 r2 = _mm_loadu_ps(in + 2*ldi), r3 = _mm_loadu_ps(in + 3*ldi);
+      __m128 t0 = _mm_unpacklo_ps(r0, r1), t1 = _mm_unpackhi_ps(r0, r1);
+      __m128 t2 = _mm_unpacklo_ps(r2, r3), t3 = _mm_unpackhi_ps(r2, r3);
+      _mm_storeu_ps(out + 0*ldo, _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(t0), _mm_castps_pd(t2))));
+      _mm_storeu_ps(out + 1*ldo, _mm_castpd_ps(_mm_unpackhi_pd(_mm_castps_pd(t0), _mm_castps_pd(t2))));
+      _mm_storeu_ps(out + 2*ldo, _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(t1), _mm_castps_pd(t3))));
+      _mm_storeu_ps(out + 3*ldo, _mm_castpd_ps(_mm_unpackhi_pd(_mm_castps_pd(t1), _mm_castps_pd(t3))));
 
   - id: ukernel_amx_tile_kernel
     name: AMX -- a 2x2 tile kernel with the configuration hoisted per thread
@@ -158,8 +209,10 @@ patterns:
       not a multiple of 16: configure fewer rows / bytes for an edge kernel (a second
       configuration), or pad the packed operand.
     rationale: |
-      A tile configuration costs about as much as several tile multiplies; reconfiguring per
-      call is a large overhead for small tiles. Fixed costs (configure, pack, combine) mean
+      bf16 tile multiplies offer up to 16x the FLOPs per cycle of fp32 AVX-512 FMAs
+      (TPP paper), so everything around them (packing, configuration, epilogue) becomes
+      the cost. A tile configuration costs about as much as several tile multiplies;
+      reconfiguring per call is a large overhead for small tiles. Fixed costs (configure, pack, combine) mean
       AMX pays only above a token/row threshold (amx_threshold_by_work in
       frameworks/native/patterns.yaml).
     pattern_after: |
@@ -187,22 +240,40 @@ patterns:
     stage: device_specific
     applies_to: [cpu, cpp, exp, tanh, sigmoid, gelu, softmax, avx512, avx2, approximation]
     description: |
-      libxsmm's generators (src/generator_common_x86.c) use:
-        - exp (exp_ps_5dts): clamp x to [-87.3365, 88.7228]; n = round(x * log2(e));
-          r = x - n*ln2 (one FNMADD); p = c0 + r*(c1 + r*(c2 + r*(c3 + r*(c4 + r*c5)))) with
-          c = {1.0000001, 1.0, 0.4999887, 0.1666650, 0.0419175, 0.0083691}; 2^n built as
-          ((int)n + 127) << 23 (or `_mm512_scalef_ps(p, n)`); result p * 2^n. A 3-term
-          variant exists for lower accuracy.
-        - tanh: a rational P7/Q8 approximation on a clamped input; sigmoid the same form
-          (or 0.5*tanh(0.5x) + 0.5).
-        - GELU (tanh form and its derivative): a 3-interval minimax polynomial.
+      Three techniques from the TPP paper (section 3.3.2) and libxsmm's generators
+      (src/generator_common_x86.c):
+        - Taylor/minimax polynomial after range reduction, for exp: clamp x to
+          [-87.3365, 88.7228]; e^x = 2^(x*log2 e) = 2^n * 2^f with n integer; the paper's
+          version evaluates 2^f with a degree-3 polynomial (3 FMAs) and applies 2^n with
+          `_mm512_scalef_ps`. libxsmm's more accurate exp_ps_5dts: n = round(x*log2 e),
+          r = x - n*ln2 (one FNMADD), p = c0 + r*(c1 + r*(c2 + r*(c3 + r*(c4 + r*c5)))) with
+          c = {1.0000001, 1.0, 0.4999887, 0.1666650, 0.0419175, 0.0083691}, 2^n built as
+          ((int)n + 127) << 23; result p * 2^n. On NEON there is no scalef: build 2^n
+          with `vcvtmq_s32_f32`, add 127, shift left 23.
+        - Pade rational [7/8] for tanh (two asymptotes defeat a low-degree Taylor
+          polynomial): x2 = x*x; numerator and denominator by Horner FMAs in x2, numerator
+          times x; result = num * `_mm512_rcp14_ps(den)` (no divide); then blend +1 / -1
+          where x is above / below the saturation bounds (two compare masks). Sigmoid via
+          sigmoid(x) = (tanh(x/2) + 1) / 2.
+        - Piecewise minimax for tanh and GELU: 16 intervals, a polynomial with three
+          looked-up coefficients (c0, c1, c2) per interval; the interval index comes from the exponent
+          and top mantissa bits of |x| (`_mm512_range_ps` then an AND); each coefficient
+          is looked up with `_mm512_permutexvar_ps(idx, c_reg)` from one register holding
+          its 16 values; Horner FMAs, then restore the sign with an XOR. NEON: byte
+          table lookups (`vqtbl4q_u8`) over 4 registers per coefficient (12 in all),
+          indices converted from 32-bit to byte addresses; extra moves because NEON FMA
+          destroys an input.
         - 1/x and 1/sqrt(x): `vrcp14ps` / `vrsqrt14ps` (14 bits) plus one Newton step
-          (y = y*(2 - x*y); y = y*(1.5 - 0.5*x*y*y)) for ~fp32 accuracy.
+          (y = y*(2 - x*y); y = y*(1.5 - 0.5*x*y*y)) for ~fp32 accuracy. The reciprocal
+          estimate differs between CPU generations; it moves the last bits, not the
+          saturated regions.
       `LIBXSMM_FAST_MATH_OFF=1` switches all of these to IEEE divide/sqrt and the most
       accurate exp: the same decision a hand kernel makes per op, by its check's tolerance.
     rationale: |
       A libm call per element stops vectorization and dominates softmax, GELU and SiLU
-      epilogues; a 6-FMA polynomial is within a few ulp. Where the gate is exact (bitwise
+      epilogues; a 6-FMA polynomial is within a few ulp.
+      reference: in BERT-large training, fused GELU and dropout with these approximations
+      ran 10-360x faster than the unfused framework operators (TPP paper). Where the gate is exact (bitwise
       against a scalar reference) the approximation is a precision change: check it with a
       sweep first (vector_libm_exactness in frameworks/native/patterns.yaml).
     pattern_after: |

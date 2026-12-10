@@ -43,7 +43,10 @@ patterns:
       every lane computes on valid data, and mask or skip their stores.
     rationale: |
       Every lane has identical control flow, so the loop vectorizes (CPU) or does not diverge
-      (GPU); many tiny identical solves become one wide one.
+      (GPU); many tiny identical solves become one wide one. The seismic code EDGE does this
+      across whole simulations: it fuses as many forward simulations as the SIMD length
+      (16 fp32 on AVX-512, 8 on AVX2, 4 on NEON) so every small matrix multiplication
+      vectorizes over the simulations instead of over 35 basis functions (TPP paper).
     pattern_before: "for (e) { small 4x4 solve over e's data }    // inner loops of length 4"
     pattern_after: "for (b in batches of VL) { for (k) for (l < VL) buf[k][l] = data[b*VL+l][k]; solve on buf with lane loops; scatter back }"
 

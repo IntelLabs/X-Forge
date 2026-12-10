@@ -287,7 +287,7 @@ patterns:
   - id: prefill_gemm_reduction_length
     name: Size the K rounds of a prefill GEMM by the micro-kernel's reduction length
     rule: A batch-reduce call over too few K blocks spends its time loading and storing the output tile; too many rounds re-read C; too few let the panels a thread reuses fall out of its cache.
-    pattern: Choose the number of K rounds so each call reduces a few dozen K blocks, one round when K is short, and more rounds only when the panels a thread reuses would not fit half its per-core cache; keep the same static tile segment per thread in every round so its C tiles stay in its cache.
+    pattern: Choose the number of K rounds so each call reduces a few dozen K blocks, one round when K is short, and more rounds only when the panels a thread reuses would not fit half its per-core cache.
     check: a sweep of the round count at the prefill shapes; the micro-kernel's efficiency at the chosen reduction length measured with data in cache.
   - id: prefill_gemm_k_split_per_domain
     name: Split K across memory domains rather than sharing one GEMM across dies

@@ -20,39 +20,32 @@
 # 128-core Granite Rapids socket, SNC3, AMX bf16), not predictions for this host.
 
 patterns:
-  - id: sfc_gemm_schedule
-    name: The SFC-CA GEMM loop -- one region, K rounds, a static SFC split, no barrier between rounds
+  - id: sfc_gemm_k_layers_in_the_loop
+    name: How the K-split variant extends the SFC loop -- K-layers as extra tasks of the same static loop
     stage: device_specific
     applies_to: [cpu, cpp, gemm, prefill, amx, brgemm, sfc, openmp, schedule]
     description: |
-      Layouts (blocked, VNNI for bf16/int8; weights packed once at load, activations once per
-      call): A (weights) [M/bm][K/bk][bk/V][bm][V] -- each weight row panel contiguous over all
-      of K; B (activations) [N/bn][K/bk][bn][bk]; C [N/bn][M/bm][bn][bm]. Tiles 32 x 32 x 32.
-      The loop (sfc_ca_gemm.cpp, run_gemm):
-        #pragma omp parallel
-        { configure AMX tiles once;
-          for (k0 = 0; k0 < Kb/K_layers; k0 += brcount)           // kbf K rounds
-            #pragma omp for nowait                                 // static: same tasks every round
-            for (t = 0; t < Mb*Nb*K_layers; t++) {
-              (im, in) = sfc_map[t % (Mb*Nb)]; layer = t / (Mb*Nb);
-              C_t = layer ? partial[layer-1] : C;
-              stride-BRGEMM over brcount K blocks, A/B advanced by layer*K/K_layers + k0;
-              beta = 0 in round 0 (or zero C_t first), 1 after; }
-          release tiles; }
+      The base schedule (curve order, same segment per thread in every K round, no barrier,
+      accumulation in place) is space_filling_tile_order; its layouts and loop are in
+      frameworks/native/examples/gemm_sfc_schedule.c. The source adds K-layers without a
+      second loop: the task index runs over Mb*Nb*K_layers, layer = t / (Mb*Nb), layer l > 0
+      accumulates into its own partial copy of C, and A/B are offset by l*K/K_layers. The
+      static `omp for nowait` split then gives whole layers to contiguous thread ranges, so
+      "K split across thread groups" needs no extra code (sfc_ca_gemm.cpp, run_gemm):
+        for (k0 = 0; k0 < Kb/K_layers; k0 += brcount)           // kbf K rounds
+          #pragma omp for nowait
+          for (t = 0; t < Mb*Nb*K_layers; t++) {
+            (im, in) = sfc_map[t % (Mb*Nb)]; layer = t / (Mb*Nb);
+            brgemm(A + panel(im) + layer*K/K_layers + k0, B + ..., layer ? partial[layer-1] : C); }
         if (K_layers > 1) reduce the partial copies into C (sfc_gemm_k_layer_reduction).
-      The SFC map is a generalized Hilbert ("gilbert") order of the Mb x Nb tile grid, built
-      once, stored as uint8/uint16/uint32 pairs depending on Mb, Nb; coarsened by m_step x
-      n_step (the curve runs over cells of m_step x n_step tiles, visited row-major inside).
-      Because the schedule is static and `nowait`, a thread runs the same tasks in every K
-      round: its C tiles stay in its L2 across rounds, and all threads read the same K slice
-      of A and B at the same time. The same schedule drove oneDNN's brgemm ukernel instead of
-      LIBXSMM in one branch: the micro-kernel is interchangeable.
+      In the source's naming A is the weights ([M/bm][K/bk][bk/V][bm][V], each weight row panel
+      contiguous over all of K), B the activations ([N/bn][K/bk][bn][bk]) and C [N/bn][M/bm][bn][bm].
+      The curve map is stored as uint8, uint16 or uint32 pairs depending on Mb and Nb. One
+      branch drove oneDNN's brgemm ukernel with the same schedule: the micro-kernel is
+      interchangeable.
     rationale: |
-      Neighbouring tiles on the curve share A or B panels, so a thread's contiguous segment
-      reads a compact block of panels (a perimeter, not an area), and neighbouring threads'
-      segments overlap in the shared cache.
-      reference: about 1.8x over oneDNN on large GEMMs (paper); 8192^3 bf16 on one GNR socket
-      went from 99.7 TFLOPS (paper build) to 117.2 with the settings in this file.
+      reference: 8192^3 bf16 on one GNR socket went from 99.7 TFLOPS (paper build) to 117.2
+      with the settings in this file.
     prerequisites:
       - Mb, Nb, Kb divide evenly into tiles (the code adjusts kbf and K_layers down until they
         divide; the later branches split K unevenly by at most one block, sfc_gemm_k_layer_reduction).
@@ -189,11 +182,11 @@ patterns:
     stage: device_specific
     applies_to: [cpu, cpp, amx, bf16, prefetch, brgemm, prefill]
     description: |
-      - Tile loads that bypass L1 allocation (`_tile_stream_loadd`, LIBXSMM
-        `LIBXSMM_X86_AMX_GEMM_STREAMING_A/_B`): stream A (weights, used once per pass), keep
-        normal loads for B, which SFC neighbours reuse (+3-4% on GNR vs streaming both). A
-        prototype picked per call: if the next SFC task keeps the same A panel, stream only B;
-        if it keeps the same B panel, stream only A; otherwise both.
+      - Which operand to stream (the `_tile_stream_loadd` choice of ukernel_amx_tile_kernel;
+        LIBXSMM `LIBXSMM_X86_AMX_GEMM_STREAMING_A/_B`): under SFC, stream A (weights) but not
+        B, which SFC neighbours reuse (+3-4% on GNR vs streaming both). A prototype picked per
+        call: if the next SFC task keeps the same A panel, stream only B; if it keeps the same
+        B panel, stream only A; otherwise both.
       - bf16 C with beta = 1: instead of converting the whole old C tile to fp32 scratch and
         tile-loading it before the K loop, start the accumulators with `tilezero`, convert
         the old C a few columns at a time between the unrolled BRGEMM iterations, and add it
@@ -235,15 +228,15 @@ patterns:
       traffic; +276-378 for A/B refills -- compulsory, the per-thread perimeter of the
       communication-avoiding schedule; ~1870 in total (55%). Turbo raised the AMX clock only to
       ~2.1 GHz and gave no TFLOPS: the limit is data supply.
-      Measurement practice from the same study:
+      Measurement practice from the same study, beyond perf_evidence.yaml:
         - report FLOPs/cycle/core and % of peak at the measured core clock (per-thread cycle
           counters), not at the nominal one; compare variants with turbo and deep C-states
           off (noise ~0.2%), and run minutes for the steady-state clock;
         - rotate over enough GEMM "layers" (~5 GB of operands) that weights come from
           memory as in a model's layer sequence, and report the weights' effective bandwidth;
-        - count only the timed loop (perf `--control fifo:...` with -D -1); more than ~4
-          uncore or ~8 core events multiplex and perturb the run; PEBS memory events do not
-          see AMX tile loads (`l1d_pend_miss.*` does);
+        - more than ~4 uncore or ~8 core events did not just scale the counts but slowed the
+          run (690 -> 512 FLOPs/cycle): cross-check the rate without perf; PEBS memory
+          events do not see AMX tile loads (`l1d_pend_miss.*` does);
         - check each variant against a naive GEMM (bf16: relative check-norm < 0.01).
     rationale: |
       Schedules are judged against what the micro-kernel can do with data in L2, not against

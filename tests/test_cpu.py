@@ -1049,6 +1049,11 @@ def test_the_run_templates_speak_of_the_host_on_a_host(tmp_path, monkeypatch):
     assert "--quantization q2:uint8 --quantized-gate dequantized" in patch
     capture = render("frontend-capture.md.j2", **native)
     assert '"unsupported": "model", "what": "m"' in capture and "contract.md" in capture
+    # Its host structure is the engine's from the start: one region per forward, on a team.
+    assert facts["host_team"] is True
+    assert "one parallel region over the whole forward" in " ".join(patch.split())
+    on_gpu = render("frontend-patch.md.j2", **{**native, "device": "xpu", "on_host": False})
+    assert "one parallel region" not in " ".join(on_gpu.split())
     assert cli.framework_kb("../native") == (None, {}) and cli.framework_kb("fw") == (None, {})
     # A relative KNOWLEDGE_DIR (the checkout's .env) is the checkout's, from any directory.
     monkeypatch.setenv("KNOWLEDGE_DIR", "./knowledge_base")
@@ -1059,6 +1064,7 @@ def test_the_run_templates_speak_of_the_host_on_a_host(tmp_path, monkeypatch):
     # A knowledge base with no framework.yaml renders with the defaults.
     bare = {**native, "framework_facts": {}}
     assert "read README.md there first" in render("frontend-patch.md.j2", **bare)
+    assert "one parallel region" not in " ".join(render("frontend-patch.md.j2", **bare).split())
     assert "read README.md there first" in render("frontend-capture.md.j2", **bare)
 
 

@@ -10,11 +10,11 @@ The run, `patch check` and the capture measure an engine only through this contr
   base and branch as they are, the engine brought up to this contract in new commits on top.
 - Otherwise a new git repository under the run's `--kernel-repos`, named for the model
   (`native-<model>`). Its first commit is the skeleton: the runtime from `runtime/` brought
-  into the layout below, the build, and the binding with no model in it. That commit is the
-  patch's base; the model's engine is committed on top of it, on a branch `x-forge/<model>`,
-  so HEAD is the base plus the engine. The skeleton carries a copy of `patterns.yaml` as
-  `docs/patterns.yaml`, and its README points to it: the agents that later optimize the
-  engine's kernels work in this repository and read it there.
+  into the layout below (the host team included), the build, and the binding with no model
+  in it. That commit is the patch's base; the model's engine is committed on top of it, on a
+  branch `x-forge/<model>`, so HEAD is the base plus the engine. The skeleton carries a copy
+  of `patterns.yaml` as `docs/patterns.yaml`, and its README points to it: the agents that
+  later optimize the engine's kernels work in this repository and read it there.
 - Its conventions are this contract's: C++17, formatted consistently, no generated files
   committed, a `README.md` saying how to build and run it.
 - PR.md (beside patch.json) describes the engine: its layout, its kernels per device, what it
@@ -25,7 +25,8 @@ The run, `patch check` and the capture measure an engine only through this contr
 ```
 include/xf.h            the core's header: context, runtime services, model API
 include/xf_kernels.h    the kernel interface: plain C++ types only, no SYCL type in it
-src/                    the core: safetensors, weight binding, hooks, the model (model.cpp)
+src/                    the core: safetensors, weight binding, hooks, the host team
+                        (xf_team), the model (model.cpp)
 src/kernels/cpu/        host kernels, C++ (intrinsics where the profile says)
 src/kernels/sycl/       Intel GPU kernels, SYCL, built only for a GPU device
 python/<package>/       the binding (below)
@@ -46,17 +47,46 @@ CMakeLists.txt          builds libxf.so (out of tree: build.sh gives it its dire
 - Host kernels are `noinline` functions named by op (`xf_cpu_matmul_q4`, ...), so a sampled
   profile attributes time to them. SYCL kernels are named by op too (the kernel name type), so
   the device trace attributes time to them.
-- Plain and correct kernels first: obvious loops, long reductions in double, threads across
-  independent outputs. Making each kernel fast is the run's later work, kernel by kernel.
+- A host kernel is called by every thread of the team and does that thread's share of the op
+  ("Structure"); it opens no parallel region. `xf_kernels.h` says so at its top, for whoever
+  changes a kernel later.
+- Plain and correct kernels first: obvious loops, long reductions in double, each thread its
+  share of independent outputs. Making each kernel fast is the run's later work, kernel by
+  kernel.
 
 ## Structure
 
 What no kernel change can fix later is the core's, and is part of the engine the check
 gates: write it this way from the start.
 
-- One parallel region per forward, phases separated by a spin barrier
-  (`decode_single_region`), or a persistent spinning pool (`spinning_pool`): never a fork and
-  join per op. At one token a step's work is microseconds; a dispatch per op costs as much.
+- On the host a decode step is one parallel region over the whole forward, embedding to
+  logits (`decode_single_region`): every thread of the team (`runtime/xf_team.h`, sized from
+  the resolved thread count) runs the forward from its first op to its last, and a team
+  barrier ends each op. Never a fork and join per op, and no serial stretch between two ops:
+  at one token an op's work is microseconds, and a dispatch per op costs as much. This is how
+  the engine is first written, not an optimization for later.
+- A host kernel is therefore a function every thread of the team calls with the op's
+  arguments: it takes its share from its index in the team, writes only its own part of the
+  output, and returns without a barrier -- the core ends the op. It contains no
+  `#pragma omp parallel`, no `omp for`, no thread pool or team of its own, and never changes
+  a thread count. A kernel with phases (pack, then multiply) separates them with the team's
+  barrier. Work that is one thread's (a scalar, a table) is done by thread 0 of the call, or
+  redundantly by each (`redundant_norm_before_gemv`). An op too small for the team runs on a
+  sub-team while the others wait at the op's barrier. Called from outside a region -- the
+  kernel check, a test -- the same symbol runs itself on the engine's team and returns when
+  the op is complete (`XF_TEAM_ENTRY`); it is the same code either way.
+- The profile, timeline and dump hooks run inside that region: after an op's barrier one
+  thread reports it while the others wait at a second barrier ("Hooks").
+- Prefill may run the same way, or with a region per op where an op's work is large next to
+  a fork: its kernels are still the team's, entered from outside a region. The GPU path is not
+  concerned: a SYCL kernel is submitted by the core's one thread, and the team is not built
+  into it.
+- A waiting thread spins on PAUSE; the engine does not park it, bind it or choose where it
+  runs. One that has waited longer than a step takes also yields its time slice at every look,
+  so a team with fewer cores than threads (a test, a shared machine) still advances; with a
+  core per thread the yield returns at once. A timed pause (`XF_WAIT_TPAUSE`) wakes every
+  waiter later and pays only where waiting cores hold the working ones' clock down: a setting
+  to measure for a region, not a default.
 - Ops that read the same input in one pass over a virtual concatenation of their weights
   (`virtual_concat_projections`), activations in the epilogue of the op before
   (`gemm_epilogue_activation`), norms recomputed per thread rather than shared through a
@@ -99,7 +129,8 @@ timing it; the PyTorch op is also the reference the agent optimizing that kernel
   activations' dtype; weights are the dtype the engine stores them in.
 - patch.json `"kernel_check": "<package>.kernel_check"`: `python -m <module> --kernel <kernel>
   --dims '<json>' --dtype <dtype> --rtol R --atol A` builds those inputs, runs the kernel of
-  this build (through the library, its own thread team, on its own) and the reference, prints
+  this build (through the library, on its own: called outside a region, a host kernel runs
+  itself on the engine's team) and the reference, prints
   the largest absolute and relative difference, and exits 0 when the kernel is within the
   tolerance everywhere, 1 otherwise. `--help` exits 0.
 - The module is also imported, under a name of its own, by X-Forge's interpreter (torch,
@@ -149,8 +180,10 @@ Everywhere else the check holds it to fp32 accuracy.
 ## Threads and placement
 
 The engine takes the thread count it is given (the binding's `threads`, else the OpenMP
-default) and never binds threads or memory: the job's launcher placed the process, and the
-engine runs where it was put.
+default), resolves it once, and sizes its team, the team's barriers and every per-thread
+buffer from the resolved count (`team_sized_from_resolved_threads`). It never binds threads
+or memory: the job's launcher placed the process, and the engine runs where it was put. The
+team's region is the OpenMP runtime's, so the launcher's settings for that runtime hold.
 
 ## Binding
 
@@ -191,8 +224,13 @@ package.
 
 ## Hooks
 
-The core calls `xf_hook_step` after every step of the forward pass, from one thread between
-two barriers when the step runs inside a parallel region.
+The core calls `xf_hook_step` after every step of the forward pass. On the host the step
+runs inside the forward's region: after the step's barrier thread 0 reports it -- the time,
+the timeline line, the dump -- while the others wait at a second barrier, so the output it
+reads is whole and nothing overwrites it meanwhile. A step's `end_ns` is taken there, after
+the team has arrived, and the next step's `start_ns` after the report, so the report is
+charged to no step. The steps the hooks name are the ops between two barriers: one that
+fuses several ops is one step, named for what it computes.
 
 - `XF_DUMP=dir`: the outputs of the first forward call (`XF_DUMP_CALLS=n` for more) as raw
   fp32, plus `dir/index.jsonl`, one line per step: `call` (the forward's index), `block`,
@@ -212,7 +250,7 @@ two barriers when the step runs inside a parallel region.
 - `XF_PROFILE=file`: one JSON line per (block.step, T) with summed time, for the engine's own
   quick look.
 
-With none of them set a step pays no hook cost and no synchronization.
+With none of them set a step pays no hook cost and no synchronization beyond its one barrier.
 
 ## Switches
 

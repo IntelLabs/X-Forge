@@ -738,6 +738,12 @@ worth more to the next one than a run that finished and said nothing.
 {%- else %}
 - **The kernel keeps the repository's interface.** Its signature, its name and how the
   model calls it stay as they are: the model is what runs it.
+- **The kernel keeps the repository's threading.** Where the model's threads each call the
+  kernel for their share of the op inside one parallel region (the repository's kernel
+  header says so), a trial stays that: it opens no parallel region, worksharing loop or
+  thread pool of its own, takes its share from the team's thread index and count, and
+  synchronizes only through the team's barrier. How the share is split, and how many of the
+  team's threads take one, is the trial's to change.
 {%- endif %}
 - **The call is done when it returns.** It is timed until then; no work left running on
   threads of its own after it returns.

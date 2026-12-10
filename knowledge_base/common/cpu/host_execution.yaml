@@ -209,3 +209,145 @@ patterns:
       implies; check it with local versus remote DRAM events (perf_evidence.yaml).
     prerequisites:
       - The placement spans more than one NUMA node; on one node this changes nothing.
+
+  - id: bind_rows_to_nodes_before_loading
+    name: Bind a buffer's parts to their nodes before it is written
+    stage: memory_access
+    applies_to: [cpu, numa, dual_socket, bandwidth, weights]
+    description: |
+      First touch places a page on the node of the thread that writes it, and for weights
+      that is whichever thread read or converted the tensor at load. `mbind` with
+      `MPOL_BIND` on a range of a fresh anonymous mapping, before any write, places its
+      pages on the named node whoever writes them later. A matrix that a team across two
+      sockets reads can thus be mapped once, the first half of its rows bound to one node and
+      the rest to the other, at the rows' own byte boundary rounded to a page, and then
+      loaded by any threads. The kernel that reads it gives each socket's threads the rows
+      on their node, which needs the threads bound in an order the kernel knows (the first
+      half of the team on the first socket: `OMP_PROC_BIND=close` and `OMP_PLACES=cores`
+      over a CPU list ordered by node). Copies made later of the same data (another
+      layout, a lower precision) are bound the same way.
+    rationale: |
+      A launcher's memory policy applies to every allocation alike: `--membind` puts all of
+      it on one node and `--interleave` makes half of every thread's pages remote; neither
+      says "half of each matrix". A boundary rounded to the tensor, or to a huge page,
+      leaves the threads at the middle of the team reading the other node's rows or one
+      node holding more than its half. `/proc/<pid>/numa_maps` lists each mapping's pages
+      per node (`N0=`, `N1=`) and its policy.
+    pattern_before: "Load the weights on one thread or a loader's pool and rely on first touch, or interleave all memory."
+    pattern_after: |
+      Map, bind each part of the rows to its node, then load; split the rows in the kernel
+      at the same boundary; check numa_maps and the remote-DRAM events (perf_evidence.yaml).
+    prerequisites:
+      - The placement spans more than one NUMA node and its `memory_nodes` allow each; on one node this changes nothing.
+      - The threads are bound by the launcher; with an unbound team a fixed split makes about half of the reads remote.
+
+  - id: numa_balancing_hinting_faults
+    name: Automatic NUMA balancing faults a placed buffer's pages on purpose
+    stage: analysis
+    applies_to: [cpu, numa, dual_socket, threads, bandwidth]
+    description: |
+      With `kernel.numa_balancing` on (`/proc/sys/kernel/numa_balancing`), the kernel
+      periodically unmaps ranges of a task's memory so that the next access faults and
+      tells it which CPU uses the page (a hinting fault), and it may migrate the page. A
+      bound team that streams its whole data set on every call takes those faults on every
+      call, and pages placed on purpose can be moved. The scan skips memory under an
+      explicit policy: a range bound with `mbind`, and every mapping of a thread that has
+      set a policy of its own. `set_mempolicy(MPOL_LOCAL)` called by each thread of the
+      team keeps first touch as the placement rule and takes the thread out of the scan.
+    rationale: |
+      The cost shows as minor page faults in steady state, when nothing is allocated:
+      `perf stat -e page-faults,minor-faults` over a window of calls, and the system's
+      `numa_pte_updates`, `numa_hint_faults` and `numa_pages_migrated` in `/proc/vmstat`
+      before and after it. It is a property of the host's configuration, so the same
+      binary behaves differently on a host with balancing off.
+    pattern_before: "A bound team over deliberately placed data, with periodic page faults in steady state taken for noise."
+    pattern_after: |
+      Each thread of the team sets the explicit local policy once, before the data is
+      touched, and the data's own ranges are bound where their node is known; the vmstat
+      counters stay flat over a window of calls.
+    prerequisites:
+      - The host has more than one NUMA node and balancing is on; otherwise there is nothing to remove.
+      - The threads are bound, so that local means the same node on every call.
+
+  - id: huge_pages_for_streamed_buffers
+    name: Back large streamed buffers with huge pages
+    stage: memory_access
+    applies_to: [cpu, tlb, bandwidth, weights, decode]
+    description: |
+      A thread that streams a buffer of gigabytes crosses a 4 KB page every 4 KB, and a
+      kernel that reads many rows at once (a tile of rows a full row apart) has one page
+      per row in use at a time. Align such a mapping to 2 MB and call
+      `madvise(MADV_HUGEPAGE)` on it before it is written; transparent huge pages must be
+      in `madvise` or `always` mode (`/sys/kernel/mm/transparent_hugepage/enabled`). A
+      range bound to two nodes is split at the boundary and gets huge pages on either side.
+    rationale: |
+      Page walks compete with the data for the same memory accesses, and a hardware
+      prefetcher does not run across a 4 KB boundary. `AnonHugePages` of the mapping in
+      `/proc/<pid>/smaps` says whether the pages were given; `dTLB-load-misses` (or
+      `dtlb_load_misses.walk_completed`) over a window of calls says what was saved.
+    pattern_before: "Weights in memory from malloc or a file mapping, in 4 KB pages."
+    pattern_after: "An anonymous mapping aligned to 2 MB, advised for huge pages, then bound (when split) and written."
+    prerequisites:
+      - The buffer is much larger than the second-level TLB reaches with 4 KB pages.
+      - The host has free huge pages to give when the buffer is written; check smaps, do not assume.
+
+  - id: waiting_cores_spend_the_power_budget
+    name: A spinning core spends the package's power budget
+    stage: device_specific
+    applies_to: [cpu, threads, openmp, power, frequency, spin]
+    description: |
+      With every core of a package active on wide-vector or matrix-unit code, the clock is
+      set by the package's power limit, shared by all its cores. A thread spinning on
+      `PAUSE` at a barrier stays in the active state and draws from that budget. CPUs with
+      WAITPKG (`waitpkg` in the flags; `-mwaitpkg` or the host target) have `TPAUSE`, which
+      idles the core in a light state until a time-stamp-counter deadline
+      (`_tpause(ctrl, deadline)`: ctrl bit 0 set asks for the lighter, faster-waking C0.1,
+      clear for C0.2), and `UMWAIT`, which also wakes on a store to an address armed with
+      `UMONITOR`. The system bounds both: `/sys/devices/system/cpu/umwait_control/max_time`
+      caps a wait and `enable_c02` allows the deeper state. A sleep in the system (a
+      futex) saves more and costs a scheduler wake-up, far longer than a small step.
+    rationale: |
+      Whether the waiters' power moves the workers' clock depends on what limits it: under
+      a package power limit it does, under the cores' own frequency ceiling or a thermal
+      limit it may not. Read package energy and the effective frequency over a
+      steady-state window both ways (sustained_load_lowers_the_clock in perf_evidence.yaml).
+    pattern_before: "Every waiter spins on PAUSE through every wait."
+    pattern_after: |
+      A waiter with no useful work (nothing to prefetch) waits in short TPAUSE intervals
+      and looks at its condition between them, in the regions where threads wait often;
+      kept where the end-to-end time drops.
+    prerequisites:
+      - The flags list `waitpkg`; without it the code falls back to PAUSE.
+      - The threads that wait are a real share of the team (uneven steps, sub-teams); a team that is always busy has nothing to idle.
+
+  - id: packed_weights_unpack_rate_bound
+    name: Packed weights have an unpack-rate bound beside the bandwidth bound
+    stage: analysis
+    applies_to: [cpu, quantization, bandwidth, roofline, decode, simd]
+    description: |
+      A kernel over weights of a few bits each does a fixed amount of work per weight
+      before it can multiply: load, shift and mask the codes, look up or scale them,
+      widen. That rate, in weights per second per core, does not depend on how few bytes
+      the weights take. A step over W weights on T threads therefore has two lower bounds,
+      packed bytes over the placement's bandwidth and W over T times the per-core unpack
+      rate, and the fewer the bits and the more the memory channels per core, the sooner
+      the second is the larger. A float matrix of the same shape is the other way round:
+      its bytes are many and its per-weight work is one multiply-add.
+      Measure the unpack rate where memory cannot interfere: one matrix small enough for
+      the thread's cache, the kernel repeated on it, weights per second per thread, at the
+      team size the step uses (so the clock is the step's).
+    rationale: |
+      Reading a low-bit step against the bandwidth bound alone shows a large gap and
+      suggests memory work (prefetch, placement, streaming) that cannot close it; the
+      memory-controller reads per call (perf_evidence.yaml) confirm the bytes are few
+      while the time is not. It also sets the expectation: going from 16 bits to about 2
+      divides the bytes by several, and the step time by far less once the unpack bound
+      is reached. What helps then is less work per weight (a table per block instead of
+      arithmetic per weight, integer products on wider units, every row of a batch served
+      by one unpack), not fewer bytes.
+    pattern_before: "A 2-bit decode step compared with bytes / bandwidth_gbs, and the gap attributed to memory."
+    pattern_after: |
+      State both bounds for each step, bytes over bandwidth and weights over the measured
+      unpack rate, name the larger as the bound, and report the step's time against it.
+    prerequisites:
+      - The packed weights exceed the caches the threads can keep them in; smaller ones are not read from memory at all (packed_weights_that_fit_in_cache).

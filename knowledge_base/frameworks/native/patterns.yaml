@@ -6,9 +6,9 @@ patterns:
     check: the checks pass unchanged; the bound weights take half the memory.
   - id: packed_formats_as_bytes
     name: Decode quantized formats in the kernel
-    rule: Quantized checkpoints (MXFP4 blocks + scales, 2-bit codes) are read as raw bytes.
-    pattern: Bind the U8 tensors as stored; the kernel decodes nibbles and scales inline.
-    check: the kernel's output matches the reference's dequantized matmul.
+    rule: Quantized checkpoints (MXFP4 blocks + scales, 2-bit codes) are read as raw bytes. The packed bytes are the only copy of a quantized matrix in memory; a dequantized or widened copy made at load reads several times the bytes on every call.
+    pattern: Bind the U8 tensors as stored; the kernel decodes nibbles and scales inline. A matrix is rows of whole blocks (K a multiple of the block's weights, a fixed byte count per row), so a row range is a byte range and the kernel takes the bytes, N and K. The config names the scheme and the tensors it covers; the tensors it leaves as stored (embeddings and a tied head, norms, scalars) keep their float kernels. Every path, one row, a few rows or many tokens, expands the codes in registers or into a cache-resident scratch for the block it is working on, in the layout that path needs, so no second layout of the weights is kept either.
+    check: the kernel's output matches the reference's dequantized matmul (the reference decodes the same bytes and multiplies in double); resident memory after load is the packed bytes plus the tensors left as stored.
   - id: stacked_experts
     name: One contiguous buffer per expert matrix
     rule: Experts stored one tensor each make one call per expert.
@@ -17,7 +17,7 @@ patterns:
   - id: full_thread_team
     name: Every parallel region uses the whole team
     rule: A smaller team or a serial region between full-team kernels idles threads, and the next kernel pays to wake them.
-    pattern: '"#pragma omp parallel ... num_threads(ctx->nthreads)"; split the work so that every thread gets some.'
+    pattern: 'The region the core opens for a forward is the whole team, "#pragma omp parallel num_threads(ctx->nthreads)", and every kernel splits its op so that every thread gets some; a kernel called inside that region opens none of its own (decode_single_region). A step too narrow for the team gives its rows to part of it inside the same region (sub_team_for_narrow_steps); that is a work split, not a smaller team, and no thread sleeps.'
     check: decode time per token does not rise when the kernel is swapped in.
   - id: decode_gemv
     name: Decode linear is a GEMV over streamed weights
@@ -32,7 +32,7 @@ patterns:
   - id: decode_prefill_dispatch
     name: Separate decode and prefill paths
     rule: M=1 is bound by memory and M>8 by compute; one kernel does not serve both.
-    pattern: if (M <= 8) gemv(...); else gemm(...);
+    pattern: if (M <= 8) gemv(...); else gemm(...); With tile units there are three shapes, one row (the weights read in place), up to a tile's rows of a batched decode step (the weights read once for all rows, from a tile-layout copy; batch_weights_in_tile_layout), and many tokens (a GEMM over packed activations).
     check: the profile improves at both T=1 and T=prompt.
   - id: recurrent_state
     name: Per-layer state lives in the arena
@@ -46,9 +46,9 @@ patterns:
     check: profile before and after, and the checks after.
   - id: decode_single_region
     name: One parallel region per decode step
-    rule: At one token each kernel's work is small next to the cost of entering a parallel region, so a region per op spends a large share of the step forking and joining.
-    pattern: Open one region for the whole forward and separate phases with a spin barrier over per-thread flags on their own cache lines (dissemination, monotonically increasing epochs). With hooks on, thread 0 reports between two barriers.
-    check: decode time per token drops, and the incremental-decode check and the step dump still hold with hooks on.
+    rule: At one token each kernel's work is small next to the cost of entering a parallel region, so a region per op spends a large share of the step forking and joining. No kernel change removes that, so it is the structure the engine is first written with (contract.md, "Structure") and every later change to a kernel keeps, not a step taken once the profile asks.
+    pattern: One region for the whole forward, its phases separated by a spin barrier over per-thread flags on their own cache lines (dissemination, monotonically increasing epochs), or over grouped arrival counters (barrier_two_level_arrivals). Every thread calls every kernel, and a kernel takes its share from the thread's id and the team size, kept thread-local on entering the region; inside the region it opens no region, worksharing loop or pool of its own. Called outside one, the same symbol runs itself on the engine's team and returns when the op is complete, so a unit test calls the same kernel. A barrier goes only where the next step reads what other threads wrote. With hooks on, thread 0 reports between two barriers.
+    check: the profile of a decode step shows no fork, join or wake-up of the threading runtime between two ops, and the incremental-decode check and the step dump hold with hooks on.
   - id: team_sized_from_resolved_threads
     name: Size per-thread state from the resolved thread count
     rule: A thread count of 0 means "take it from the environment"; a buffer or barrier sized from the raw argument is empty and is overrun silently.
@@ -57,8 +57,8 @@ patterns:
   - id: redundant_norm_before_gemv
     name: Recompute a vector norm per thread instead of sharing it
     rule: A normalized vector written by one thread and read by all costs a barrier and a broadcast; recomputing it costs one pass over a vector that is already in cache.
-    pattern: Inside the decode region every thread normalizes x into its own buffer and then runs its rows of the following GEMV.
-    check: one barrier fewer per norm; layer outputs unchanged.
+    pattern: Inside the decode region every thread normalizes x into its own buffer and then runs its rows of the following GEMV. A residual add in front of the norm is done the same way, as the projection's prologue; every thread adds it and keeps the new residual stream in a buffer of its own for the next prologue, so the stream is never written once and read by the whole team. The sum of squares of the new stream is taken in the pass that writes it, in the lanes and order of the norm on its own, and the thread's first weight rows are prefetched under these passes.
+    check: one barrier fewer per norm and per residual; layer outputs unchanged, bit for bit against the norm and residual as steps of their own.
   - id: normalize_while_packing
     name: Normalize activations while packing them for the next GEMM
     rule: A norm before a projection writes a normalized copy that the GEMM's pack step reads straight back; at many tokens that is a full extra pass over the activations.
@@ -156,9 +156,9 @@ patterns:
     check: per-task busy time logged by tokens-per-expert is flat; the expert step's wall time approaches total busy time / threads.
   - id: spinning_pool
     name: A spinning worker pool instead of a fork per op
-    rule: Many small ops per step pay the parallel-region entry each time; sleeping workers pay a wake-up on top.
-    pattern: Persistent workers, as many as the threads given and left where the job's placement puts them (never bound by the engine), spinning on a generation counter for a bounded time before a futex wait; one done flag per worker on its own cache line; static or atomic-counter task distribution.
-    check: decode time per token drops and does not rise with the number of ops per layer.
+    rule: Many small ops per step pay the parallel-region entry each time; sleeping workers pay a wake-up on top. A pool removes both but still hands every op to its workers and waits for them, with one thread alone between two ops; one region per step removes that too and is the structure to write (decode_single_region).
+    pattern: For an engine that dispatches each op and is not yet one region per step, never beside that region or inside a kernel its threads call. Persistent workers, as many as the threads given and left where the job's placement puts them (never bound by the engine), spinning on a generation counter for a bounded time before a futex wait; one done flag per worker on its own cache line; static or atomic-counter task distribution.
+    check: decode time per token drops and does not rise with the number of ops per layer; what is left per op is what one region per step removes.
   - id: parallel_activation_quantize
     name: Parallelize the activation quantize, even at one token
     rule: At one token a serial quantize of a wide input is a fixed cost on every linear and shows up once the GEMVs are near the bandwidth floor.
@@ -182,7 +182,7 @@ patterns:
   - id: speedup_must_move_end_to_end
     name: A kernel speedup counts only if the end-to-end time moves
     rule: A microbenchmark win can vanish in the model (different cache state, frequency, neighbouring steps), and a change can slow the next step. A trial is timed on its own; the run's --prove times the whole engine with every kernel's winner in it, and is where this shows.
-    pattern: After every kernel change re-run the checks and the full profile, compare total prefill and decode time over at least two runs, and keep the change only if both gates pass and the total improved.
+    pattern: After every kernel change re-run the checks and the full profile, compare total prefill and decode time over at least two runs, and keep the change only if both gates pass and the total improved. A fusion that removes a step boundary (fuse_every_legal_boundary) is kept when both gates pass and the total is not worse beyond the run-to-run spread, since one boundary's saving can be smaller than the spread.
     check: the profile's totals, not the kernel's own step, are the decision.
   - id: bandwidth_floor_first
     name: Measure the bandwidth floor before optimizing decode
@@ -224,3 +224,153 @@ patterns:
     rule: An engine with its dimensions compiled in can only be checked on the full checkpoint, where a defect costs a long run to find and the layer kinds are hard to isolate.
     pattern: Parse the config at load (hidden size, layers, heads, key/value heads, head dim, intermediate size, vocabulary, eps, rope theta, tying) and refuse the options the engine does not implement (rope scaling, sliding windows, another activation); size every buffer from the parsed values.
     check: a small random model of the same architecture, saved by the reference, runs on the same build and matches the reference before the real checkpoint is tried.
+  - id: bf16_compute_rounds_where_the_model_rounds
+    name: A bf16 engine rounds where the model's bf16 arithmetic rounds
+    rule: Declared bf16 compute holds activations, product inputs and the key/value cache in bf16; a fused kernel that keeps its intermediates in fp32 drifts from the model, one that rounds more often than the model loses accuracy.
+    pattern: Accumulate products and reductions in fp32 (or double); round a kernel's outputs and each value the model materializes in bf16 inside a fused op (a norm's output before the product it feeds, gate and up before their product); references run the model's own ops on bf16 tensors.
+    check: the kernel checks pass at a bf16 rounding's tolerance against references in bfloat16, and the whole engine is no further from float32 than the model's own bf16 run.
+  - id: barrier_two_level_arrivals
+    name: Count barrier arrivals per group of threads and release on one epoch
+    rule: A forward has several barriers per layer; with one arrival counter the whole team writes one cache line at each of them, and the line's transfers between cores are the barrier's cost.
+    pattern: Threads in groups of consecutive ids count their arrivals on the group's own cache line; a group's last arrival counts on a top line; the last of those advances an epoch on a line of its own and returns, and every other thread spins reading only the epoch it saw on arrival. The thread that completes a counter resets it, so one barrier serves every step with no reinitialization. An arrival then contends with its group or with the groups' last threads, never with the whole team.
+    check: a region of barriers alone at the engine's team size costs a small share of a decode step; barriers per step times that cost is the step's synchronization floor.
+  - id: barrier_wait_prefetches_ahead
+    name: A thread waiting at a barrier prefetches the weights it reads next
+    rule: The threads of a step do not finish together, and at one token every step ahead is bound by reading weights that are still in memory; a thread that only spins wastes its share of the memory channels.
+    pattern: Before a barrier each thread fills a queue with its own slices of the next few calls' weights, from the same split functions the kernels use, so a slice is what this thread will read; the queue is capped at a byte budget of the order of the thread's second-level cache. The wait loop prefetches a few lines of the queue into the second level between two looks at the epoch. A rebuilt queue keeps the progress of the slices it already held, and the key and value rows of a coming attention call go to its front.
+    check: time per token drops with outputs unchanged (a prefetch changes no value) and memory-controller reads per step stay the same (bytes move earlier, none are added). Sweep the depth in calls and the byte cap end to end; a queue larger than the cache holds evicts its own head and shows as no gain.
+  - id: warm_next_input_while_waiting
+    name: A waiting thread keeps asking for the lines the next step reads
+    rule: A step's small output (one hidden-size row) is written by part of the team and read by every thread when the next step starts; all those first reads are transfers from other cores, paid together when the barrier opens.
+    pattern: Tell the wait loop which lines the next step reads; at a fixed interval of the time stamp counter it prefetches them again, so that most are in the waiter's cache when the barrier opens. Used for a step of one sequence, where the row is small, and cleared after the barrier.
+    check: end-to-end time with it on and off at several intervals; asking for lines that are still being written takes them from their writers (avoid_rewriting_widely_shared_lines), so the interval is a measured choice, not a default.
+  - id: light_wait_state_in_the_region
+    name: Wait in a light idle state where the package's power limit sets the clock
+    rule: A thread spinning on PAUSE draws about what a working one does; when the package's power limit sets the frequency, the waiters slow the threads still at work.
+    pattern: Where the CPU has WAITPKG, a waiter with nothing left to prefetch calls TPAUSE for the light state with a deadline a short time-stamp-counter interval ahead, then looks at the epoch again; elsewhere PAUSE. Switched on per region (the decode step of one sequence, whose sub-teams and uneven steps leave threads waiting), off when the region ends. The deadline bounds the wake-up latency.
+    check: package power and the working threads' frequency over a steady-state window with it on and off (common/cpu sustained_load_lowers_the_clock, waiting_cores_spend_the_power_budget); keep it only where time per token drops.
+  - id: sub_team_for_narrow_steps
+    name: Run a narrow step on a sub-team inside the region
+    rule: A projection of few rows, or an attention over few keys, split over the whole team gives a thread less than one piece of work, while every thread still fetches the input and meets at the barrier.
+    pattern: The first n threads of each socket's half take the rows and meet at a barrier of their own, addressed by their index in the sub-team. The other threads do only what every thread must (their own copy of the residual stream), go straight to the next full-team barrier and prefetch their queue there. Attention sizes its pieces at a minimum number of keys, so a short window occupies only the threads it needs and only those meet between the pieces and the merge. The idle queue is told of the sub-team, so a thread outside it does not prefetch rows it will not read.
+    check: the narrow step's time drops and the step after it does not rise, n swept end to end; outputs unchanged.
+  - id: adaptive_row_shares
+    name: Move each thread's share of the rows by its wait at the barrier
+    rule: Threads given equal rows of a bandwidth-bound projection do not finish together (cores differ in clock, in what shares their memory channels and in what else runs on them), and the step ends with the slowest.
+    pattern: Time every thread's wait at the barriers after the large projections (time stamp counter, one slot per thread on its own cache line). Once per step, outside the region, move each thread's weight by a small gain times the deviation of its wait from its socket's mean, relative to the projections' time; clamp, renormalize per socket, and turn the running sums into row boundaries. A thread that keeps arriving late gets fewer rows. Apply the weights only to calls with many rows per thread, and let everything that splits those rows (the kernel, the idle prefetch, the head) read the same boundaries.
+    check: the spread of the per-thread waits narrows over the first steps and time per token drops; outputs are bitwise the same under any split, a row's sum not depending on the thread that computes it.
+  - id: exact_row_shares_partial_tiles
+    name: Split rows to the row, not to the tile
+    rule: Shares rounded to the tile's 16 rows differ between threads by a whole tile; with few tiles per thread, the threads holding the extra one set the step's time.
+    pattern: Thread t of a socket's T takes rows [N t / T, N (t + 1) / T) of the socket's rows (segments of a virtual concatenation one after another) in pieces of up to 16. This is the one-row path, where weight rows are the row-major tile operand, so a last piece of fewer rows is a partial tile (fewer rows of that operand and of the result), with the tile configuration reloaded only when the row count changes and a masked store of its outputs. In the tile-layout copy of a batched step (batch_weights_in_tile_layout) weight rows are the columns of the other operand, in groups of 16, so shares there are whole groups, and the result's rows stay the batch (cpp/cpu amx_operand_as_it_lies).
+    check: rows per thread differ by at most one; the threads' busy times in the step are flat.
+  - id: barrier_before_tile_flags
+    name: Measure the dry wait before replacing a decode barrier with per-chunk flags
+    rule: At one token every output of a projection reads the whole input row, and a norm prologue needs the row's whole sum of squares; with rows owned statically, the slowest thread's share of the next step still starts when its share of this one ends. Ready flags per input chunk in place of a barrier only let the early threads start sooner, and while the idle queue lasts their wait already streams the next weights (barrier_wait_prefetches_ahead), so they win only the wait left after the queue runs out and the barrier's release latency.
+    pattern: First record, per barrier, the spread of arrivals and each thread's wait after its idle queue ran out (the dry wait), and bound the gain by replaying the recorded times with every consumer starting at its own arrival and blocking on the input chunks not yet written. Only where the bound is worth the work, gate the steps with no norm prologue. The consumer walks its K steps in the kernel's fixed order (same bits), spins on one flag per group of producer threads, written once per step with release and tagged with the step, and waits for all its inputs before its first store, so no buffer is reused early. A flag per thread, polled by many waiters, moves more lines than the early start saves. Reaching the spread itself needs idle threads to take a late thread's row pieces, which is exact because rows are independent.
+    check: tokens and the top logit's bits are identical with the flags on and off; A/B in one binary behind a switch, runs interleaved, kept only where time per token drops beyond the run-to-run spread.
+  - id: steal_row_pieces_within_a_step
+    name: Let a finished thread take a late thread's row pieces before the barrier
+    rule: With rows owned statically, a step ends when the slowest thread finishes its share, whatever the others do; adaptive shares (adaptive_row_shares) remove only the part of the lateness that repeats from step to step, not the step's own variation.
+    pattern: Cut each thread's owned rows into its pieces (a tile's rows, or a K part) and have the owner claim each one with an atomic add on a counter on its own cache line; a thread with no pieces left takes pieces from the thread on its own memory node with the most left, never across nodes. The barrier stays; stealing only brings the last arrival earlier. Rows are independent, so the result does not depend on the thread that computes a piece. Whether a finished thread steals before or after prefetching its idle queue (barrier_wait_prefetches_ahead) is a measured choice, and the row shares' feedback counts stolen pieces or stops while stealing is on.
+    check: the arrival spread per barrier (barrier_before_tile_flags) narrows; tokens and outputs bitwise unchanged; behind a switch, A/B end to end at one and several sequences, kept only where time per token drops beyond the run-to-run spread.
+  - id: fuse_every_legal_boundary
+    name: Fuse every boundary between steps that is not a dense dependency
+    rule: Each boundary between two steps of a forward costs a barrier and a pass of its output through memory or other cores' caches. Only a boundary where the consumer needs the whole output of other threads (a projection reading a row that other threads wrote) needs the team to wait; every other boundary is legal to fuse, at every batch size and in prefill as in decode.
+    pattern: Go through the step list and fuse every boundary that is not a dense dependency. Elementwise ops, residual adds, activations, quantization and norms become the prologue or epilogue of the projection next to them, each thread recomputing a norm's sum over a row it can read whole (redundant_norm_before_gemv), and with several sequences the same per row rather than as steps of their own run a thread per row. Projections reading one input become one (virtual_concat_projections). Rotary embedding, per-head norms and the cache write go inside attention (rope_and_cache_write_inside_attention), and the head's argmax inside the head. Where a consumer reads only part of an output (an attention head reads its own heads' rows), let the threads that wrote that part go on, waiting at most within that group. A fused step keeps the arithmetic of the steps it replaces, rounding where the model rounds (bf16_compute_rounds_where_the_model_rounds). What remains are the dense dependencies, which keep their barrier (barrier_before_tile_flags).
+    check: list the boundaries left in the forward and name for each the dense dependency that keeps it; outputs bitwise equal to the unfused steps (or within the rounding the model's own run has), and the end-to-end gate of speedup_must_move_end_to_end.
+  - id: socket_split_weights
+    name: Split every matrix's rows between the sockets, in memory and in the kernel
+    rule: Across two sockets a decode step reaches both sockets' bandwidth only when every thread reads rows on its own node; first touch by whichever thread loaded a tensor does not give that.
+    pattern: Off by default, and then the engine binds nothing (the contract's threads and placement). The split is the launcher's placement, which the launcher asks for with an explicit switch because no launcher setting can express it (a memory policy applies to every allocation alike), and only when it has put the first half of the team on the first socket; the engine still never binds a thread and places only its own buffers, on the nodes the launcher allowed. With the switch on, each matrix is one mapping whose rows [0, N/2) are bound to the first node and the rest to the second, at the rows' own byte boundary, before the weights are written (common/cpu bind_rows_to_nodes_before_loading); the decode kernels give the first half of the team the first half of every matrix's rows. Every later copy of a weight (tile layout, int8) is placed the same way, and each sequence's key/value cache on the node whose threads attend to it. Without the switch, or for a matrix whose tile groups do not halve, the team is one group.
+    check: numa_maps shows each weight half per node and remote DRAM loads during decode are near zero (perf_evidence.yaml); the bandwidth-bound steps at two sockets approach half their one-socket time. With the switch on and the threads unbound the step is slower, which is the reason it is a switch.
+  - id: cache_reserved_touched_on_write
+    name: Reserve the whole context's cache and back its pages as positions are written
+    rule: A key/value cache allocated and zeroed for the full context costs its memory and its first touch for every sequence slot whatever the prompt's length, and is placed by the thread that zeroed it.
+    pattern: Map each cache's address space anonymous and unreserved; a page is backed when a position is first written. Slots added for batched decode are reserved the same way and bound to a node before use. Reset sets the length and keeps the mapping.
+    check: resident memory grows with the positions held, not with context length times slots; load time does not depend on the context length.
+  - id: rope_and_cache_write_inside_attention
+    name: Norm, rotate and store the new key inside decode attention
+    rule: At one token the per-head norms, the rotary embedding and the cache write are tiny, yet as steps of their own each costs a barrier and moves its rows between cores.
+    pattern: Every attention piece norms and rotates its own copy of the query heads it scores. The piece whose key range holds a sequence's newest position norms and rotates that key head and norms the value head in place, writes both into this step's cache rows, and only then reads them; no other piece reads that position, so nothing waits for the write.
+    check: the q/k norm, rotary and cache-write steps are gone from the decode timeline; the cache rows equal those of the separate ops bit for bit, and incremental decoding still gives the tokens a full recompute gives.
+  - id: split_k_for_short_matrices
+    name: Split K as well when a matrix has too few rows for the team
+    rule: A projection onto a narrow output has fewer 16-row groups than the team has threads; split by rows alone, part of the team idles while the rest read whole rows.
+    pattern: The units are (16-row group, K part), with the number of K parts the power of two that spreads the units most evenly over a socket's threads. A part stores its partial sums; the part that finishes a group last (an atomic count per group) adds the parts in part order and runs the epilogue. The one-row path uses the same K parts in the same order, so both paths give the same bits. An activation fused over two matrices needs both whole sums and takes no K split.
+    check: the narrow projections' time falls as the team grows; outputs are bitwise equal between the one-row and the several-row path at one team size (the K parts follow the team size, so compare bits at the same one).
+  - id: batched_decode_reads_weights_once
+    name: A batched decode step reads each weight once for all sequences
+    rule: Stepping sequences one at a time reads every weight once per sequence, and the weights are the bytes of a step; B sequences stepped together cost little more than one until the arithmetic or the caches' bytes take over.
+    pattern: Each sequence has a slot (its own key/value cache and length); a step takes one token of each, and every projection runs once over the B rows, up to a tile's 16 rows per call, a thread reading its weight rows once for all of them. Residuals and norms become steps of their own, a thread per row. Prefill stays per sequence, each on its slot.
+    check: time per step grows far more slowly than B and memory-controller reads per step stay near the weights' bytes; each sequence's tokens equal its tokens decoded alone (one_arithmetic_across_batch_paths).
+  - id: batch_weights_in_tile_layout
+    name: A tile-layout copy of the weights for more than one row, made on demand
+    rule: At one row the weight rows are a tile operand as they lie; with several rows of x the weights must be the transposed, pair-interleaved operand, and transposing per call costs more than the product.
+    pattern: Keep the checkpoint-order weights for the one-row path and make the tile-layout copy (cpp/cpu amx_operand_as_it_lies) the first time more than one slot is asked for, in parallel, placed as the originals are. It doubles the memory of the projections, so a process that decodes one sequence never makes it, and the README states the cost.
+    check: resident memory with one slot is the weights'; with more it grows once by the projections' bytes, and no pack shows on the per-step path.
+  - id: one_arithmetic_across_batch_paths
+    name: A sequence's tokens must not depend on the batch it is decoded in
+    rule: The one-sequence path fuses residual and norm into a projection's prologue; a batched path that computes them with another kernel (another order of summing the squares, another rounding point) gives the same sequence other bits, and a greedy token can flip.
+    pattern: Build the batched residual and norm steps from the prologue's own row function, and give the one-row and several-row projections the same products, order and K parts. Where a faster kernel with another order serves larger batches, name the batch size it starts at and treat it as a precision change the tokens gate decides.
+    check: the same prompt decoded alone and inside batches of several sizes gives identical tokens; a kernel test compares the batched step's rows with the prologue's bit for bit.
+  - id: batched_decode_attention
+    name: Batched decode attention over one index space of every sequence's keys
+    rule: At a large batch the key and value rows a step reads (sequences x visible positions x kv heads) outgrow the weights and become the step's bound; an attention call per sequence pays a barrier each and splits few keys over a whole team.
+    pattern: Lay the visible key rows of every (sequence, kv head) segment end to end in one index space and split it evenly over the team. A thread runs an online softmax over each segment piece in its range for all query heads of that kv head, each key and value row loaded once for the group, and leaves (max, sum, unnormalized output) per piece. With few segments, prefetch a piece's rows before it starts, meet at one barrier and split the merge over the team by (segment, head, column block); with many, no barrier, and the piece that finishes a segment last (an atomic count) merges it.
+    check: a batched step's bytes are the weights once plus every sequence's visible key/value rows; compare the attention step's time with the second term over the bandwidth before tuning it. Outputs match the per-sequence attention within the merge's tolerance.
+  - id: engine_side_argmax
+    name: Take the greedy token inside the engine
+    rule: Handing the logits to the caller for its arg max copies and scans a vocabulary-sized row on one thread between every two steps, a cost per token no kernel removes.
+    pattern: Each thread keeps the first largest logit of its own slice as it writes it (value and index on a cache line of its own). After the region the slices are reduced in ascending thread order with a strict comparison, which gives the first largest index, as the reference's arg max does. The engine exposes the last step's token; the logits stay readable in place for a caller that wants them.
+    check: the token equals the arg max over the returned logits on every step, planted ties included; the time between two steps in the per-step series drops.
+  - id: greedy_head_screen
+    name: Screen the head with an int8 copy for a greedy step and recompute only the candidates
+    rule: The output head is the largest matrix read per token and a greedy step needs only its arg max; an approximate logit with a proven error bound rules out nearly every row without reading its full-precision weights.
+    pattern: "At load: an int8 copy of the head with a scale per row, q_n = round(w_n / s_n), and per row the 2-norms dw_n = |w_n - s_n q_n| and w8_n = |s_n q_n|, rounded up. Per step: x quantized the same way (q, s, dx, |x|); the integer products q_n . q are exact, a_n = s_n s (q_n . q), and by Cauchy-Schwarz |w_n . x - a_n| <= dw_n |x| + w8_n dx. Each thread keeps the best lower bound over its rows and lists the rows whose upper bound reaches it; after one barrier the team's best lower bound filters the lists again, and only those rows are computed from the full-precision weights, with the products, their order and the K parts of the full head kernel."
+    check: a unit test against the full head on random weights and on the checkpoint's own head gives the same first largest index for every row of x, the maximal logits bit for bit, and every other logit below the maximum; the count of exact logits per row says how much of the head was read.
+  - id: head_screen_bound_covers_the_kernel
+    name: The screen bounds the kernel's logit, not the real dot product
+    rule: The full head returns an fp32 accumulation rounded to the output dtype; a bound on the real number alone lets a row pass or fail by the kernel's own rounding, and the bound is itself computed in floats.
+    pattern: Add to the error an upper bound of the fp32 accumulation's error (relative to |w_n| |x|) and widen both ends by the output rounding (relative to the sum). Round every stored norm up, and give the bound's own evaluation a slack factor and an absolute floor. A row is dropped only when its widened upper bound is below the threshold.
+    check: near ties one output-dtype step apart and rows of x with no clear maximum, planted in the unit test, keep the arg max and the maximal logits bit-identical.
+  - id: head_screen_ties_and_stop_rows
+    name: The screen's threshold allows for ties after the cap and for rows the caller masks
+    rule: A soft cap rounded to the output dtype maps different logits to one value, and the arg max takes the first index among equals, so a row below the best lower bound before the cap can still win after it. A caller may also remove rows (end of sequence, end of turn) before its arg max, which makes another row the maximum.
+    pattern: The threshold is the largest t whose capped value is below the capped lower bound, found by bisection on the kernel's own cap function, less a margin; where there is none (the cap's flat end) every row is a candidate. The rows a caller may mask are always computed exactly and take no part in the lower bound, so the arg max is right with or without them.
+    check: unit tests with logits driven into the cap's flat end, with exact ties (the lower index wins), and with the two best rows listed as stop rows, comparing the arg max with those rows removed as well.
+  - id: screened_logits_are_not_the_logits
+    name: Say which logits a screened head returns exactly
+    rule: After a screen only the candidates' logits are the full head's; the others are approximations that stay below the maximum. Greedy tokens are bit-identical; sampling, top-k beyond the candidates, log-probabilities and a step dump of the logits are not served by it.
+    pattern: Use the screen on the greedy decode step only. Prefill's last position, any caller that reads the distribution, and the step dump take the full head. The head's interface comment and the README say which logits are exact.
+    check: the tokens gate passes with the screen on, and the logits' step dump is taken through the full head.
+  - id: decode_time_per_step_series
+    name: Keep the time of every decode step, not only the mean
+    rule: A mean over a short generation mixes the first steps (cold caches, pages first touched, a clock the package's power limit has not yet lowered) with the steady state, and hides a drift or periodic spikes.
+    pattern: Record a timestamp per step in the benchmark and look at the series before believing the mean; report the time over the flat part beside it, and generate long enough that the flat part is most of the run.
+    check: the first and second half of the series agree; later steps that are slower with no more work are the clock, read with package power over that window (common/cpu sustained_load_lowers_the_clock).
+  - id: lowbit_wide_tensors_carry_the_step
+    name: With low-bit projections the tensors left wide carry the decode step
+    rule: Quantizing the projections shrinks their bytes several times, and the step speeds up by much less, because what the scheme left as stored (the output head, usually tied to the embedding and the largest matrix read per token) and the key/value rows are read at their old size, and the packed projections are now bound by unpacking, not by memory (common/cpu packed_weights_unpack_rate_bound).
+    pattern: Recount the bytes one step reads per op after quantizing, with the packed sizes, and re-profile; the bandwidth work (prefetch, row shares, placement) moves to the ops that still stream wide data, and the projections are tuned as arithmetic. For a greedy step the head need not be read whole (greedy_head_screen); the cache can be read from a narrower copy (narrow_cache_copy_for_decode).
+    check: per op, time against bytes over bandwidth and against the unpack rate; the op with the largest share of the step is named before any kernel is changed, and the speedup expected from the quantization is stated from the bytes that actually shrank.
+  - id: lowbit_batched_decode_on_tiles
+    name: A batched decode step over low-bit weights runs on integer tiles
+    rule: Packed weights are a small share of a step's bytes, so rows of x stepped together cost arithmetic, not memory; a float GEMV that decodes each weight and multiplies it into every row saturates after a few rows, and two calls of half the rows unpack every weight twice.
+    pattern: Above a measured row count, one call takes up to a tile's rows of x. The team quantizes x once (per row and block, with the per-sub-block sums the minimums need), each thread takes units of (16 weight rows, a range of blocks), expands the codes of a block into the tile operand in registers (cpp/cpu packed_codes_expand_into_tile_operands) and runs the integer tile products, with the scales and minimum terms in an fp32 epilogue per block. The packed rows are streamed once and prefetched ahead (cpp/cpu paced_prefetch_of_the_next_block); a matrix with few row groups splits K as well (split_k_for_short_matrices). Below the threshold the GEMV path stays. No tile-layout copy of the weights is made, unlike float weights (batch_weights_in_tile_layout), since the expansion writes the layout directly.
+    check: time per step against rows per call, swept; the threshold is where the tile path first wins end to end. The tile path's activations are not the one-row path's, so a sequence's tokens are compared alone and in a batch (one_arithmetic_across_batch_paths) and a difference is a precision change the tokens gate decides, or the activations are carried at the accuracy the one-row path has (cpp/cpu int8_two_limb_activations).
+  - id: narrow_cache_copy_for_decode
+    name: Decode attention reads a narrower copy of the cache, brought up to date per step
+    rule: With fp32 activations the key/value cache is fp32, and at a batch of sequences its visible rows are the largest read of a decode step; attention scores do not need the cache's last bits.
+    pattern: Behind a switch, keep a bf16 copy of each sequence's key and value rows beside the fp32 cache. Each slot records how many rows of the copy are current; at the start of a step the team rounds the rows written since (the prompt's after a prefill, one per step afterwards), and a slot whose length moved back is rounded again from its start. Decode attention reads the copy and widens in registers, accumulating in fp32; prefill and any path held to fp32 read the original.
+    check: the attention step's bytes halve and its time follows; it is a precision change, judged by the tokens gate and a teacher-forced comparison (teacher_forced_check_for_precision_changes), and the step dump is taken with the switch off.
+  - id: activation_precision_rungs
+    name: Know what each activation precision keeps before dropping a pass
+    rule: Against exact integer weight factors the activations set the product's accuracy, in rungs. Two parts (bf16 high and remainder, or two int8 limbs) keep about 16 bits; one bf16 pass keeps 8 bits of every value; one int8 limb with a max-abs scale per block keeps at most 7 bits of the block's largest value, so the small values beside a large one keep few or none. Dropping the second part halves only the products, and a low-bit step also unpacks the weights, packs x, and runs the minimum terms and a per-block epilogue, none of which shrink.
+    pattern: Start from the two-part form. Before dropping a part, read the products' share of the step from the profile; that share halved is the most the change can give. Try the rungs in order (two parts, one bf16 pass, one int8 limb) behind a switch, each with its teacher-forced comparison beside its time, and keep the lowest rung the tokens gate passes and whose gain is outside the run-to-run spread (lowbit_int8_activations).
+    check: each rung's end-to-end time and its top-1 agreement and log-probability difference against the two-part form (teacher_forced_check_for_precision_changes); a rung that moves the tokens for a gain inside the noise is not kept.
+  - id: teacher_forced_check_for_precision_changes
+    name: Judge a precision change on teacher-forced steps, an exact change on bits
+    rule: Free-running greedy tokens overstate a small numeric difference, since one flip at a near tie makes every later token of that sequence differ, so "sequences identical" and "first divergence" do not rank two lossy variants. A change that keeps the arithmetic (a prefetch, an epilogue overlapped with the next products, a scalar computed once for the team) has no tolerance at all.
+    pattern: Exact changes are compared bit for bit, logits of a prefill and of decode steps against the build before the change; any difference is a defect. For a precision change, feed the reference path's tokens to both paths (teacher forcing) and record per position the log-probability each gives the reference token and whether it is that path's top-1; report mean negative log-likelihood, top-1 agreement, and the mean and tail of the log-probability difference. Run it for the one-sequence and the batched path, since they may use different kernels.
+    check: an exact change shows zero differing bits; a precision change is reported with its agreement and log-probability figures beside the tokens gate's verdict, and the positions where top-1 differs are near ties of the reference (a flip at a wide margin is a defect, not rounding).

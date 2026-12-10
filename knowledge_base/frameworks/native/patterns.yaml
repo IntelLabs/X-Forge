@@ -227,8 +227,8 @@ patterns:
   - id: batch_invariant_reductions
     name: Fix every reduction's order so threads, ranks and token count do not change the bits
     rule: An output that changes in its last bits with the thread count, the rank count or the number of tokens in a call cannot be compared byte for byte, and batched verification of draft tokens then no longer reproduces plain decoding.
-    pattern: One thread owns each output row (no split of K across threads or ranks); a fixed accumulator assignment and a fixed final tree within a row; per-token accumulators in multi-token kernels; norm statistics as fixed-size chunk sums combined in chunk order; exact integer block sums before float scaling; build without contraction or fast-math where outputs are compared bitwise.
-    check: dumped logits are byte-identical across thread counts, rank counts and batch sizes (cmp).
+    pattern: One thread owns each output row (no split of K across threads or ranks); a fixed accumulator assignment and a fixed final tree within a row; per-token accumulators in multi-token kernels; norm statistics as fixed-size chunk sums combined in chunk order; exact integer block sums before float scaling; build without contraction or fast-math where outputs are compared bitwise. Across token counts this holds only between kernels with the same arithmetic (activation quantization, block sums, combine order); a path that switches arithmetic at some token count, such as a bf16 prefill GEMM after int8-activation decode kernels, is checked against a tolerance instead.
+    check: dumped logits are byte-identical across thread counts, rank counts and the token counts that share one arithmetic (cmp).
   - id: matmul_by_token_count
     name: Choose the linear kernel by the call's token count
     rule: Memory bounds one token, weight decoding bounds a few, and matrix units pay only once their fixed costs are amortized; one kernel is not near its bound in all of them.
@@ -237,7 +237,7 @@ patterns:
   - id: exact_speculative_verify
     name: Verify draft tokens as one batch and roll recurrent state back by replay
     rule: A verify pass reads the weights once for all drafted tokens, but a rejected suffix must leave no trace in any cache or state.
-    pattern: Run the pending token plus the drafts as one batch through batch-invariant kernels; accept the longest prefix whose argmax matches the drafts. Reset positional caches to the accepted length; for recurrent state, snapshot before the pass, record each layer's per-token recurrence inputs, and on partial acceptance restore the snapshot and replay only the accepted tokens with the same arithmetic. Draft only when the drafter is confident, since every partial acceptance pays a replay.
+    pattern: Run the pending token plus the drafts as one batch through batch-invariant kernels whose arithmetic matches the decode kernels' (keep the batch below any token count that switches arithmetic); accept the longest prefix whose argmax matches the drafts. Reset positional caches to the accepted length; for recurrent state, snapshot before the pass, record each layer's per-token recurrence inputs, and on partial acceptance restore the snapshot and replay the pending token plus the accepted drafts (the first accepted + 1 positions of the batch) with the same arithmetic. Draft only when the drafter is confident, since every partial acceptance pays a replay.
     check: the generated tokens are byte-identical with and without speculation; tokens per second at the measured acceptance rate.
   - id: decode_attention_fixed_chunks
     name: Split decode attention over heads and fixed position chunks

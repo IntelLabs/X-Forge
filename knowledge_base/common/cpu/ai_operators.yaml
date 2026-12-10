@@ -262,9 +262,14 @@ patterns:
         - Parallelize over N first, then K blocks, then output rows; shuffle the order of
           filter accesses per thread when C, K > 512 so threads do not all read the same
           weights at once.
-      Backward data is a forward convolution with the weights transposed (C <-> K) and
-      flipped (R, S reversed), stride 1; strided 1x1 backward is a 1x1 forward on the
-      strided output positions. Weight update: each thread reduces over its share of
+      Backward data for a stride-1 convolution is a forward convolution with the weights
+      transposed (C <-> K) and flipped (R, S reversed), padding R-1-pad. With stride u > 1
+      the output gradient must first be dilated (u-1 zeros between positions) before that
+      convolution -- or, without the wasted zeros, run one smaller convolution per stride
+      phase (the input positions with the same index mod u see a fixed subset of taps).
+      Strided 1x1 backward: the input gradient is W^T * dO at the strided input positions
+      and zero at all others (write the zeros, or have the consumer skip them). Weight
+      update: each thread reduces over its share of
       (n, pixels) into a private weight copy, then a parallel reduction over the copies
       (chosen when weights are small against the activations), or threads split the
       weight tiles and loop over all of N (when weights are large).

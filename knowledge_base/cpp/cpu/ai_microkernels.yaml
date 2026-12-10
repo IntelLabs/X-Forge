@@ -142,11 +142,14 @@ patterns:
       (`_mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16)`). On a VNNI pair (one 32-bit
       lane holding k and k+1), get both without unpacking: even = `slli_epi32(v, 16)`,
       odd = `and_si(v, 0xFFFF0000)`; FMA the odd half with the broadcast of A[k+1] and the
-      even half with A[k] into the same accumulators. The TPP paper's AVX-512F sequence
-      (Fig. 4) does the odd half on the load: `_mm512_maskz_loadu_epi16(0xAAAAAAAA, p)`
-      zeroes the low 16 bits of every lane, so the load itself yields fp32 values; the
-      broadcast pair gets `_mm512_maskz_mov_epi16(0xAAAAAAAA, _mm512_set1_epi32(pair))`;
-      then an unmasked load plus `slli_epi32(.., 16)` gives the even half. Two rounds of
+      even half with A[k] into the same accumulators (AVX-512F or AVX2: a 32-bit load and an
+      AND / a shift). The TPP paper's sequence (Fig. 4) does the odd half on the load:
+      `_mm512_maskz_loadu_epi16(0xAAAAAAAA, p)` zeroes the low 16 bits of every lane, so the
+      load itself yields fp32 values; the broadcast pair gets
+      `_mm512_maskz_mov_epi16(0xAAAAAAAA, _mm512_set1_epi32(pair))`; then an unmasked load
+      plus `slli_epi32(.., 16)` gives the even half. Masked 16-bit loads and moves need
+      AVX-512BW: guard that variant with `__AVX512BW__` and keep the AND form for
+      AVX-512F-only parts. Two rounds of
       plain fp32 FMAs on the same accumulators reproduce `vdpbf16ps` bit-accurately at
       close to fp32 peak with half the operand bytes; libxsmm emulates AMX bf16 the same
       way for accuracy studies on machines without it. fp32 -> bf16 with round to nearest
@@ -259,7 +262,10 @@ patterns:
           looked-up coefficients (c0, c1, c2) per interval; the interval index comes from the exponent
           and top mantissa bits of |x| (`_mm512_range_ps` then an AND); each coefficient
           is looked up with `_mm512_permutexvar_ps(idx, c_reg)` from one register holding
-          its 16 values; Horner FMAs, then restore the sign with an XOR. NEON: byte
+          its 16 values; Horner FMAs. Reconstruct negative inputs per function: tanh is
+          odd, so XOR the sign of x back in; GELU is not (GELU(-5) ~ 0, not -5): use
+          GELU(-|x|) = GELU(|x|) - |x| (from GELU(x) = x*Phi(x)), or give negative inputs
+          their own intervals. NEON: byte
           table lookups (`vqtbl4q_u8`) over 4 registers per coefficient (12 in all),
           indices converted from 32-bit to byte addresses; extra moves because NEON FMA
           destroys an input.
@@ -377,9 +383,12 @@ patterns:
       T[256 scales][16 codes] (16 KB) at startup. At load, interleave each 128-code block
       so element 16*s + l sits in nibble s of 32-bit lane l. Inner loop per 128 codes: one
       64-byte load, then 8 times `_mm512_srli_epi32(w, 4*s)` and
-      `_mm512_permutexvar_ps(idx, T[scale])` -- vpermps reads only the low 4 index bits, so
-      no mask is needed -- and an FMA with the matching 16 activations into one of 4
-      accumulators. Prefetch the packed codes about 512 bytes ahead and the scales a few
+      `_mm512_permutexvar_ps(idx, T[scale_of_block])` -- vpermps reads only the low 4 index
+      bits, so no mask is needed -- and an FMA with the matching 16 activations into one of
+      4 accumulators. The 128 codes are four 32-code blocks with independent scales: step s
+      covers elements 16s..16s+15, so it takes the table of block s/2
+      (`T[scales[(i + 16*s) / 32]]` in kimi-k3-in-c's mxfp4_rows). Prefetch the packed codes
+      about 512 bytes ahead and the scales a few
       rows ahead. A bf16 variant duplicates each table entry (T16[256][32]) so `vpermw`
       can ignore the next nibble's bit and feed `vdpbf16ps`. GGUF MXFP4 blocks (low nibble
       = j, high = j+16) are only reordered, never re-quantized. Nibble order is a
@@ -418,10 +427,16 @@ patterns:
       vpdpbusd multiplies unsigned by signed bytes. When weights decode to unsigned
       magnitudes plus a sign mask, move the sign to the activation instead of the weight:
       `xs = _mm512_mask_sub_epi8(x, neg, zero, x)`, `dp = _mm512_dpbusd_epi32(zero, mag, xs)`.
+      This needs activations in the symmetric range [-127, 127] (scale = amax / 127): byte
+      negation wraps -128 to -128. For full-range int8 activations use the offset form of
+      ukernel_vnni_low_precision_dots instead.
       When each 16- or 32-weight sub-block has a small integer scale and |dp| fits int16,
       apply it in integers in the same step: `iacc = _mm512_dpwssd_epi32(iacc, dp,
-      scale_lanes)` (the high 16 bits of dp are zero), with the scale broadcast to the
-      right lanes by `_mm512_permutexvar_epi32`. One fp32 FMA per super-block then applies
+      scale_lanes)`. vpdpwssd multiplies both signed 16-bit halves of each lane, and a
+      negative dp has 0xFFFF in its high half, so scale_lanes must hold the scale in the low
+      16 bits and zero in the high 16 bits of every lane (an int32 scale below 32768, as
+      `_mm512_permutexvar_epi32` broadcasts it to the right lanes, satisfies that; a
+      16-bit broadcast of the scale does not). One fp32 FMA per super-block then applies
       d_weight * d_activation. Activations are quantized per 256 (or per the weight's
       block) with round-to-nearest-even (`vcvtps2dq`, matching lrintf).
     rationale: |

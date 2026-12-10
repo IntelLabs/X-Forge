@@ -54,9 +54,14 @@ patterns:
       - Build with `-ffp-contract=off` and without `-ffast-math` when outputs are compared
         byte for byte.
     rationale: |
-      Then logits are byte-identical at any thread count, tensor-parallel size and batch
-      size: a dumped-logits `cmp` is a regression test, and batched verification of
-      draft tokens gives exactly the tokens plain decoding would (llm_exact_speculative_decoding).
+      Then logits are byte-identical at any thread count and tensor-parallel size, and
+      across token counts as long as every count takes kernels with the same arithmetic
+      (same activation quantization, same integer block sums, same combine order): a
+      dumped-logits `cmp` is a regression test, and batched verification of draft tokens
+      gives exactly the tokens plain decoding would (llm_exact_speculative_decoding). A
+      token count that switches to a different arithmetic -- e.g. a bf16 AMX prefill GEMM
+      after int8-activation decode kernels -- is not bit-identical: keep verification
+      batches below that threshold, and check such paths against a tolerance instead.
       reference: identical logits at 1, 3, 16 and 32 ranks.
 
   - id: llm_team_sync_costs
@@ -67,10 +72,14 @@ patterns:
       Concrete forms of decode_single_region / spinning_pool (frameworks/native/patterns.yaml):
         - Open the parallel region only when not already in one (a macro that runs the body
           directly inside a team), so one layer is one region and the same code runs serially.
-        - Dissemination barrier: in round r, thread i writes its epoch into the flag of
-          thread (i + 2^r) mod n and spins on its own; flags padded to 64 bytes; epochs only
-          grow, compared wrap-safely ((int)(flag - e) < 0), so a stale flag never releases a
-          later barrier. Use it only for the full team; fall back to `omp barrier` otherwise.
+        - Dissemination barrier: one flag per (thread, round), each on its own 64-byte line
+          (a flag shared by all rounds lets the epoch received in round 0 also satisfy
+          round 1 before that round's partner arrives). In round r, thread i stores its
+          epoch with release semantics into flag[(i + 2^r) mod n][r] and spins with acquire
+          loads on flag[i][r]; epochs only grow and are compared wrap-safely
+          ((int)(flag - e) < 0), so a stale flag never releases a later barrier. Every
+          thread of the full team must call it equally often; use it only for the full
+          team and fall back to `omp barrier` otherwise (kimi-k3-in-c's k3_team_barrier).
         - A thread that produced rows [r0, r1) consumes the same rows next (activation,
           residual add, short convolution, decay) with no barrier.
         - Norms in three parts: partial sums of squares fused into the producer, one
@@ -162,14 +171,16 @@ patterns:
         historical continuation agrees.
       - Verify: run the pending token plus the drafts as one T = N + 1 batch; accept the
         longest prefix where argmax(row i) == draft[i], emit it plus the target's next
-        token. With batch-invariant kernels (llm_batch_invariant_reductions) the output is
-        byte-identical to plain decoding.
+        token. With batch-invariant kernels whose arithmetic matches decode's
+        (llm_batch_invariant_reductions) the output is byte-identical to plain decoding.
       - Roll back: positional KV rows past the accepted length are simply overwritten later
         (reset the length). Recurrent state (linear attention, SSM, short convolutions)
         cannot be truncated: snapshot it before the verify pass, record each layer's
         per-token recurrence inputs during it, and on partial acceptance restore the
-        snapshot and replay only the accepted tokens' state updates with the same
-        arithmetic (parallel over layers x heads); re-forwarding them is the fallback.
+        snapshot and replay the first a + 1 positions of the verify batch -- the pending
+        token and the a accepted drafts -- with the same arithmetic (parallel over layers x
+        heads); replaying only the drafts leaves the state one token short, and with a = 0
+        the pending token alone must still be replayed. Re-forwarding them is the fallback.
       - Behind a one-token API (a server that asks for one token at a time): draft and
         verify inside the one-token request, return the first row, cache the verified
         logits, and answer the next request from the cache when it asks for exactly the

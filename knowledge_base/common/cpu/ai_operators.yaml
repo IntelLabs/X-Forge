@@ -205,7 +205,8 @@ patterns:
     prerequisites:
       - The micro-kernel is near peak on operands in cache; this changes only operand traffic.
       - The cpp version with code is space_filling_tile_order (cpp/cpu/cpp_patterns.yaml)
-        and knowledge_base/frameworks/native/examples/gemm_sfc_schedule.c.
+        and knowledge_base/frameworks/native/examples/gemm_sfc_schedule.c; the tuning detail
+        for prefill-sized GEMMs is cpp/cpu/prefill_gemm_sfc.yaml.
 
   - id: ai_ops_loop_nest_search
     name: Treat the loop nest around the micro-kernel as a search space, not a hand choice

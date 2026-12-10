@@ -372,7 +372,9 @@ the methodology applied to HPC loop kernels, one code skeleton per kernel shape.
 operators on a CPU, `common/cpu/ai_operators.yaml` holds the layouts, BRGEMM decomposition and
 fusion (FC/MLP, convolution, RNN, attention, normalizations, embeddings, low-bit rooflines),
 `cpp/cpu/ai_microkernels.yaml` the micro-kernels (register tiles, VNNI, AMX, vector
-transcendentals, low-bit weight decoding) and `cpp/cpu/llm_inference_recipes.yaml` the LLM
+transcendentals, low-bit weight decoding), `cpp/cpu/prefill_gemm_sfc.yaml` prefill-sized GEMMs
+(the space-filling-curve schedule, K splitting, NUMA placement, AMX details) and
+`cpp/cpu/llm_inference_recipes.yaml` the LLM
 engine recipes (kernels by token count, MoE, exact speculative decoding, tensor parallelism).
 
 The file format is in [DSL.md](DSL.md#step-7-knowledge-base).

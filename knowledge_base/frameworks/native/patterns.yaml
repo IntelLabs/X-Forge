@@ -284,3 +284,18 @@ patterns:
     rule: Phase timers that include waiting on peers blame compute for skew and transport; a payload change that wins in isolation can do nothing when collectives are latency-bound.
     pattern: Subtract accumulated communication time from each phase; optionally barrier before each collective to split rank skew from transfer; benchmark the engine's own collective shapes in isolation; compare end-to-end medians over repeated runs.
     check: the phase profile's communication, skew and compute add up to the step time.
+  - id: prefill_gemm_reduction_length
+    name: Size the K rounds of a prefill GEMM by the micro-kernel's reduction length
+    rule: A batch-reduce call over too few K blocks spends its time loading and storing the output tile; too many rounds re-read C; too few let the panels a thread reuses fall out of its cache.
+    pattern: Choose the number of K rounds so each call reduces a few dozen K blocks, one round when K is short, and more rounds only when the panels a thread reuses would not fit half its per-core cache; keep the same static tile segment per thread in every round so its C tiles stay in its cache.
+    check: a sweep of the round count at the prefill shapes; the micro-kernel's efficiency at the chosen reduction length measured with data in cache.
+  - id: prefill_gemm_k_split_per_domain
+    name: Split K across memory domains rather than sharing one GEMM across dies
+    rule: One GEMM whose operands are read by cores on several dies pays for remote cache forwards on most panel loads.
+    pattern: Give each memory domain one slice of K (its own copy of the output), bind that slice's weights, activations and output copy to the domain's memory, and reduce the copies at the end with each thread summing its own tiles, its own copy first; split K unevenly by at most one block when it does not divide.
+    check: GEMM time with and without the per-domain split under the same thread placement; the reduction's share of the total stays small.
+  - id: prefill_gemm_c_working_set
+    name: Keep the output's live working set in the last-level cache
+    rule: When the output tiles of all threads exceed the last-level cache and K runs in several rounds, every tile goes back to memory between rounds.
+    pattern: Run all K rounds on one group of consecutive tiles at a time (about a quarter of the cache's worth), with a barrier between groups; only when the output would not fit otherwise.
+    check: memory traffic per GEMM drops to about the operands' size; no change, or a small loss, at shapes whose output fits.

@@ -40,7 +40,9 @@ The same rules with their code, sources and measured references: `cpp/cpu/ai_mic
 (register tiles, BRGEMM, VNNI, AMX tile kernels, vector exp/tanh, and the in-register decoding
 of int2, ternary, MXFP4 and codebook formats), `cpp/cpu/llm_inference_recipes.yaml` (kernels by
 token count, MoE spans, split-K decode attention, exact speculative decoding, tensor
-parallelism with one-sided sequence-tagged gathers) and `common/cpu/ai_operators.yaml`
+parallelism with one-sided sequence-tagged gathers), `cpp/cpu/prefill_gemm_sfc.yaml` (prefill
+GEMMs: the SFC schedule's K split, kbf/K_layers choice, SNC placement, C groups, AMX details)
+and `common/cpu/ai_operators.yaml`
 (layouts, BRGEMM decomposition and fusion of AI operators).
 
 Implementations of low-bit formats worth reading before writing one: llama.cpp's CPU kernels

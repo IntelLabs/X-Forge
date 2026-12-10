@@ -303,11 +303,11 @@ class ProfileResult:
         if comparison:
             parts.append("")
             parts.append(f"Parent resource comparison: {comparison['status']}")
-            for field, change in comparison.get("fields", {}).items():
+            for name, change in comparison.get("fields", {}).items():
                 if change["parent"] == change["current"]:
                     continue
                 delta = f" (delta {change['delta']:+d})" if "delta" in change else ""
-                parts.append(f"  {field}: {change['parent']} -> {change['current']}{delta}")
+                parts.append(f"  {name}: {change['parent']} -> {change['current']}{delta}")
 
         if self.recommendations:
             parts.append("")

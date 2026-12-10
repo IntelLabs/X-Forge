@@ -1156,10 +1156,11 @@ def optimize(
     if on_gpu and "--no-unitrace" not in rest and shutil.which(unitrace) is None:
         raise SystemExit(f"optimize: profiling needs unitrace ({unitrace!r} not found); "
                          "set UNITRACE_BIN, or pass -- --no-unitrace")  # fmt: skip
-    if on_gpu and "--no-unitrace" not in rest:
+    if (opts.device or "").split(":")[0] == "xpu" and "--no-unitrace" not in rest:
         from x_forge.core.profiler import counter_access_denied
 
-        # Said before the sessions start, not found out from their first failed profile.
+        # Said before the sessions start, not found out from their first failed profile. Only
+        # for an Intel GPU: another GPU's counters are not the Intel driver's setting.
         why = counter_access_denied()
         if why:
             print(f"optimize: {why}: every trial's profile will fail and has no counters "

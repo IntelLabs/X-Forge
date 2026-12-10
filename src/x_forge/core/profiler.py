@@ -21,6 +21,41 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+# Kernel settings (sysctls) that decide who may read the GPU's hardware counters. While one is
+# set to 1, the default, only root or a program with CAP_PERFMON may. One per Intel GPU
+# driver; xe's is checked first.
+PARANOID_SYSCTLS = (
+    Path("/proc/sys/dev/xe/observation_paranoid"),
+    Path("/proc/sys/dev/i915/perf_stream_paranoid"),
+)
+
+
+def counter_access_denied() -> str | None:
+    """Why this user may not read hardware counters, or None when nothing forbids it.
+
+    A metric group in ``unitrace --metric-list`` is one the device supports, not one this
+    user may read: while the driver's paranoid sysctl is 1, its default, only root or a
+    program with CAP_PERFMON opens a counter stream, and unitrace then records the kernels
+    without counters, without saying so. The first sysctl present is the loaded driver's.
+    The setting is only read, never changed: allowing counters is an administrator's decision.
+    """
+    if os.geteuid() == 0:
+        return None
+    for path in PARANOID_SYSCTLS:
+        try:
+            value = path.read_text().strip()
+        except OSError:
+            continue
+        if value == "0":
+            return None
+        name = "dev." + ".".join(path.parts[-2:])
+        return (
+            f"{path} is {value}, so only root or a program with CAP_PERFMON reads hardware "
+            f"counters; an administrator allows them with `sysctl {name}=0` (until reboot)"
+        )
+    return None
+
+
 _OVERHEAD_KERNEL_PATTERNS = [
     re.compile(r"VectorizedElementwiseKernel"),
     re.compile(r"UnrolledElementwiseKernel"),
@@ -1150,7 +1185,12 @@ class UnitraceXPUProfiler:
             if discovery is not None:
                 (artifacts / "metric-list.json").write_text(json.dumps(discovery, indent=2))
                 listing = discovery["stdout"] + discovery["stderr"]
-            if discovery is not None and (
+            denied = counter_access_denied()
+            if denied:
+                result = ProfileResult(
+                    error=f"{self.metric_group} not collected: {denied}.", source="Unitrace"
+                )
+            elif discovery is not None and (
                 discovery["returncode"] or not re.search(rf"\b{self.metric_group}\b", listing)
             ):
                 result = ProfileResult(

@@ -79,6 +79,14 @@ Asking unitrace for a group the device lacks makes it exit before it runs the pr
 `capture run` asks `unitrace --metric-list` first and goes without counters when
 `ComputeBasic` is absent.
 
+A metric group being listed means the device supports it, not that every user may read it.
+While the driver's paranoid sysctl is 1, its default (`dev.xe.observation_paranoid`, or
+`dev.i915.perf_stream_paranoid` on i915), only root or a program with CAP_PERFMON opens a
+counter stream, and unitrace records the kernels without counters, without saying so.
+`capture run` then goes without counters, `profile` fails with that reason, and `x-forge run`
+says so before its optimize sessions start. X-Forge only reads the setting; an administrator
+allows counters with `sudo sysctl dev.xe.observation_paranoid=0`, which lasts until reboot.
+
 ## VTune
 
 Install VTune Profiler (part of the oneAPI Base Toolkit) and source oneAPI's environment so

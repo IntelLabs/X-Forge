@@ -1156,6 +1156,15 @@ def optimize(
     if on_gpu and "--no-unitrace" not in rest and shutil.which(unitrace) is None:
         raise SystemExit(f"optimize: profiling needs unitrace ({unitrace!r} not found); "
                          "set UNITRACE_BIN, or pass -- --no-unitrace")  # fmt: skip
+    if on_gpu and "--no-unitrace" not in rest:
+        from x_forge.core.profiler import counter_access_denied
+
+        # Said before the sessions start, not found out from their first failed profile.
+        why = counter_access_denied()
+        if why:
+            print(f"optimize: {why}: every trial's profile will fail and has no counters "
+                  "to report; allow them first, or pass -- --no-unitrace",
+                  file=sys.stderr)  # fmt: skip
 
     low_bit = set(low_bit_repos(opts, built or run_dir))
     once = {name for name, tests in _build_tests(built or run_dir).items() if any(tests.values())}

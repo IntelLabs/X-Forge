@@ -201,6 +201,17 @@ def _sampling_free() -> bool:
     return False
 
 
+def _counters_allowed() -> bool:
+    """Whether this user may read counters at all. A metric group the device lists may still
+    be forbidden to read (see :func:`x_forge.core.profiler.counter_access_denied`)."""
+    from x_forge.core.profiler import counter_access_denied
+
+    why = counter_access_denied()
+    if why:
+        print(f"capture run: {why}: no counters this time (bounds take them as unknown)")
+    return why is None
+
+
 def _has_group(unitrace: str, group: str, env: dict) -> bool:
     """Whether this device exposes a metric group.
 
@@ -466,7 +477,8 @@ def run_capture(args) -> int:
         # The profiler's own setup: its Metrics Library on LD_LIBRARY_PATH, a flat hierarchy.
         env = UnitraceXPUProfiler(unitrace_bin=args.unitrace)._environment()
         env = scrubbed(env)
-        sampling = _sampling_free() and _has_group(args.unitrace, "ComputeBasic", env)
+        sampling = (_sampling_free() and _counters_allowed()
+                    and _has_group(args.unitrace, "ComputeBasic", env))  # fmt: skip
         if sampling:
             # The interval decides whether the counters are usable at all, in both
             # directions. Metric sampling is time-based: a kernel shorter than one tick is

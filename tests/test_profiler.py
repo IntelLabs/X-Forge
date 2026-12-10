@@ -1353,3 +1353,62 @@ def test_cli_defers_variant_default_to_spec(monkeypatch, skill, variant):
     main()
     assert len(received) == 1
     assert received[0].variant == variant
+
+
+def _sysctls(tmp_path, monkeypatch, **values):
+    """Fake driver sysctls: ``xe=`` and ``i915=`` set the value of each one present."""
+    from x_forge.core import profiler
+
+    names = {"xe": "observation_paranoid", "i915": "perf_stream_paranoid"}
+    paths = []
+    for driver in ("xe", "i915"):
+        path = tmp_path / "dev" / driver / names[driver]
+        if driver in values:
+            path.parent.mkdir(parents=True)
+            path.write_text(f"{values[driver]}\n")
+        paths.append(path)
+    monkeypatch.setattr(profiler, "PARANOID_SYSCTLS", tuple(paths))
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+
+@pytest.mark.parametrize("values, refused", [
+    ({}, None),                        # neither driver's sysctl: nothing says no
+    ({"xe": 0}, None),
+    ({"xe": 1}, "dev.xe.observation_paranoid=0"),
+    ({"i915": 1}, "dev.i915.perf_stream_paranoid=0"),
+    ({"xe": 0, "i915": 1}, None),      # the loaded driver's is the first present
+])  # fmt: skip
+def test_counter_access_is_read_from_the_drivers_sysctl(tmp_path, monkeypatch, values, refused):
+    from x_forge.core.profiler import counter_access_denied
+
+    _sysctls(tmp_path, monkeypatch, **values)
+    why = counter_access_denied()
+    assert why is None if refused is None else refused in why
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert counter_access_denied() is None  # root reads counters whatever the sysctl says
+
+
+@pytest.mark.parametrize("group", ["ComputeBasic", "EuStallSampling"])
+def test_a_profile_without_counter_access_says_why_and_runs_nothing(tmp_path, monkeypatch, group):
+    _sysctls(tmp_path, monkeypatch, xe=1)
+    kernel = tmp_path / "k.py"
+    kernel.write_text("")
+    profiler = UnitraceXPUProfiler(artifacts_dir=tmp_path / "profiles", metric_group=group)
+
+    def collect(*a, **k):
+        raise AssertionError("a collection that cannot read counters was started")
+
+    monkeypatch.setattr(profiler, "_run_collection", collect)
+    result = profiler._collect_and_parse(kernel, None, None, 1, 2)
+    assert result.error.startswith(f"{group} not collected:")
+    assert "dev.xe.observation_paranoid=0" in result.error
+
+
+def test_capture_goes_without_counters_it_may_not_read(tmp_path, monkeypatch, capsys):
+    from x_forge.skills import capture
+
+    _sysctls(tmp_path, monkeypatch, xe=1)
+    assert capture._counters_allowed() is False
+    assert "no counters this time" in capsys.readouterr().out
+    _sysctls(tmp_path / "ok", monkeypatch, xe=0)
+    assert capture._counters_allowed() is True

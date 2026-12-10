@@ -435,6 +435,8 @@ def test_the_workspace_speaks_of_repository_files_when_trials_run_in_the_engine(
     assert "trial directories `t<N>/`" in text and "BASELINE_NOT_REPOSITORY" in text
     assert "MODEL_SLOWER" not in text  # a trial is timed on its own
     assert "load_inline" not in text and "self-contained" not in text
+    # a trial stays a function the model's team calls: no parallel region of its own
+    assert "keeps the repository's threading" in text and "opens no parallel region" in text
     assert "trial finalize k output/k_optimized --require-measured" in text
     assert "perf_enabled: false" in (tmp_path / "ws" / "config.yaml").read_text()
     port = (tmp_path / "ws" / ".claude" / "agents" / "port-back.md").read_text()

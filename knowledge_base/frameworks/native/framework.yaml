@@ -23,3 +23,8 @@ trial_build: true
 # The engine dumps each step of a forward (contract.md, XF_DUMP): patch check reports every
 # step against the reference model's module it names, and the worst, beside the tokens.
 step_dump: true
+
+# On a host the engine's forward is one parallel region on a persistent team, a barrier
+# between ops, and a kernel is a function every thread of the team calls for its share
+# (contract.md, "Structure"). The patch writes the engine so, and a kernel's trial keeps it.
+host_team: true

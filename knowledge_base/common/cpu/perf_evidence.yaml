@@ -67,6 +67,15 @@ patterns:
           (`unc_upi_txl_flits.all_data`) need `--system-wide`; add
           `--collector-arg=--per-socket` (or `--per-node`) to split them. Divide by the
           window's span for a rate, and remember they count every process on the socket.
+          Convert to bytes first (the scaled aliases report MiB, so times 2^20; a raw CAS
+          count is one 64-byte line each, so times 64); bytes divided by the calls in the
+          window are what one call read from memory: near the data's size means one pass,
+          above it re-reads, below it cache.
+        - Clock and power: `cycles` against `ref-cycles`, or `msr/aperf/` against
+          `msr/mperf/`, for the frequency actually run; `power/energy-pkg/` (system-wide)
+          for package energy over the window (sustained_load_lowers_the_clock).
+        - Page faults in steady state: `page-faults,minor-faults`; with nothing allocated
+          on the call path they point at NUMA balancing (host_execution.yaml).
         - Hotspots: `--analysis record` with no `--events` samples perf's default cycles
           event. Samples are attributed to the function the instruction is in: a kernel
           inlined into a library's parallel loop shows under that loop's symbol.
@@ -111,3 +120,36 @@ patterns:
     pattern_after: |
       Benchmark it again with the launcher setting a passive wait policy (for example
       OMP_WAIT_POLICY=passive) for both arms, and report both results with their placement.
+
+  - id: sustained_load_lowers_the_clock
+    name: Measure the steady state, after the package's power limit has set the clock
+    stage: analysis
+    applies_to: [cpu, benchmark, power, frequency, decode, profiling]
+    description: |
+      A package has a sustained power limit and a higher short-term one with a time
+      window. All-core work on wide vectors or matrix units starts above the sustained
+      limit and is brought down to it once the window's average is spent, typically within
+      the first seconds of load; what ran just before decides how much of the window is
+      left. A measurement shorter than that reports a clock a long run never has, and two
+      variants timed one after the other start in different states. The per-call time
+      series shows it as a step up in time with no change in work.
+      Count it with perf over a window of steady-state calls: `cycles` against
+      `ref-cycles` per thread, or `msr/aperf/` against `msr/mperf/`, give the clock
+      relative to the base frequency; `power/energy-pkg/` (system-wide, per socket) over
+      the window's span gives the package's power; `perf stat -I <ms>` prints all of them
+      as a series without stopping the run. `turbostat` shows the same per core (`Bzy_MHz`,
+      `PkgWatt`) from outside the process.
+    rationale: |
+      The clock is part of the measured condition, like the placement. A profiler whose
+      start and stop cost more than a call (vtune_cpu_evidence_contract) puts its own
+      transition and the team's idle time into the window, and the clock of that window is
+      not the benchmark's; for clock and energy, count with perf across many calls of a run
+      that is already in steady state.
+    pattern_before: "Time a few calls after a pause, or a short burst per variant, and compare the means."
+    pattern_after: |
+      Run until the per-call time is flat, then time and count over that part; compare
+      variants in the same state (alternate them, or give each the same warm-up), and
+      report the clock ratio and package power with the time.
+    prerequisites:
+      - The energy and msr events need a system-wide collection and the permission for it; check `perf list` for their names on this host.
+      - The run is long enough to reach the steady state; a single call of a few milliseconds is not.

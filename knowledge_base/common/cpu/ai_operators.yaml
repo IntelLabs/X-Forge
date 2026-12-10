@@ -1,0 +1,509 @@
+# AI operators (linear layers, MLPs, convolutions, RNNs, attention, normalizations,
+# embeddings, low-bit weights) on CPUs, whatever the language the kernel is written in.
+# What the operator's loop nest, layout and fusion should look like; the instruction-level
+# part (register tiles per ISA, AMX, VNNI, bf16 emulation, transcendental approximations,
+# low-bit unpacking) is in cpp/cpu/ai_microkernels.yaml, and the LLM-engine part (decode,
+# MoE, speculative decoding, tensor parallelism across sockets and nodes) in
+# cpp/cpu/llm_inference_recipes.yaml.
+#
+# Sources (read them for the full argument):
+#   - LIBXSMM, small-GEMM JIT code generation (SC16); github.com/libxsmm/libxsmm
+#   - "Anatomy of High-Performance Deep Learning Convolutions on SIMD Architectures" (SC18)
+#   - "High-Performance Deep Learning via a Single Building Block" (BRGEMM, IPDPS20)
+#   - Tensor-train / low-rank layers with small GEMMs (2019)
+#   - PolyScientist: polyhedral loop optimization around micro-kernels (2020)
+#   - "Optimizing Deep Learning Recommendation Systems' Training on CPU Cluster
+#     Architectures" (DLRM, SC20)
+#   - "Tensor Processing Primitives: A Programming Abstraction for Efficiency and Portability
+#     in Deep Learning & HPC Workloads" (TPP, arXiv 2104.05755)
+#   - DistGNN (arXiv 2104.06700); 1D dilated convolutions (arXiv 2104.08002)
+#   - PARLOOPER: loop-nest instantiation from strings around TPPs (2023)
+#   - TPP-MLIR: an MLIR compiler that lowers to the same micro-kernels (2024)
+#   - Ultra-low-bit (int2) LLM kernels for x86 and Xe2 (2025); ternary bitmap formats
+#     ("BITCOS", 2026); ISA nano-kernels for AVX2/AVX-512/AMX (2025)
+#   - SFC communication-avoiding GEMM (arXiv 2601.16294); DSL (Triton, cuTile, Helion)
+#     lowering to CPU nano-kernels (2026)
+#   - libxsmm-dnn (github.com/libxsmm/libxsmm-dnn): FC, conv, BN, GN, pooling, softmax and
+#     optimizer built from BRGEMM + TPPs; src/libxsmm_dnn_fc.c, src/libxsmm_dnn_conv.c,
+#     src/libxsmm_dnn_fusedbn.c are the reference implementations quoted below.
+# "reference:" lines are numbers measured by those authors on their machines: targets
+# that say a recipe step was skipped when a trial ends far below them, not predictions.
+
+patterns:
+  - id: ai_ops_brgemm_single_building_block
+    name: Build every contraction from one batch-reduce GEMM micro-kernel
+    stage: algorithmic
+    applies_to: [cpu, gemm, brgemm, fc, mlp, conv, rnn, lstm, attention, microkernel]
+    description: |
+      A batch-reduce GEMM (BRGEMM) computes C = beta*C + alpha * sum_i A_i * B_i over a list
+      of small blocks: the C tile is loaded (or zeroed) once, stays in registers across the
+      whole list, and is stored once. Fully connected layers, MLPs, direct convolutions,
+      LSTM/GRU cells, 1D dilated convolutions and attention are all a loop nest around
+      that one call; the loop nest only chooses which blocks go into the list and which
+      thread computes which C tile. The list comes in three forms, picked by how regular the
+      blocks are:
+        - stride: A_i = A_0 + i*sa, B_i = B_0 + i*sb (blocked FC and attention matmuls: the
+          Cb blocks of a row of weights and of an activation row; 1x1 convolutions),
+        - offset: A_i = A + oa[i], B_i = B + ob[i] (3x3 and larger convolutions: one entry
+          per (cb, r, s), offsets precomputed once per shape),
+        - address: arbitrary pointer arrays (gathers, sparse block lists, MoE experts, 1D
+          dilated convolutions).
+      Elementwise work (bias, activation, residual add, scaling, quantization) runs on the
+      C tile while it is in registers or L1, before or after the call (ai_ops_fuse_on_the_hot_block).
+      The more regular forms let the micro-kernel compute addresses itself and prefetch;
+      prefer stride over offset over address when the blocks allow it.
+    rationale: |
+      A GEMM per (cb, r, s) step reloads and re-stores C every step: the C traffic, not the
+      FMAs, bounds it. Reducing the whole list inside one call keeps C in registers and
+      leaves one tuned micro-kernel per ISA instead of one per operator.
+      reference: with identical user code, BRGEMM-based ResNet-50 convolutions ran at
+      69-81% of peak on AVX2, AVX-512 and AArch64 Xeon, EPYC and Graviton2 (52% on A64FX,
+      22% above oneDNN there); BERT-large spent 75-89% of its time in BRGEMM contractions
+      at 66-84% of peak (TPP paper).
+    pattern_before: |
+      for (cb) for (r) for (s) gemm(W[kb][cb][r][s], I[n][cb][h+r][w+s], O[n][kb][h][w]);  // C reloaded each step
+    pattern_after: |
+      // offsets built once per shape: (cb, r, s) -> (A offset, B offset)
+      brgemm_offs(W[kb], I[n] + pixel_offset, O[n][kb][h][w], a_offs, b_offs, Cb*R*S, beta0);
+    prerequisites:
+      - The operands are in a blocked layout (ai_ops_blocked_layouts), so every A_i and B_i
+        is a small dense block with a fixed leading dimension.
+
+  - id: ai_ops_blocked_layouts
+    name: Block activations and weights so every micro-kernel operand is a small dense tile
+    stage: memory_access
+    applies_to: [cpu, layout, fc, conv, bf16, int8, fp8, vnni, packing]
+    description: |
+      Layouts used by libxsmm-dnn (the inner block sizes are the micro-kernel's tile):
+        - FC / MLP: activations X[N/bn][C/bc][bn][bc], weights W[K/bk][C/bc][bc][bk],
+          output Y[N/bn][K/bk][bn][bk]. Low precision adds a VNNI split of the reduction
+          dimension: W[K/bk][C/bc][bc/2][bk][2] for bf16/fp16 (pairs along C), and
+          [bc/4][bk][4] for int8/fp8 (quads), the order the dot-product instructions read.
+        - Convolution: I[N][C/bc][H][W][bc], W[K/bk][C/bc][R][S][bc][bk],
+          O[N][K/bk][P][Q][bk]; bc and bk are the vector length (or a multiple of it).
+        - LSTM/GRU: the gate weights stacked and blocked like FC, [K/bk][C/bc][bc][bk].
+      Choosing the blocks (libxsmm_dnn_conv_get_feature_map_blocks): take bc (bk) = the
+      preferred block when C (K) is a multiple of it -- 32 for 512-bit fp32 and for
+      AMX bf16, 64 on 256-bit AVX-512, 16 for 128-bit NEON -- C itself when C is smaller,
+      otherwise the largest power of two dividing C. VNNI factor: 1 for fp32, 2 for
+      bf16/fp16/int16, 4 for int8 and 8-bit floats.
+      Weights are converted once (at load or when the optimizer writes them); activations
+      stay blocked from one layer to the next, so only the graph's inputs and outputs are
+      converted (pack/unpack propagation, ai_ops_compile_to_microkernels).
+    rationale: |
+      Inside a block the micro-kernel reads unit-stride, aligned rows; between blocks the
+      leading dimensions are small (bc, bk), which removes the TLB and cache-set conflicts
+      that large power-of-two leading dimensions of a flat layout cause. A layout
+      conversion per call costs as much as a bandwidth-bound layer.
+    pattern_before: "Y[N][K] = X[N][C] * W[C][K] with flat row-major operands and ld = C, K (often powers of two)."
+    pattern_after: "Y[Nb][Kb][bn][bk] += sum_cb X[Nb][cb][bn][bc] * W[Kb][cb][bc][bk] (VNNI-split W for bf16/int8), W blocked once."
+    prerequisites:
+      - The blocked layout is either private to the operator (converted once, not per call)
+        or shared by the neighbouring operators; a conversion on every call has to be
+        measured and paid for.
+
+  - id: ai_ops_fuse_on_the_hot_block
+    name: Apply bias, activation, residual and normalization to the output tile while it is hot
+    stage: fusion
+    applies_to: [cpu, fusion, epilogue, bias, relu, gelu, bn, groupnorm, brgemm]
+    description: |
+      In libxsmm-dnn's FC (libxsmm_dnn_fc_fwd_exec_*): when the reduction over C blocks is
+      split into BF chunks, the first chunk runs with beta = 0 and the bias as the initial
+      value (no separate zeroing pass), the middle chunks with beta = 1, and the last chunk
+      applies the activation to the C tile before storing it; with BF = 1 one fused call
+      does bias + GEMM + activation. A ReLU for training also writes a bitmask, one bit per
+      element (bk/8 bytes per row of a tile), which the backward pass reads instead of the
+      activations. Other fusions of the same kind:
+        - BatchNorm/GroupNorm forward as one equation per tile:
+          y = act((s*x + b)*gamma + beta + residual), s = 1/sqrt(var + eps), b = -mean*s
+          (libxsmm_dnn_fusedbn.c, a TPP matrix equation), with an optional ReLU mask.
+        - LSTM: the gate nonlinearities and the cell update on the gate tiles right after
+          the recurrent BRGEMM that produced them.
+        - MLP: the next layer's activation applied to the hot output block before it is
+          written.
+        - Dropout in the same pass: random bits from a vectorized xorshift generator per
+          thread, the kept/dropped mask stored as bits for the backward pass.
+        - Inference: BatchNorm after a convolution or linear layer folded into its weights
+          and bias at load (an affine map); GroupNorm fused into the GEMM epilogue only when
+          one output tile covers one whole group over the full reduction (otherwise its
+          statistics need a cross-tile reduction first).
+      An epilogue applies only after the last K contribution: with a split reduction, the
+      activation goes on the last chunk, never on a partial sum.
+    rationale: |
+      Each unfused elementwise op is a full write and read of the output: at the sizes of
+      most layers that is as much traffic as the GEMM's own output, for no arithmetic.
+    pattern_before: "gemm(Y = X*W); add_bias(Y); relu(Y)    // three passes over Y"
+    pattern_after: |
+      for (chunk) brgemm(Y_tile, ..., chunk == 0 ? init_with_bias : accumulate);
+      // last chunk: relu on the tile in registers, write Y_tile and its 1-bit mask once
+
+  - id: ai_ops_fused_expression_trees
+    name: Evaluate a chain of elementwise and reduction ops as one expression tree per register block
+    stage: fusion
+    applies_to: [cpu, fusion, elementwise, layernorm, softmax, optimizer, tpp, registers]
+    description: |
+      TPP matrix equations (libxsmm meqn): write the composite operator as a tree whose
+      inner nodes are unary/binary/ternary primitives and whose leaves are the input
+      tensors, e.g. out = tanh(T0) + (T1 x T2) / (T3 - T4). Evaluating each node into its
+      own temporary costs a buffer and a pass per node. Instead:
+        - Count the temporaries each subtree needs (a register score, as for expression
+          register allocation): a leaf needs 0, a unary node with a leaf child 1 (else its
+          child's), a binary node max(left, right), or left + 1 when they are equal.
+          Evaluate the child with the larger score first and recycle its spare
+          temporaries for the siblings. The example tree needs 2 temporaries instead of 4.
+        - Keep the temporaries in registers: evaluate the whole tree for one block of the
+          output at a time (on AVX-512 a block of 16 x 4 fp32 = 4 zmm per temporary, so 8
+          temporaries fit), no load or store between nodes ("vertical register fusion").
+        - Hybrid: nodes with high register pressure or reuse (GEMM, transposes,
+          transcendental approximations) pass their result through a small stack buffer
+          that stays in L1; the rest stay in registers.
+        - Recognize idioms and emit a specialized loop: gather + reduce (embedding bags),
+          gather + binary op + reduce (GNN aggregation), pack/unpack around an FMA
+          (Split-SGD-BF16).
+      Examples built this way: softmax as two trees (max-reduce, subtract with a broadcast,
+      exp; then sum-reduce, reciprocal, multiply); LayerNorm as a sum/sum-of-squares
+      reduce tree, then a tree of two FMAs (normalize, then gamma/beta) with broadcast
+      vectors; BatchNorm and GroupNorm with the same trees and a different reduction axis.
+    rationale: |
+      Each temporary that leaves registers is a store and a load per element, plus
+      store-to-load forwarding stalls; elementwise chains are memory bound, so the
+      number of passes is the cost.
+      reference: against icc -O3, TPP softmax was 2.2x and layernorm 1.5x (geomean on
+      AVX-512, close to expert hand-vectorized code at 2.6x and 1.3x); the BF16 Split-SGD
+      tree was 38x the compiler's code (TPP paper).
+    pattern_before: "t = x - max(x); t = exp(t); s = sum(t); y = t / s   // four passes, three temporaries in memory"
+    pattern_after: "pass 1: m = max over the row block; pass 2 per register block: e = exp(x - m), s += e, store e; pass 3: y = e * (1/s)"
+
+  - id: ai_ops_thread_grid_and_tile_order
+    name: Split the output tiles over a 2D thread grid, or along a space-filling curve
+    stage: device_specific
+    applies_to: [cpu, threads, gemm, fc, parallel, sfc, numa]
+    description: |
+      The work of a blocked GEMM is the (Kb x Nb) grid of output tiles. libxsmm-dnn's FC
+      offers three static splits (setup_libxsmm_dnn_fc_fwd):
+        - 1D: tiles numbered row-major, contiguous chunks of ceil(tiles / threads) per thread.
+        - 2D teams: threads arranged as row_teams x col_teams; a thread owns the Kb range
+          of its row team and the Nb range of its column team, so it reads only
+          Kb/row_teams weight panels and Nb/col_teams activation panels. The shipped choices
+          are per thread count (16 threads 4x4, 14 threads 7x2, 28 threads 14x1 with two
+          N hyperpartitions, 64 threads 8x1 with eight), i.e. measured, not derived.
+        - Space-filling curve (the default when N % bn == 0 and K % bk == 0): the tile grid
+          ordered along a generalized Hilbert curve (libxsmm_dnn_sfc_tools.c, "gilbert"),
+          each thread a contiguous segment, so neighbouring threads share panels in the
+          shared cache. The communication-avoiding variant splits K across thread groups
+          (one per sub-NUMA domain) that each hold a partial C and reduce at the end.
+      The reduction over C can additionally be cut into BF chunks run as an outer loop
+      (all threads do chunk 0, then chunk 1, ...) so the activation panels of one chunk
+      stay in cache while every weight panel passes.
+    rationale: |
+      A row-major split makes neighbouring threads read different panels; a 2D or curve
+      split divides the operand traffic per thread by the team sizes. Which one wins
+      depends on the shape and the thread count: measure at least two.
+      reference: SFC with K-splitting about 1.8x over oneDNN on large GEMMs (arXiv 2601.16294).
+    pattern_before: "#pragma omp for over (kb, nb) row-major; every thread streams panels no neighbour shares."
+    pattern_after: "map tile t -> (kb, nb) along a Hilbert curve (or a row x col team grid); contiguous t ranges per thread; same ranges in every K chunk."
+    prerequisites:
+      - The micro-kernel is near peak on operands in cache; this changes only operand traffic.
+      - The cpp version with code is space_filling_tile_order (cpp/cpu/cpp_patterns.yaml)
+        and knowledge_base/frameworks/native/examples/gemm_sfc_schedule.c; the tuning detail
+        for prefill-sized GEMMs is cpp/cpu/prefill_gemm_sfc.yaml.
+
+  - id: ai_ops_loop_nest_search
+    name: Treat the loop nest around the micro-kernel as a search space, not a hand choice
+    stage: autotuning
+    applies_to: [cpu, loops, blocking, autotuning, parlooper, polyhedral, gemm, conv]
+    description: |
+      With the inner work fixed (a BRGEMM or TPP call on blocks), what remains is the order
+      of the block loops, which of them are blocked again for the caches, which are
+      parallel and how threads are arranged. PARLOOPER writes the nest as a string: one
+      letter per logical loop, a letter repeated = that loop blocked once more (block
+      sizes given separately), an uppercase letter = parallelized, `{R:n}` / `{C:m}` = a
+      2D thread grid, `@schedule(dynamic,1)` = dynamic scheduling, `|` = a barrier. A
+      tuner enumerates strings (orders x blockings x parallel loops), prunes them with a
+      cost model (the working set of each candidate against each cache level, or an LRU
+      trace simulation), and times the few survivors. PolyScientist does the same with
+      polyhedral working-set counts: cost = sum over levels of working set x latency /
+      bandwidth, keeping the micro-kernel fixed.
+      Practical rules from those searches:
+        - the reduction (C blocks) innermost inside the micro-kernel call, then the loop
+          whose operand is reused most (weights for large N, activations for large K);
+        - dynamic scheduling (chunk 1) on hybrid (P+E core) parts and with uneven tiles;
+        - pin threads (KMP_AFFINITY=granularity=fine,compact,1,0 or OMP_PROC_BIND=close
+          with OMP_PLACES=cores), one per core.
+    rationale: |
+      The best order and blocking change with shape, thread count and cache sizes; a
+      handful of measured candidates chosen by a cache model beats a fixed nest, and one
+      generic loop generator replaces a nest per operator.
+    pattern_before: "One hand-written loop order per operator, tuned for one shape."
+    pattern_after: "A few candidate orders/blockings ranked by working set per cache level, the top 2-3 timed; keep the winner per shape class."
+
+  - id: ai_ops_direct_convolution
+    name: Direct convolution as BRGEMM over (C block, R, S) with spatial register blocking
+    stage: algorithmic
+    applies_to: [cpu, conv, conv2d, brgemm, blocking, im2col, resnet]
+    description: |
+      Forward, on the blocked layout (ai_ops_blocked_layouts): for each (n, kb, output row
+      block, output column block) a BRGEMM over all (cb, r, s) -- the offset form for R, S
+      > 1, the stride form over cb for 1x1 -- the
+      micro-kernel's M is bk (vectorized), its N is a block of ofw_rb x ofh_rb output
+      pixels whose accumulators stay in registers (RBP x RBQ at least FMA latency x FMA
+      ports, e.g. >= 8 independent accumulators on 2-FMA cores). No im2col copy.
+      Choices made in libxsmm_dnn_conv.c (setup_* functions), a good starting point:
+        - ofw_rb = ofw, halved for ofw = 56 (28); ofh_rb = ofh for 1x1 unpadded layers with
+          ofh <= 14, else 1; block H by 4 rows when ofh >= 28 (14 for 28x28 3x3).
+        - 1x1: collapse the spatial dims into one GEMM N; bring all C blocks into one call
+          unless C >= 2048 and K >= 512; for strided 1x1 on small images (ofw <= 14,
+          K > 512, stride 2) pack the strided input once into a dense buffer.
+        - 3x3 stride-1 small images (ofw <= 28): a variant that skips the FMAs on the
+          padding rim instead of materializing a padded copy.
+        - When one call covers the whole reduction and the output is overwritten, do not
+          load the accumulators (beta = 0); for very large outputs (ofw >= 56, K >= 256)
+          streaming stores.
+        - Parallelize over N first, then K blocks, then output rows; shuffle the order of
+          filter accesses per thread when C, K > 512 so threads do not all read the same
+          weights at once.
+      Backward data for a stride-1 convolution is a forward convolution with the weights
+      transposed (C <-> K) and flipped (R, S reversed), padding R-1-pad. With stride u > 1
+      the output gradient must first be dilated (u-1 zeros between positions) before that
+      convolution -- or, without the wasted zeros, run one smaller convolution per stride
+      phase (the input positions with the same index mod u see a fixed subset of taps).
+      Strided 1x1 backward: the input gradient is W^T * dO at the strided input positions
+      and zero at all others (write the zeros, or have the consumer skip them). Weight
+      update: each thread reduces over its share of
+      (n, pixels) into a private weight copy, then a parallel reduction over the copies
+      (chosen when weights are small against the activations), or threads split the
+      weight tiles and loop over all of N (when weights are large).
+    rationale: |
+      im2col multiplies the input traffic by R*S; a BRGEMM over (cb, r, s) reads the
+      input in place and keeps the output tile in registers across the whole reduction.
+      On some cores an FMA with a memory operand costs more than a load plus a register
+      FMA (about 15% on the SC18 target): check the micro-kernel's broadcast form there.
+    pattern_before: "im2col(I) -> col[N*P*Q][C*R*S]; gemm(col, W); col2im for backward."
+    pattern_after: |
+      for n, kb, oh in blocks(ofh_rb), ow in blocks(ofw_rb):   // parallel over n, kb
+        brgemm_offs(W[kb], I[n] + in_off(oh, ow), O[n][kb][oh][ow], offs_cb_r_s, Cb*R*S, beta0)
+        // last cb block: bias/activation/BN on the hot tile
+
+  - id: ai_ops_recurrent_cells
+    name: RNN/LSTM/GRU cells -- one input GEMM for all steps, BRGEMM per step, gates on the hot tile
+    stage: algorithmic
+    applies_to: [cpu, rnn, lstm, gru, brgemm, fusion]
+    description: |
+      - The input projection W*x_t does not depend on the recurrence: compute it for all
+        time steps as one large GEMM before the time loop.
+      - Per time step, the recurrent projection U*h_{t-1} for all gates at once (gate
+        weights stacked, blocked [K/bk][C/bc][bc][bk]) as a BRGEMM over the C blocks,
+        accumulated onto the precomputed input projection (beta = 1). That fusion holds
+        for RNN and LSTM gates and for the GRU's update and reset gates, not for the GRU
+        candidate n:
+          - reset-after (PyTorch/cuDNN default): n = tanh(W_n x + b_in + r * (U_n h +
+            b_hn)) -- compute U_n h into its own tile (beta = 0, not onto W_n x) and
+            combine after the reset gate r is known;
+          - reset-before (original GRU): n = tanh(W_n x + U_n (r * h)) -- U_n multiplies
+            r * h, so per step first the r/z BRGEMM and their activations, then r * h for
+            the whole hidden vector (a barrier: every thread's U_n rows read all of it),
+            then the U_n BRGEMM accumulated onto W_n x.
+      - Apply sigmoid/tanh and the cell update on the gate tiles of that (n block, k block)
+        right after its BRGEMM, while they are in registers or L1.
+      - Loop the minibatch blocks innermost for a given weight block, so the weight block
+        is reused for every sample block before the next is loaded; split threads over
+        (K blocks x N blocks), with one barrier per time step.
+      - When bq (the minibatch block) is small, raise bk to keep the micro-kernel's
+        register tile full.
+    rationale: |
+      Small batches make each step a skinny GEMM bound by reading U; fusing the gate math
+      and reusing U blocks across sample blocks removes the extra passes over the gates.
+
+  - id: ai_ops_dilated_conv_1d
+    name: 1D (dilated) convolution as BRGEMM over the filter taps with shifted input pointers
+    stage: algorithmic
+    applies_to: [cpu, conv1d, dilated, brgemm, genomics, tcn]
+    description: |
+      Transpose the input once so channels are innermost per position, and store weights
+      as (S, K, C). For a block of output positions (width block of about 64), call one
+      BRGEMM over the S taps with the address form: A_s = W[s], B_s = input starting at
+      position + s*dilation. The output block stays in registers across the taps.
+      Backward weight: per tap, small GEMMs of the output gradient against the shifted
+      input, reduced over positions.
+    rationale: |
+      No unfolding of the input by S; dilation is just a pointer offset per tap.
+      reference: ATACworks' layer (C = K = 15, S = 51, dilation 8, width 60000) ran at
+      74% (forward) and 56% (backward) of peak against oneDNN's 20% and 4%, 6.9x faster
+      training per epoch, 12.6x with bf16 (TPP paper).
+
+  - id: ai_ops_normalization_two_phase_reduction
+    name: BatchNorm/GroupNorm/LayerNorm -- fixed-order partial sums, one barrier, one fused pass
+    stage: memory_access
+    applies_to: [cpu, batchnorm, groupnorm, layernorm, reduction, bf16, determinism]
+    description: |
+      libxsmm_dnn_fusedbn.c (forward, training):
+        1. Each thread takes (n, channel block) items; for each it reduces the item's
+           H*W x bc values to sum(x) and sum(x^2) per channel (a TPP reduce,
+           REDUCE_X_X2_OP_ADD) into scratch [CB][N][2*bc]. No atomics, no shared writes.
+        2. Barrier. Each thread takes channel blocks and adds the N partials in order,
+           giving mean and var per channel.
+        3. Barrier. One pass per (n, channel block): y = act((s*x + b)*gamma + beta +
+           residual), s and b computed per channel, with an optional 1-bit ReLU mask.
+      Statistics accumulate in fp32 for bf16 inputs. GroupNorm and LayerNorm are the same
+      with the reduction over the group / the row instead of over N*H*W; LayerNorm over a
+      row that one thread owns needs no barrier at all.
+      Numerics: var = E[x^2] - E[x]^2 in fp32 cancels when |mean| >> std; when the check's
+      tolerance is tight, use a shifted sum (subtract a per-channel estimate first) or
+      Welford/Chan merging of (count, mean, M2) partials, still in fixed order.
+    rationale: |
+      Partials in a fixed layout and a fixed merge order make the result independent of
+      the thread count (bitwise reproducible) and need neither atomics nor locks; the
+      fused second pass reads x once and writes y once.
+    pattern_before: "mean = parallel_sum(x)/n (atomics); var = parallel_sum((x-mean)^2)/n; y = (x-mean)/sqrt(var+eps); y = y*g+b; y = relu(y + r)"
+    pattern_after: "partials[cb][n] = (sum x, sum x^2) per item; barrier; ordered merge per cb; barrier; y = relu((s*x+b)*g + beta + r) in one pass"
+
+  - id: ai_ops_softmax_and_attention_from_primitives
+    name: Softmax and attention composed from reduce, exp and BRGEMM on blocks
+    stage: fusion
+    applies_to: [cpu, softmax, attention, flash_attention, tpp, brgemm, bert]
+    description: |
+      Softmax over a row block: reduce-max, exp(x - max) (vectorized approximation),
+      reduce-sum, scale by the reciprocal -- one pass for the max, one fused pass for exp
+      and sum, one for the scale, all on a block that fits L1/L2 (TPP: REDUCE_X_OP_MAX,
+      EXP, REDUCE_X_OP_ADD, MUL). Attention: scores = BRGEMM(Q block, K blocks), softmax
+      on the score tile, out = BRGEMM(P tile, V blocks); for long sequences the online
+      (running max and sum) form over K/V blocks keeps the score tile in cache and never
+      writes the full score matrix. BERT as four fused layers on blocked tensors (TPP paper):
+        - Embeddings: lookups, LayerNorm and dropout in one pass;
+        - SelfAttention: Q, K, V projections and the two batched matmuls as stride-form
+          BRGEMMs; K transposed (and VNNI-formatted for bf16) by transform primitives;
+          scale, mask, softmax and dropout on the score tile;
+        - Output/SelfOutput: GEMM, bias, dropout, residual add and LayerNorm per row block;
+        - Intermediate: GEMM, bias and GELU.
+      Working on one small sub-tensor at a time through the whole layer ("dataflow") keeps
+      each block in cache from one operator to the next.
+    rationale: |
+      Every unfused step is a pass over a T x T score matrix; blocking over K/V turns
+      attention into a sequence of cache-resident micro-kernel calls.
+      reference: BERT-large SQuAD fine-tuning 1.69x over the Hugging Face CPU code on
+      AVX-512 (matching hand-vectorized code), 1.5-8.5x across x86 and Graviton2; the
+      dropout and GELU time almost disappeared once fused (TPP paper).
+    prerequisites:
+      - The prefill and decode variants for LLMs (query-blocked prefill, split-K decode)
+        are in cpp/cpu/llm_inference_recipes.yaml and frameworks/native/patterns.yaml.
+
+  - id: ai_ops_low_bit_roofline
+    name: Bound a low-bit weight kernel by both bytes and decode instructions
+    stage: analysis
+    applies_to: [cpu, quantization, int2, int4, ternary, mxfp4, roofline, gemv, decode]
+    description: |
+      A GEMV over packed weights is bound by the smaller of two rates: the memory system
+      delivering packed bytes, and the cores decoding them (shift/mask/shuffle/LUT and the
+      dot product per byte). Effective bandwidth = min(DRAM bandwidth, cores x frequency x
+      bytes decoded per cycle per core). Measure the second with an in-cache
+      microbenchmark of the decode loop; when it is below the memory bandwidth, fewer bits
+      per weight buy nothing and a format that decodes in fewer instructions wins.
+      Count the format's real bytes, scales included: a ternary format with a presence
+      bitmap and compacted signs costs 4 + 4*(1-z) + 0.5 bytes per 32 weights (z = share
+      of zeros), i.e. about 2 - z bits per weight plus the scale; a 2-bit format 8 bytes
+      + scales per 32. The end-to-end gain is bounded by the share of time in those
+      layers (Amdahl: s = 1 / ((1 - a) + a / x)).
+      Machines differ: on parts with few cores and high bandwidth per core (client CPUs)
+      the decode rate is the bound and the cheaper-to-decode format wins; on many-core
+      servers memory is the bound and the smaller format wins.
+    rationale: |
+      reference: int2 kernels with in-register unpack and int8 dot products ran up to
+      about 7x a bf16 GEMV and about 2.2x bitnet.cpp on x86 (2025); the ternary bitmap
+      format won on server parts and lost on a client part with high per-core bandwidth.
+    pattern_before: "Pick the format with the fewest bits per weight and expect time to scale with bytes."
+    pattern_after: "Measure decode GB/s in cache per core; predict min(memory, cores x decode rate) for each candidate format; pick by that."
+
+  - id: ai_ops_embeddings_and_sparse_updates
+    name: Embedding bags -- fuse backward and update, partition rows instead of atomics
+    stage: algorithmic
+    applies_to: [cpu, embedding, dlrm, recommendation, sparse, atomics, bf16, optimizer]
+    description: |
+      - Forward lookup (gather + sum of the indexed rows) as one register-fused loop: for
+        each chunk of the row length (u vectors wide), zero u independent accumulators,
+        then for every index load the row chunk, prefetch the next index's row chunk, and
+        add; store once. u independent chains hide the add latency; mask the row tail.
+        GNN aggregation is the same loop with two gathers and a binary op before the add
+        (gather columns from two feature tables, multiply or add, reduce into a running
+        vector).
+      - Backward + SGD update of an embedding bag fused: the gradient rows are applied to
+        the table directly, never materialized as a dense gradient.
+      - Race-free update without atomics: give each thread a contiguous range of table
+        rows; every thread scans the batch's indices and applies only those in its range
+        (duplicates accumulate in order). Atomics or transactional memory serialize on
+        hot rows.
+      - Split-SGD-BF16: keep the fp32 weight as two 16-bit halves in separate arrays; the
+        high half is a valid bf16 weight that forward and backward read, the low half is
+        touched only by the optimizer, which recombines, updates in fp32 and splits again.
+        Same accuracy as an fp32 master copy, half the forward/backward traffic, no extra
+        copy. (A plain bf16 copy of fp32 master weights, as in libxsmm_dnn_opt_exec_bf16,
+        truncates; round to nearest even when the copy feeds the next step.)
+    rationale: |
+      Embedding tables are large and updates sparse: the cost is in memory traffic and
+      synchronization, not FLOPs.
+      reference: DLRM written with these kernels matched an AVX-512 hand-vectorized version
+      and ran up to 48x the PyTorch CPU reference; GraphSAGE aggregation 3.3x over DGL's
+      JIT kernels, and 2x again in bf16 from the halved bytes (TPP paper).
+    pattern_before: "dense_grad = scatter_add(rows, grads); table -= lr*dense_grad   (atomics per row)"
+    pattern_after: "for (i in batch) if (row[i] in my_rows) table[row[i]] -= lr*grad[i]   // fused, no atomics"
+
+  - id: ai_ops_distributed_overlap
+    name: Overlap collectives with compute on dedicated communication cores
+    stage: algorithmic
+    applies_to: [cpu, distributed, mpi, allreduce, alltoall, dlrm, gnn, training]
+    description: |
+      - Data-parallel gradients: start the allreduce (as reduce-scatter + all-gather) of a
+        layer's gradients as soon as its backward GEMM finishes, on one or two cores
+        reserved for communication (pinned, excluded from the compute team), while the
+        backward of earlier layers continues. Model-parallel embeddings: an all-to-all of
+        the looked-up rows, overlapped the same way (oneCCL or MPI with progress threads).
+      - Graph neural networks (DistGNN): vertex-cut partitions; the aggregation is an SpMM
+        whose source-feature blocks are cache-blocked, scheduled dynamically (degree skew)
+        and reordered for locality; remote partial aggregates may be delayed by r epochs
+        (applied stale) so communication overlaps compute, with the accuracy checked.
+      - Inference across sockets/nodes: cpp/cpu/llm_inference_recipes.yaml.
+    rationale: |
+      A blocking collective after each layer idles every core for its latency; a reserved
+      core and a non-blocking collective hide it behind the remaining backward work.
+      reference: DLRM and BERT weak-scaled 51.7x and 57.9x from 1 to 64 sockets; the GNN
+      only 10x, limited by partition quality (TPP paper, oneCCL).
+
+  - id: ai_ops_low_rank_and_tensor_train
+    name: Factored weights -- multiply by the factors, never rebuild the matrix
+    stage: algorithmic
+    applies_to: [cpu, low_rank, tensor_train, compression, gemm]
+    description: |
+      For W ~ W1*W2 (rank r), compute (X*W1)*W2: 2*N*r*(C+K) FLOPs instead of 2*N*C*K, and
+      the intermediate is only N x r. A tensor-train layer is a chain of small
+      contractions over the TT cores: a sequence of BRGEMM/small-GEMM calls with the
+      intermediate kept in cache, ordered to minimize the intermediate's size.
+    rationale: |
+      Rebuilding W from its factors on every call throws away both the FLOP and the byte
+      savings.
+
+  - id: ai_ops_compile_to_microkernels
+    name: When a compiler or DSL generates the kernel, lower to packed layouts and fused micro-kernels
+    stage: discovery
+    applies_to: [cpu, mlir, compiler, triton, dsl, packing, fusion, persistent]
+    description: |
+      What TPP-MLIR and the DSL-to-CPU work (Triton, cuTile, Helion lowered to a
+      vector.contract nano-kernel) do, and a hand-written kernel can copy:
+        - Pack operands into blocked/VNNI layouts and propagate the pack/unpack through
+          elementwise ops so consecutive layers cancel them; fold the packing of constant
+          weights at compile (load) time.
+        - Tile the contraction, then fuse producer/consumer elementwise ops into its tile
+          loop (bias + ReLU into a fused BRGEMM).
+        - Group threads in a 2D grid over output tiles; configure AMX tiles once per thread,
+          hoisted out of the tile loop.
+        - A GPU-style grid becomes a persistent kernel: one thread per core walking tiles in
+          a space-filling-curve order (ai_ops_thread_grid_and_tile_order); temporary
+          buffers from a pool, not per call.
+        - Inference graphs: freeze (eval mode), prepack weights, BatchNorm -> affine folded
+          into the preceding layer, GroupNorm into the GEMM epilogue when one tile is one
+          whole group over full K.
+    rationale: |
+      A GPU kernel taken literally to a CPU (one program per tile, flat operands, a launch
+      per tile) leaves the CPU's caches and vector units mostly idle; the lowering choices
+      above are where the gap closes.
+      reference: PlaidML lowering contractions to a TPP dialect instead of LLVM loop
+      tiling and vectorization was up to 35.6x faster on ResNet-152, ResNeXt-50 and I3D
+      inference and matched TensorFlow with oneDNN (TPP paper).

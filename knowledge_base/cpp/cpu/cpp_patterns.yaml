@@ -98,7 +98,9 @@ patterns:
       block sizes from the cache sizes, then measure at least two. Reading: "SFC
       communication-avoiding GEMM" (arXiv 2601.16294) and its implementation,
       github.com/libxsmm/sfc_ca_gemm; knowledge_base/frameworks/native/examples/
-      gemm_sfc_schedule.c is its schedule and layouts without the library.
+      gemm_sfc_schedule.c is its schedule and layouts without the library, and
+      cpp/cpu/prefill_gemm_sfc.yaml the rest (K split and reduction, kbf/K_layers choice,
+      NUMA/SNC placement, C groups, AMX details, its performance model and tuning record).
     prerequisites:
       - The micro-kernel is already near peak on operands in cache.
       - The tile grid gives each core several tiles.

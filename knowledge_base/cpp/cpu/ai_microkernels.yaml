@@ -1,0 +1,505 @@
+# Hand-written CPU micro-kernels for AI operators in C/C++ with intrinsics: register tiles
+# per ISA, BRGEMM, VNNI and AMX, bf16 without bf16 hardware, vectorized transcendentals,
+# and the in-register decoding of low-bit weights. The loop nest, layouts and fusion around
+# these kernels are in common/cpu/ai_operators.yaml; the general SIMD rules in
+# common/cpu/simd_isa.yaml; the AMX permission and tile-config basics in
+# cpp_patterns.yaml (matrix_extensions_through_a_library_or_intrinsics).
+#
+# Sources: libxsmm (github.com/libxsmm/libxsmm: src/generator_gemm_*.c,
+# src/generator_common_x86.c, include/libxsmm_typedefs.h, documentation/libxsmm_tpp.md and
+# libxsmm_mm.md), the LIBXSMM/BRGEMM/TPP and nano-kernel papers listed in
+# common/cpu/ai_operators.yaml, the int2 and ternary-bitmap LLM kernel papers, and
+# kimi-k3-in-c (github.com/libxsmm/kimi-k3-in-c, branches xeon_dist_magic and
+# feauture_run_2bit_llamacpp_frontend_mtp: src/core/k3_ops.c, k3_gq.c, k3_amx.c).
+# "reference:" lines are those authors' measurements, not predictions for this host.
+
+patterns:
+  - id: ukernel_register_tile_sizing
+    name: Size the register tile from the register file, the FMA latency and the broadcast form
+    stage: device_specific
+    applies_to: [cpu, cpp, gemm, brgemm, microkernel, avx512, avx2, register_blocking, fma]
+    description: |
+      An outer-product micro-kernel keeps an MR x NR tile of C in registers; per k step it
+      loads one operand as vectors and broadcasts the other as scalars. Constraints:
+        - accumulators + loaded vectors + broadcast registers <= register count (32 zmm on
+          AVX-512, 16 ymm on AVX2). libxsmm's AVX-512 generator checks
+          m_vec*n + n + 1 <= 32 (A in vectors, B broadcast per column) with n <= 30;
+        - independent accumulators >= FMA latency x FMA ports (4 cycles x 2 ports: >= 8),
+          or the FMAs stall on their own results;
+        - per k step, loads + broadcasts must not exceed the load ports (2 per cycle on
+          most cores) over the FMAs issued: a taller tile amortizes the vector loads.
+      The TPP paper's (libxsmm's) canonical tiles, column-major C with the vectorized
+      dimension M and B broadcast per column:
+        - 32 registers (AVX-512, also AArch64 SVE): 24 accumulators v7-v30 as 4 vectors
+          of M x 6 columns, 6 broadcasts of a B sub-row v1-v6, 1 register v0 for the A
+          chunk; each B broadcast is reused 4 times, each A load 6 times: fp32 AVX-512
+          computes 64 x 6 += 64 x 1 * 1 x 6 per k.
+        - 16 registers (AVX2): 12 accumulators (4 x 3), 3 B broadcasts, 1 A load: fp32
+          32 x 3 per k.
+      Other tiles that satisfy them (fp32, row-major C, vectorized dimension NR):
+        - AVX-512: MR x NR = 8 x 32 (8x2 zmm accumulators) or 4 x 64 (4x4); up to 14 x 32
+          (28 accumulators) when K is long.
+        - AVX2/FMA: 2 x 32 or 3 x 32 (8-12 ymm accumulators), or 6 x 16 (12 accumulators,
+          2 B vectors, 1 broadcast).
+        - fp64 halves the columns per vector (AVX2: a 16 x 3 tile = 12 ymm accumulators +
+          3 broadcasts + 1 load, as in the LIBXSMM paper).
+      When the tile would spill, take the broadcast from memory instead of a register:
+      AVX-512 embedded broadcast (`vfmadd231ps zmm, zmm, [mem]{1to16}`, what compilers emit
+      for `_mm512_fmadd_ps(_mm512_set1_ps(*p), b, c)`), or swap which operand is broadcast.
+      Remainders: a masked load/store for the vectorized dimension (`__mmask16 m =
+      (1u << r) - 1`, `_mm512_maskz_loadu_ps`), a smaller compiled variant for the other.
+    rationale: |
+      Below 8 accumulators the FMA latency is exposed; above the register count the
+      compiler spills and the kernel becomes load/store bound. Check the generated
+      assembly for spills (`(%rsp)` traffic in the loop) after every tile change.
+    pattern_after: |
+      // C[8][32] += Ap (packed k-major, 8 per k) * Bp (packed k-major, 32 per k); AVX-512 fp32
+      static inline void ukr_8x32(long K, const float *Ap, const float *Bp, float *C, long ldc, int beta0) {
+        __m512 c[8][2];
+        for (int i = 0; i < 8; ++i) {
+          c[i][0] = beta0 ? _mm512_setzero_ps() : _mm512_loadu_ps(C + i*ldc);
+          c[i][1] = beta0 ? _mm512_setzero_ps() : _mm512_loadu_ps(C + i*ldc + 16);
+        }
+        for (long k = 0; k < K; ++k) {
+          const __m512 b0 = _mm512_loadu_ps(Bp + 32*k), b1 = _mm512_loadu_ps(Bp + 32*k + 16);
+          for (int i = 0; i < 8; ++i) {
+            const __m512 a = _mm512_set1_ps(Ap[8*k + i]);   // vbroadcastss / {1to16}
+            c[i][0] = _mm512_fmadd_ps(a, b0, c[i][0]);
+            c[i][1] = _mm512_fmadd_ps(a, b1, c[i][1]);
+          }
+        }
+        for (int i = 0; i < 8; ++i) {
+          _mm512_storeu_ps(C + i*ldc, c[i][0]);
+          _mm512_storeu_ps(C + i*ldc + 16, c[i][1]);
+        }
+      }
+
+  - id: ukernel_brgemm_in_c
+    name: A batch-reduce micro-kernel -- accumulate a list of block products before one store
+    stage: device_specific
+    applies_to: [cpu, cpp, brgemm, conv, fc, microkernel, prefetch]
+    description: |
+      Extend the register-tile kernel with an outer loop over a list of (A_i, B_i) block
+      pairs (pointer arrays, offsets or a stride) inside the same accumulators: load or
+      zero C once, run K steps for every pair, apply the epilogue, store once
+      (ai_ops_brgemm_single_building_block). Prefetch the next pair's blocks while
+      computing the current one (`_mm_prefetch(next_B + 64*j, _MM_HINT_T0)` spread over the
+      k loop), and the next C tile into L2 (`_MM_HINT_T1`) near the end. For a batch of
+      independent small GEMMs, pass "next" pointers (a, b, c of the following GEMM) and
+      prefetch them; for the last one pass its own pointers so nothing out of bounds is
+      touched (the libxsmm convention).
+      Make M, N and K compile-time constants for the hot shapes (templates or a switch over
+      a few instantiations) so loops fully unroll and masks are constants: that is what
+      libxsmm's JIT does per shape, caching kernels in a hash keyed by the descriptor with
+      a thread-local last-hit entry so a repeated dispatch costs a compare.
+    rationale: |
+      The batch loop inside the kernel keeps C out of memory for the whole reduction; the
+      shape specialization removes the loop and tail overhead that dominates small blocks
+      (LIBXSMM targets (M*N*K)^(1/3) up to about 64-80; larger GEMMs are tiled into it).
+      Even for a compiler-vectorized loop, sizes as compile-time constants help: in the TPP
+      paper they gave icc 1.3x on softmax and 1.9x on layernorm over runtime bounds; an
+      application whose shapes are known only at run time (CP2K's block-sparse DBCSR,
+      EDGE's 9 x 35 by 35 x 15 integrators) gets that by specializing at run time (JIT).
+    pattern_after: |
+      template <int MR, int NR>   // MR x NR tile, NR a multiple of 16
+      void brgemm(int nblk, const float *const *A, const float *const *B, long K, float *C, long ldc, bool beta0);
+      // conv: A[i] = W + offw[i], B[i] = I + offi[i] for i over (cb, r, s); FC: stride form
+
+  - id: ukernel_vnni_low_precision_dots
+    name: bf16 and int8 dot products read pairs/quads along K -- pack for them, fix the int8 signs
+    stage: device_specific
+    applies_to: [cpu, cpp, bf16, int8, vnni, avx512_bf16, avx512_vnni, avx_vnni, gemm]
+    description: |
+      - bf16 (AVX512_BF16): `_mm512_dpbf16_ps(acc, a, b)` multiplies 16 lane pairs and
+        adds both products to fp32 lane accumulators. One operand is broadcast as a pair
+        (copy the pair into a 32-bit local -- `uint32_t p; memcpy(&p, &A[i][k], 4);
+        _mm512_set1_epi32(p)` -- not `*(const int *)&A[i][k]`, which breaks strict
+        aliasing and may be misaligned), reinterpreted as `__m512bh`; the other
+        is VNNI-packed: Bv[K/2][N][2], i.e. for each column the two consecutive k values
+        side by side. Pack weights to this layout once; K odd gets one zero pad.
+      - int8 (AVX512_VNNI / AVX-VNNI): `_mm512_dpbusd_epi32(acc, u8, s8)` sums 4 products
+        per lane into int32; the packed operand is [K/4][N][4]. The first operand must be
+        unsigned: for signed activations either add 128 (u8 = x + 128) and subtract
+        128 * colsum(W) per output column (colsum precomputed at load), or move the sign
+        to the other operand (|w| as u8 and sign(w)*x as s8, see lowbit_sign_onto_activation).
+        CPUs with `avx_vnni_int8` (and AMX `tdpbssd`) have signed x signed
+        (`_mm256_dpbssd_epi32`) and need neither.
+      - When weights arrive flat (no VNNI order) and must not be repacked, pack on the fly
+        with `vpunpcklwd`/`vpunpckhwd` of two k rows (bf16) and software-pipeline the pack
+        with the dot products of the previous step; or compute with the flat order and
+        permute the accumulators once at the end (nano-kernels paper).
+      - int8 accumulators overflow no earlier than about 2^31 / (127*255) ~ 66000 products
+        per lane for u8 x s8; int16 (`vpdpwssd`) chains are limited much sooner: split the
+        reduction and convert to fp32 between chunks (as the SC18 int16 conv did).
+    rationale: |
+      A dot-product instruction does 2x (bf16) or 4x (int8) the multiply-adds of an fp32
+      FMA per lane; the packed order is what lets one load feed it.
+
+  - id: ukernel_bf16_without_hardware
+    name: Use bf16 data on CPUs without bf16 instructions (AVX2, AVX-512F)
+    stage: dtype_fix
+    applies_to: [cpu, cpp, bf16, avx2, avx512, conversion, rounding]
+    description: |
+      bf16 -> fp32 is exact and cheap: zero-extend to 32 bits and shift left by 16
+      (`_mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16)`). On a VNNI pair (one 32-bit
+      lane holding k and k+1), get both without unpacking: even = `slli_epi32(v, 16)`,
+      odd = `and_si(v, 0xFFFF0000)`; FMA the odd half with the broadcast of A[k+1] and the
+      even half with A[k] into the same accumulators (AVX-512F or AVX2: a 32-bit load and an
+      AND / a shift). The TPP paper's sequence (Fig. 4) does the odd half on the load:
+      `_mm512_maskz_loadu_epi16(0xAAAAAAAA, p)` zeroes the low 16 bits of every lane, so the
+      load itself yields fp32 values; the broadcast pair gets
+      `_mm512_maskz_mov_epi16(0xAAAAAAAA, _mm512_set1_epi32(pair))`; then an unmasked load
+      plus `slli_epi32(.., 16)` gives the even half. Masked 16-bit loads and moves need
+      AVX-512BW: guard that variant with `__AVX512BW__` and keep the AND form for
+      AVX-512F-only parts. Two rounds of
+      plain fp32 FMAs on the same accumulators reproduce `vdpbf16ps` bit-accurately at
+      close to fp32 peak with half the operand bytes; libxsmm emulates AMX bf16 the same
+      way for accuracy studies on machines without it. fp32 -> bf16 with round to nearest
+      even: `u += 0x7FFF + ((u >> 16) & 1); bf = u >> 16`, with NaNs kept quiet
+      (`(u & 0x7FFFFFFF) > 0x7F800000` -> `(u >> 16) | 0x40`); AVX512_BF16 has
+      `_mm512_cvtne2ps_pbh`. Truncation (taking the high half) is a biased rounding:
+      fine for a scratch copy, wrong for weights written back every step.
+      For fp32 accuracy from bf16 hardware, split x = hi + lo (two bf16 parts) and run both
+      against the bf16 weights (amx_fp32_accuracy in frameworks/native/patterns.yaml);
+      libxsmm offers the same as DECOMP_FP32_TO_BF16X2/X3 transforms.
+    rationale: |
+      Keeping weights in bf16 halves the bytes a bandwidth-bound kernel reads, even when
+      the arithmetic is fp32.
+      reference: bf16 GraphSAGE training with emulated bf16 BRGEMM on a CPU without bf16
+      FMAs was 1.66x faster than fp32, from the halved bytes of the aggregation (TPP paper).
+
+  - id: ukernel_transpose_shuffle_network
+    name: Transpose and VNNI reformatting through a log2(VL)-stage shuffle network
+    stage: device_specific
+    applies_to: [cpu, cpp, transpose, vnni, avx512, avx2, neon, sve, attention, packing]
+    description: |
+      A VL x VL block held in VL registers is transposed in log2(VL) stages, each doubling
+      the interleave width (32-bit, 64-bit, 128-bit, 256-bit) and the distance between the
+      paired registers. AVX-512 fp32: 16 x 16 (256 elements) in 4 stages of 16 shuffles,
+      64 instructions, using all 32 registers. 4 x 4 fp32 is two stages:
+      `_mm_unpacklo/hi_ps` then `_mm_unpacklo/hi_pd` on x86, `vtrn1q/vtrn2q_f32` then
+      `vtrn1q/vtrn2q_f64` on AArch64. Non-square or edge blocks: masked loads (or zeroed
+      registers), transpose the zeros too, masked stores. Larger transposes are outer loops
+      over this kernel. CPUs usually have a single shuffle port: do the first stage with
+      broadcast loads, which run on the load ports in parallel. VNNI formatting
+      ([K][N] -> [K/2][N][2] or [K/4][N][4]) and VNNI-to-VNNI-transpose are the same
+      network with 16- or 8-bit elements (`vpunpcklwd`/`vpunpckhwd`, `vpunpcklbw`).
+    rationale: |
+      Element-wise transposes are scalar loads and stores; the network keeps the block in
+      registers. Attention needs K^T (and its VNNI form in bf16) on every call, so this is
+      on the hot path, not setup.
+    pattern_after: |
+      __m128 r0 = _mm_loadu_ps(in + 0*ldi), r1 = _mm_loadu_ps(in + 1*ldi);
+      __m128 r2 = _mm_loadu_ps(in + 2*ldi), r3 = _mm_loadu_ps(in + 3*ldi);
+      __m128 t0 = _mm_unpacklo_ps(r0, r1), t1 = _mm_unpackhi_ps(r0, r1);
+      __m128 t2 = _mm_unpacklo_ps(r2, r3), t3 = _mm_unpackhi_ps(r2, r3);
+      _mm_storeu_ps(out + 0*ldo, _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(t0), _mm_castps_pd(t2))));
+      _mm_storeu_ps(out + 1*ldo, _mm_castpd_ps(_mm_unpackhi_pd(_mm_castps_pd(t0), _mm_castps_pd(t2))));
+      _mm_storeu_ps(out + 2*ldo, _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(t1), _mm_castps_pd(t3))));
+      _mm_storeu_ps(out + 3*ldo, _mm_castpd_ps(_mm_unpackhi_pd(_mm_castps_pd(t1), _mm_castps_pd(t3))));
+
+  - id: ukernel_amx_tile_kernel
+    name: AMX -- a 2x2 tile kernel with the configuration hoisted per thread
+    stage: device_specific
+    applies_to: [cpu, cpp, amx, bf16, int8, gemm, tiles]
+    description: |
+      Eight tiles: 4 accumulators (each 16 x 16 fp32/int32), 2 A tiles (16 rows x 64
+      bytes: 32 bf16 or 64 int8 along K), 2 B tiles (VNNI: 16 rows of k pairs/quads x 16
+      columns). That is a 32 x 32 output per call and two loads per tile multiply. Load the
+      configuration once per thread per parallel region (all eight tiles 16 rows x 64
+      bytes), not per call -- libxsmm's NO_SETUP_TILECONFIG / NO_RESET_TILECONFIG flags exist
+      for exactly that -- and `_tile_release()` at the end of the region. A weight tile read
+      once per pass can be loaded with `_tile_stream_loadd` (no L1 allocation) while the
+      reused tiles use `_tile_loadd`. Keep the B (weight) tiles VNNI-packed at load. M or N
+      not a multiple of 16: configure fewer rows / bytes for an edge kernel (a second
+      configuration), or pad the packed operand. Each tile multiply consumes 32 bf16 (64
+      int8) of K: zero-pad K of both A and B to that multiple when packing (with the
+      strides of the padded buffers), or run the K tail with a configuration of fewer
+      A bytes per row and B rows -- the loop below assumes K % 32 == 0 and reads past
+      unpadded operands otherwise.
+    rationale: |
+      bf16 tile multiplies offer up to 16x the FLOPs per cycle of fp32 AVX-512 FMAs
+      (TPP paper), so everything around them (packing, configuration, epilogue) becomes
+      the cost. A tile configuration costs about as much as several tile multiplies;
+      reconfiguring per call is a large overhead for small tiles. Fixed costs (configure, pack, combine) mean
+      AMX pays only above a token/row threshold (amx_threshold_by_work in
+      frameworks/native/patterns.yaml).
+    pattern_after: |
+      typedef struct { uint8_t palette, start_row, rsvd[14]; uint16_t colsb[16]; uint8_t rows[16]; } tilecfg;
+      tilecfg cfg = {.palette = 1};
+      for (int t = 0; t < 8; ++t) { cfg.rows[t] = 16; cfg.colsb[t] = 64; }
+      _tile_loadconfig(&cfg);                       // once per thread per region
+      // A: bf16 [M][K] row-major (lda elements); Bv: bf16 VNNI [K/2][N][2]; K zero-padded to a multiple of 32
+      for (m0, n0 tiles of 32 x 32) {
+        _tile_zero(0); _tile_zero(1); _tile_zero(2); _tile_zero(3);
+        for (long k0 = 0; k0 < K; k0 += 32) {
+          _tile_loadd(4, A + m0*lda + k0, lda*2);
+          _tile_loadd(5, A + (m0+16)*lda + k0, lda*2);
+          _tile_loadd(6, Bv + ((k0/2)*N + n0)*2, N*4);
+          _tile_loadd(7, Bv + ((k0/2)*N + n0 + 16)*2, N*4);
+          _tile_dpbf16ps(0, 4, 6); _tile_dpbf16ps(1, 4, 7);
+          _tile_dpbf16ps(2, 5, 6); _tile_dpbf16ps(3, 5, 7);
+        }
+        _tile_stored(0, C + m0*ldc + n0, ldc*4);        // ... and tiles 1-3; epilogue from L1
+      }
+      _tile_release();
+
+  - id: ukernel_vector_transcendentals
+    name: exp, tanh, sigmoid, GELU and reciprocals as short FMA sequences, checked against the tolerance
+    stage: device_specific
+    applies_to: [cpu, cpp, exp, tanh, sigmoid, gelu, softmax, avx512, avx2, approximation]
+    description: |
+      Three techniques from the TPP paper (section 3.3.2) and libxsmm's generators
+      (src/generator_common_x86.c):
+        - Taylor/minimax polynomial after range reduction, for exp: clamp x to
+          [-87.3365, 88.7228]; e^x = 2^(x*log2 e) = 2^n * 2^f with n integer; the paper's
+          version evaluates 2^f with a degree-3 polynomial (3 FMAs) and applies 2^n with
+          `_mm512_scalef_ps`. libxsmm's more accurate exp_ps_5dts: n = round(x*log2 e),
+          r = x - n*ln2 (one FNMADD), p = c0 + r*(c1 + r*(c2 + r*(c3 + r*(c4 + r*c5)))) with
+          c = {1.0000001, 1.0, 0.4999887, 0.1666650, 0.0419175, 0.0083691}; result p * 2^n.
+          Apply 2^n with `_mm512_scalef_ps(p, n)` where available. Building 2^n directly
+          as ((int)n + 127) << 23 overflows at the top of the range (x = 88.5 gives n = 128,
+          an infinity although e^88.5 is finite) and flushes at the bottom: split the
+          exponent, p * 2^(n - n/2) * 2^(n/2), each factor built with the shift. On NEON
+          (no scalef) convert n with round-to-nearest (`vcvtnq_s32_f32`, matching the
+          rounding that produced n), not `vcvtmq_s32_f32`, which rounds down and can
+          disagree with r = x - n*ln2.
+        - Pade rational [7/8] for tanh (two asymptotes defeat a low-degree Taylor
+          polynomial): x2 = x*x; numerator and denominator by Horner FMAs in x2, numerator
+          times x; result = num * `_mm512_rcp14_ps(den)` (no divide); then blend +1 / -1
+          where x is above / below the saturation bounds (two compare masks). Sigmoid via
+          sigmoid(x) = (tanh(x/2) + 1) / 2.
+        - Piecewise minimax for tanh and GELU: 16 intervals, a polynomial with three
+          looked-up coefficients (c0, c1, c2) per interval; the interval index comes from the exponent
+          and top mantissa bits of |x| (`_mm512_range_ps` then an AND); each coefficient
+          is looked up with `_mm512_permutexvar_ps(idx, c_reg)` from one register holding
+          its 16 values; Horner FMAs. Reconstruct negative inputs per function: tanh is
+          odd, so XOR the sign of x back in; GELU is not (GELU(-5) ~ 0, not -5): use
+          GELU(-|x|) = GELU(|x|) - |x| (from GELU(x) = x*Phi(x)), or give negative inputs
+          their own intervals. NEON: byte
+          table lookups (`vqtbl4q_u8`) over 4 registers per coefficient (12 in all),
+          indices converted from 32-bit to byte addresses; extra moves because NEON FMA
+          destroys an input.
+        - 1/x and 1/sqrt(x): `vrcp14ps` / `vrsqrt14ps` (14 bits) plus one Newton step
+          (y = y*(2 - x*y); y = y*(1.5 - 0.5*x*y*y)) for ~fp32 accuracy. The reciprocal
+          estimate differs between CPU generations; it moves the last bits, not the
+          saturated regions.
+      `LIBXSMM_FAST_MATH_OFF=1` switches all of these to IEEE divide/sqrt and the most
+      accurate exp: the same decision a hand kernel makes per op, by its check's tolerance.
+    rationale: |
+      A libm call per element stops vectorization and dominates softmax, GELU and SiLU
+      epilogues; a 6-FMA polynomial is within a few ulp.
+      reference: in BERT-large training, fused GELU and dropout with these approximations
+      ran 10-360x faster than the unfused framework operators (TPP paper). Where the gate is exact (bitwise
+      against a scalar reference) the approximation is a precision change: check it with a
+      sweep first (vector_libm_exactness in frameworks/native/patterns.yaml).
+    pattern_after: |
+      static inline __m512 exp_ps(__m512 x) {
+        x = _mm512_max_ps(_mm512_min_ps(x, _mm512_set1_ps(88.7228394f)), _mm512_set1_ps(-87.3365479f));
+        const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269502f)),
+                                              _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693147182f), x);
+        __m512 p = _mm512_set1_ps(0.00836914871f);
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.0419175066f));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.166665047f));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.499988705f));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+        p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.00000012f));
+        return _mm512_scalef_ps(p, n);
+      }
+
+  - id: ukernel_libxsmm_when_linkable
+    name: When the build may link libxsmm, dispatch its BRGEMM and TPP kernels instead of writing them
+    stage: device_specific
+    applies_to: [cpu, cpp, libxsmm, brgemm, tpp, jit, amx, bf16, int8, mxfp4]
+    description: |
+      The API (documentation/libxsmm_tpp.md): create a shape, dispatch once (JIT, cached),
+      call many times.
+        - GEMM/BRGEMM: `libxsmm_create_gemm_shape(m, n, k, lda, ldb, ldc, a_type, b_type,
+          c_type, comp_type)`, `libxsmm_dispatch_brgemm(shape, flags, prefetch, brconfig)`;
+          `brconfig.br_type` = LIBXSMM_GEMM_BATCH_REDUCE_STRIDE / _OFFSET / _ADDRESS; the
+          `_ext` variant fuses unary argops (e.g. ReLU with a bitmask on C) and binary
+          postops (e.g. column bias). Flags: BETA_0, VNNI_A / VNNI_B, TRANS_A / TRANS_B,
+          NO_SETUP_TILECONFIG / NO_RESET_TILECONFIG (hoist AMX config: one extra call
+          configures, the hot calls skip it), ALIGN_C_NTS_HINT (streaming C stores),
+          DECOMPRESS_A_VIA_BITMASK (sparse A expanded in-kernel with popcnt + vpexpand),
+          USE_COL_VEC_SCF / USE_COL_VEC_ZPT (per-row scales and zero points of quantized A).
+        - Mixed and low precision A x B in the generator: bf16, f16, bf8/hf8, int8, i4 x i8,
+          i2 x i8, i1 x i8 (with INTLV_A_FORMAT | VNNI_A), bf8 x bf16, MX types (mxfp4 x
+          bf16/fp32/i8, MX int8/fp8/fp6/fp4 block-scaled, nvfp4 on newer ISAs).
+        - Unary TPPs: RELU / GELU / TANH / SIGMOID / EXP and their inverses (backward),
+          REDUCE_X_OP_ADD/MAX, REDUCE_X_X2_OP_ADD (sum and sum of squares at once), the
+          TRANSFORM_NORM_TO_VNNI2/VNNI4/VNNI8 packing and transposes, QUANT/DEQUANT,
+          DROPOUT, STOCHASTIC_ROUND, GATHER/SCATTER. Binary: ADD, MUL, SUB, DIV, MAX, MIN,
+          comparisons. Matrix equations (meqn) fuse a tree of them (LayerNorm, softmax, the
+          BN forward equation) into one kernel per block.
+      A shape it cannot express (operands over 2 GiB, too much stack scratch) silently gets
+      a reference kernel: `LIBXSMM_VERBOSE=2` reports it.
+    rationale: |
+      The generators already encode the register-blocking, remainder, prefetch and
+      low-precision decisions per ISA (x86 up to AMX, AArch64 NEON/SVE/SME, RISC-V); a trial
+      that may link it spends its effort on the loop nest and fusion instead.
+    prerequisites:
+      - The harness allows the dependency (the library is installed, or vendored and built
+        by the trial's build); otherwise copy the recipe, not the call.
+
+  - id: lowbit_int2_vnni4_unpack
+    name: 2-bit weights -- interleave at load so shift + mask + one shuffle yields VNNI int8
+    stage: device_specific
+    applies_to: [cpu, cpp, int2, quantization, vnni, avx512, avx2, gemv, decode]
+    description: |
+      Lay the 2-bit codes out at load so that one 32-bit lane of the unpacked result holds
+      the 4 consecutive k values of one output row (the VNNI4 order of vpdpbusd/vpdpbssd)
+      and a vector holds 16 (AVX-512) or 8 (AVX2) rows: each packed byte holds 4 codes that
+      land in the same byte position of 4 different unpacked vectors (e.g. 4 k-quads of
+      the same rows; the paper blocks 32 rows x bk of K this way). Then
+      per 64 bytes loaded: 4 shifts (`vpsrld` by 0, 2, 4, 6) and ANDs with 0x03 give four
+      vectors of codes in 0..3, a `vpshufb` with a 16-byte table maps each code to its
+      signed int8 value (or subtracts the zero point), and `vpdpbssd` (or `vpdpbusd` with
+      the sign handling of ukernel_vnni_low_precision_dots) accumulates against int8
+      activations quantized per group (lowbit_int8_activations). Apply the group scales
+      once per group in fp32.
+    rationale: |
+      Every instruction spent per byte lowers the decode rate that bounds low-bit GEMVs on
+      few cores (ai_ops_low_bit_roofline); an interleave that needs no cross-lane permute
+      keeps the unpack at about a dozen instructions per 256 weights.
+      reference: about 7x over a bf16 GEMV and 2.2x over bitnet.cpp on x86 (2025 paper).
+
+  - id: lowbit_ternary_bitmap_format
+    name: Ternary weights as a presence bitmap plus compacted signs, expanded with masks
+    stage: device_specific
+    applies_to: [cpu, cpp, ternary, bitnet, quantization, avx512, avx2, fp16, gemv]
+    description: |
+      Format per 32 weights: a 32-bit presence mask (non-zero weights), the sign bits of
+      the non-zeros only (compacted), and a scale. AVX-512: expand the compacted signs to
+      their positions with `_pdep_u32(signs, presence)`, move both to mask registers
+      (`kmov`), build the weight vector with masked moves of +scale / -scale
+      (`_mm512_mask_mov_epi16` on fp16 lanes, zero elsewhere), and FMA against a broadcast
+      activation (`vfmadd231ph` with `{1to32}`, AVX512_FP16). AVX2: turn the bits into two
+      byte masks (present, negative) with a `vpshufb` byte broadcast and `vpcmpeqb` against
+      a bit-select constant, form int8 weights in {-1, 0, +1} with byte adds (e.g. 2*neg -
+      present on 0/-1 masks), and use int8 dot products. Bytes per 32 weights: 4 + 4*(1-z)
+      + 0.5 (z = zero share).
+    rationale: |
+      Fewer bytes than 2-bit codes when many weights are zero, at the price of a costlier
+      decode: it wins when memory bounds the kernel and loses where per-core bandwidth is
+      high (ai_ops_low_bit_roofline).
+
+  - id: lowbit_mxfp4_scale_folded_table
+    name: MXFP4 -- one 16-entry table per power-of-two scale, indexed by vpermps
+    stage: device_specific
+    applies_to: [cpu, cpp, mxfp4, fp4, quantization, avx512, gemv, moe]
+    description: |
+      E2M1 codes times an E8M0 (power-of-two) block scale are exact in fp32, so precompute
+      T[256 scales][16 codes] (16 KB) at startup. At load, interleave each 128-code block
+      so element 16*s + l sits in nibble s of 32-bit lane l. Inner loop per 128 codes: one
+      64-byte load, then 8 times `_mm512_srli_epi32(w, 4*s)` and
+      `_mm512_permutexvar_ps(idx, T[scale_of_block])` -- vpermps reads only the low 4 index
+      bits, so no mask is needed -- and an FMA with the matching 16 activations into one of
+      4 accumulators. The 128 codes are four 32-code blocks with independent scales: step s
+      covers elements 16s..16s+15, so it takes the table of block s/2
+      (`T[scales[(i + 16*s) / 32]]` in kimi-k3-in-c's mxfp4_rows). Prefetch the packed codes
+      about 512 bytes ahead and the scales a few
+      rows ahead. A bf16 variant duplicates each table entry (T16[256][32]) so `vpermw`
+      can ignore the next nibble's bit and feed `vdpbf16ps`. GGUF MXFP4 blocks (low nibble
+      = j, high = j+16) are only reordered, never re-quantized. Nibble order is a
+      convention: test it with a fixture whose two halves differ.
+      libxsmm's AVX-512 path on parts without native FP4 does `vpsraw` by 4 plus `vpermb`
+      through a 64-byte LUT to fp8 and uses the 8-bit dot product.
+    rationale: |
+      Bit-identical to dequantize-then-matmul, at the 4-bit byte count; dequantizing an
+      expert to fp32 first moves several times more bytes than the GEMV it feeds.
+
+  - id: lowbit_codebook_gather_gfni_signs
+    name: Codebook (IQ-style) weights -- gather from a small grid, signs and parity with GFNI
+    stage: device_specific
+    applies_to: [cpu, cpp, gguf, iq2_xs, iq3_xxs, quantization, avx512, gfni, gather]
+    description: |
+      llama.cpp's IQ2_XS stores per 8 weights a 9-bit index into a 512-entry grid of 8
+      magnitudes plus 7 sign bits (the 8th sign is their parity). In registers:
+        - magnitudes: `_mm512_i32gather_epi64(idx & 511, grid, 8)` gives 8 magnitudes per
+          index (64 per instruction for 8 indices); the grid stays in L1;
+        - signs: `vpshufb` collects the high bytes, one `_mm_gf2p8affine_epi64_epi8` with
+          a constant bit matrix moves the 7 bits into place and computes the parity bit,
+          giving a 64-bit sign mask; negate with `_mm512_mask_sub_epi8(mag, neg, 0, mag)`;
+        - IQ3_XXS: `_mm512_i32gather_epi32` over its grid; `_pdep_u64(bits, 0x7F7F7F7F)`
+          spreads four 7-bit sign groups into bytes before the same GFNI parity step.
+      Without GFNI: a shift/xor parity tree. Keep the GGUF bytes as stored and check the
+      fused row against ggml's dequantize_row_* bit for bit.
+    rationale: |
+      For codebook formats a gather from an L1-resident grid plus a mask negate is cheaper
+      than chains of shuffles, and GFNI computes the implied sign bit in one instruction.
+
+  - id: lowbit_sign_onto_activation
+    name: Unsigned magnitudes x signed activations in vpdpbusd, sub-block scales in vpdpwssd
+    stage: device_specific
+    applies_to: [cpu, cpp, int8, vnni, quantization, avx512_vnni, gguf, kquant]
+    description: |
+      vpdpbusd multiplies unsigned by signed bytes. When weights decode to unsigned
+      magnitudes plus a sign mask, move the sign to the activation instead of the weight:
+      `xs = _mm512_mask_sub_epi8(x, neg, zero, x)`, `dp = _mm512_dpbusd_epi32(zero, mag, xs)`.
+      This needs activations in the symmetric range [-127, 127] (scale = amax / 127): byte
+      negation wraps -128 to -128. For full-range int8 activations use the offset form of
+      ukernel_vnni_low_precision_dots instead.
+      When each 16- or 32-weight sub-block has a small integer scale and |dp| fits int16,
+      apply it in integers in the same step: `iacc = _mm512_dpwssd_epi32(iacc, dp,
+      scale_lanes)`. vpdpwssd multiplies both signed 16-bit halves of each lane, and a
+      negative dp has 0xFFFF in its high half, so scale_lanes must hold the scale in the low
+      16 bits and zero in the high 16 bits of every lane (an int32 scale below 32768, as
+      `_mm512_permutexvar_epi32` broadcasts it to the right lanes, satisfies that; a
+      16-bit broadcast of the scale does not). One fp32 FMA per super-block then applies
+      d_weight * d_activation. Activations are quantized per 256 (or per the weight's
+      block) with round-to-nearest-even (`vcvtps2dq`, matching lrintf).
+    rationale: |
+      Keeps the whole sub-block combine in integer units and leaves one float operation per
+      super-block, so the integer dot product stays the bound.
+
+  - id: lowbit_amx_on_stored_blocks
+    name: AMX int8 directly on stored quantized blocks, without repacking
+    stage: device_specific
+    applies_to: [cpu, cpp, amx, int8, gguf, q8_0, quantization, small_batch]
+    description: |
+      A tile load takes a base and a row stride, so a tile can read int8 codes straight out
+      of a block format whose codes are contiguous within each block: for Q8_0 (34-byte
+      blocks: fp16 scale, 32 int8), a 16-row A tile of one block column is
+      `_tile_loadd(t, w_row0 + b*34 + 2, row_bytes)`. Activations are quantized per 32
+      into a VNNI-quad B tile (k quads x tokens); `_tile_dpbssd` gives exact int32 block
+      sums per (row, token); the epilogue applies d_w * d_x per block in fp32. Cache the
+      tile configuration per thread and reissue it only when the token count or the
+      edge-row count changes.
+    rationale: |
+      The int32 sum per block is exact, so the result per (row, token) does not depend on
+      how many tokens are in the batch or how rows are split -- batched verification of
+      speculative tokens then reproduces one-token decode exactly.
+
+  - id: lowbit_decoded_panel_in_l2
+    name: Prefill -- decode a weight panel once into L2, stream every token block through it
+    stage: memory_access
+    applies_to: [cpu, cpp, amx, bf16, quantization, prefill, gemm, blocking]
+    description: |
+      For many tokens, each thread takes (row block, token block) tasks; per K chunk it
+      decodes the weight panel to bf16 (scales folded) into a per-thread buffer, then runs
+      every token tile against it with AMX (2x2 tiles). Pick blocks in this order: the
+      largest token block first (each panel is decoded once per token block), then the
+      fewest row blocks such that panel + C + activations fit the L2 budget (about 85-90% of
+      the per-core L2 from `lscpu -C`), then require that at least ~90% of the threads get work
+      per round. Load the decoded weight tiles with `_tile_stream_loadd` (used once per
+      pass); pack the activations once per call into VNNI tiles (`cvtne2ps_pbh` plus a
+      16x16 dword transpose).
+    rationale: |
+      Decode cost scales with (weights x token blocks); arithmetic with (weights x tokens).
+      Large token blocks make the decode negligible; the L2 bound keeps the panel resident.
+
+  - id: lowbit_prefetch_distance_for_short_streams
+    name: Short, scattered weight streams need a much longer software prefetch
+    stage: memory_access
+    applies_to: [cpu, cpp, prefetch, moe, gemv, bandwidth, quantization]
+    description: |
+      A routed expert's rows are a few hundred KB per (expert, thread) at unrelated
+      addresses: the hardware prefetcher ramps up too late for each new stream. Issue
+      `_mm_prefetch(p + D, _MM_HINT_T0)` (two lines per 256-weight block) with D swept over
+      512..4096 bytes; long sequential rows (dense layers) need little or none. Sweep D per
+      stream type, not once globally.
+    rationale: |
+      reference: raising the expert-GEMV prefetch distance from 512 to 4096 bytes raised a
+      2-socket node's expert-phase bandwidth by about 44% (kimi-k3-in-c).

@@ -25,7 +25,7 @@
  * there, reading the same layouts. Left out from the source: K split across groups of
  * threads with a reduction when K dominates (K_layers), each round's blocks stored
  * contiguously ("round-major"), prefetching the next output tile, and its block-size
- * heuristics and performance model. */
+ * heuristics and performance model; knowledge_base/cpp/cpu/prefill_gemm_sfc.yaml has them. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>

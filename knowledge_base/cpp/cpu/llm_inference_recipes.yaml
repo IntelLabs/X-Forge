@@ -1,0 +1,399 @@
+# CPU LLM inference engines in C/C++: what to compute per token count, MoE, attention and
+# caches, exact speculative decoding, and tensor parallelism across sockets and nodes.
+# The engine-level rules (one parallel region per step, a spinning pool, activation arena,
+# fused projections, low-bit formats) are in frameworks/native/patterns.yaml; the kernels
+# in cpp/cpu/ai_microkernels.yaml.
+#
+# Source: kimi-k3-in-c (github.com/libxsmm/kimi-k3-in-c), a C engine for a large MoE
+# model (linear-attention + gated MLA layers, 896 routed experts, top-16):
+#   - branch xeon_dist_magic: batch-1 exact decode across 8-16 dual-socket Xeon nodes,
+#     one-sided sequence-tagged allgathers over MPI RMA and UCX (src/par/k3_mpi.c,
+#     src/core/k3_ops.c, docs/REPRODUCE-TP.md);
+#   - branch feauture_run_2bit_llamacpp_frontend_mtp: GGUF 2-bit experts used in place,
+#     AMX prefill, batch-invariant small-T kernels, speculative decoding with a block draft
+#     model, a llama.cpp frontend (src/core/k3_gq.c, k3_amx.c, k3_ops.c, src/cli/k3_run.c,
+#     integrations/llama.cpp/, docs/LLAMACPP-SERVE.md).
+# "reference:" lines are that project's measurements on its machines, given as ratios; they are
+# not predictions for this host.
+
+patterns:
+  - id: llm_kernel_by_token_count
+    name: Pick the matmul kernel by the number of tokens in the call
+    stage: algorithmic
+    applies_to: [cpu, cpp, llm, gemv, gemm, amx, decode, prefill, speculative]
+    description: |
+      One linear layer, four regimes, each with its own kernel, selected per call:
+        - T = 1 (decode): a GEMV streaming the weights, rows split over threads, several
+          accumulators, block-quantized int8 activations for low-bit weights.
+        - 2 <= T <= ~8 (speculative verification, small batches): decode each weight chunk
+          once and feed it to every token's own accumulators (lane-per-token, compile-time
+          unrolled for G = 1..4 tokens per pass); block rows so X stays in L2.
+        - T <= ~16 with int8 activations: AMX int8 on the stored blocks
+          (lowbit_amx_on_stored_blocks).
+        - T >= ~32 (prefill): AMX bf16 GEMM over weight panels decoded once into L2
+          (lowbit_decoded_panel_in_l2).
+      The crossovers are measured on the host (an env override per threshold makes the sweep
+      cheap); the router and anything that selects (top-k) stays fp32 on every path.
+    rationale: |
+      Memory bounds T = 1, decode work bounds small T, the matrix units pay only once their
+      fixed costs are amortized: no single kernel is near its bound in all four.
+
+  - id: llm_batch_invariant_reductions
+    name: Make every reduction's order independent of threads, ranks and token count
+    stage: analysis
+    applies_to: [cpu, cpp, llm, determinism, reproducibility, speculative, tensor_parallel]
+    description: |
+      - Each output row is computed by exactly one thread, never split along K across
+        threads or ranks (no cross-thread reduction).
+      - Within a row, a fixed accumulator assignment and fixed final tree: element i goes
+        to lane i%16 of accumulator (i/16)%4, then (a0+a1)+(a2+a3), then 512->256->128->
+        scalar.
+      - Per-token accumulators in multi-token kernels, so token t's sum is the same as when
+        it is alone.
+      - Norm statistics as fixed 128-element chunk sums in double, combined in chunk order.
+      - Integer block sums (exact) before any float scaling.
+      - Build with `-ffp-contract=off` and without `-ffast-math` when outputs are compared
+        byte for byte.
+    rationale: |
+      Then logits are byte-identical at any thread count and tensor-parallel size, and
+      across token counts as long as every count takes kernels with the same arithmetic
+      (same activation quantization, same integer block sums, same combine order): a
+      dumped-logits `cmp` is a regression test, and batched verification of draft tokens
+      gives exactly the tokens plain decoding would (llm_exact_speculative_decoding). A
+      token count that switches to a different arithmetic -- e.g. a bf16 AMX prefill GEMM
+      after int8-activation decode kernels -- is not bit-identical: keep verification
+      batches below that threshold, and check such paths against a tolerance instead.
+      reference: identical logits at 1, 3, 16 and 32 ranks.
+
+  - id: llm_team_sync_costs
+    name: One SPMD region per layer, a dissemination barrier, and barrier-free producer/consumer
+    stage: device_specific
+    applies_to: [cpu, cpp, openmp, barrier, threads, decode, llm]
+    description: |
+      Concrete forms of decode_single_region / spinning_pool (frameworks/native/patterns.yaml):
+        - Open the parallel region only when not already in one (a macro that runs the body
+          directly inside a team), so one layer is one region and the same code runs serially.
+        - Dissemination barrier: one flag per (thread, round), each on its own 64-byte line
+          (a flag shared by all rounds lets the epoch received in round 0 also satisfy
+          round 1 before that round's partner arrives). In round r, thread i stores its
+          epoch with release semantics into flag[(i + 2^r) mod n][r] and spins with acquire
+          loads on flag[i][r]; epochs only grow and are compared wrap-safely
+          ((int)(flag - e) < 0), so a stale flag never releases a later barrier. Every
+          thread of the full team must call it equally often; use it only for the full
+          team and fall back to `omp barrier` otherwise (kimi-k3-in-c's k3_team_barrier).
+        - A thread that produced rows [r0, r1) consumes the same rows next (activation,
+          residual add, short convolution, decay) with no barrier.
+        - Norms in three parts: partial sums of squares fused into the producer, one
+          barrier, then every thread computes the statistic itself and scales its own slice.
+        - Partial-sum buffers in a ring of 4, rotated per call: a slot is rewritten only
+          after two later barriers, so no extra barrier protects it.
+        - Per-thread scratch per slot, grown by doubling, 64-byte aligned, never freed: no
+          allocation in steady state.
+    rationale: |
+      reference: on a 64-core socket a fork cost about 3x an OpenMP barrier, and the
+      dissemination barrier was about 4x faster than GOMP's; time empty regions and barriers in
+      a loop to get both on this host.
+
+  - id: llm_moe_expert_row_spans
+    name: MoE decode -- spread the rows of all selected experts evenly over the threads
+    stage: memory_access
+    applies_to: [cpu, cpp, moe, gemv, decode, bandwidth, threads]
+    description: |
+      For T = 1, treat the selected experts' rows as one list (expert x rows) and give each
+      thread an equal contiguous share, so each thread streams at most a few long runs.
+      Synchronization: each thread applies the gate activation (SiLU/SwiGLU) to the gate/up
+      rows it produced itself, with no barrier in between; one team barrier after the
+      activation (in kimi-k3-in-c the tensor-parallel gather of the activations), because
+      the down projection's rows read the whole intermediate vector of their expert,
+      produced by other threads; and one barrier before the combine (sum of weight_j *
+      expert_j, per element, in top-k order), which reads every thread's down rows. What the
+      fusion removes is only the separate quantize step: each thread quantizes the
+      activations it reads itself, instead of a team-split quantize and a barrier per
+      matrix. For
+      2 <= T <= 8 group (token, slot) pairs by distinct expert, decode each expert's rows
+      once for its G tokens, and split work by G x rows. For prefill see
+      llm_moe_prefill_grouped.
+    rationale: |
+      Per-expert parallel regions (three calls per expert) or one task per expert leave the
+      team idle on short runs and uneven tasks.
+      reference: 48 small regions per layer reached under a fifth of the socket's measured read
+      bandwidth; one task
+      per expert ran at twice the makespan of the row-span split.
+
+  - id: llm_moe_prefill_grouped
+    name: MoE prefill -- grouped GEMMs per expert with padded token lists and work stealing
+    stage: algorithmic
+    applies_to: [cpu, cpp, moe, prefill, amx, gemm, load_balance]
+    description: |
+      Route all tokens, count tokens per expert, pad each expert's token list to a multiple
+      of the tile height (16, with -1 meaning a zero row), and run gate/up and down as
+      grouped GEMMs over (expert group, 128-row block) tasks taken from an atomic counter
+      (`__atomic_fetch_add`). Write the SiLU output directly in the
+      packed tile layout the down projection reads, so there is no separate pack. Under
+      tensor parallelism on one node, each rank packs its own K tiles into a node-shared
+      region and the GEMM reads peers' tiles where they are, instead of gathering whole
+      activations.
+    rationale: |
+      Routing is skewed at prefill; static per-expert tasks leave threads idle behind the
+      largest expert.
+
+  - id: llm_decode_attention_split_k
+    name: Decode attention split over (head, fixed position chunk), merged in chunk order
+    stage: algorithmic
+    applies_to: [cpu, cpp, attention, decode, mla, flash_decoding, determinism]
+    description: |
+      Split the cached positions into chunks of a fixed size (256) and run (head, chunk)
+      tasks across the team: each produces (running max, sum, partial output) with SIMD
+      scores over 16 positions and a vector exp; merge the chunks in chunk order. For a
+      few verification tokens (T <= 8) each chunk computes every token's partial while the
+      chunk is in cache, so the KV cache is streamed once, not T times. Chunk boundaries
+      depend only on positions, so results do not depend on threads, ranks or T.
+    rationale: |
+      A loop over heads alone leaves cores idle when heads < threads and reads the cache
+      once per token; split-K with position-determined chunks is parallel and exact.
+
+  - id: llm_mla_cache_form
+    name: MLA -- cache the expanded per-head K/V or the latent, depending on batch and context
+    stage: algorithmic
+    applies_to: [cpu, cpp, mla, kv_cache, attention, decode, deepseek]
+    description: |
+      Multi-head latent attention can cache the compressed latent (e.g. 512 + 64 rope per
+      position) and either re-expand it through kv_b every step or absorb kv_b into the
+      query and output projections; or cache the expanded per-head K and V. Re-expanding
+      is an O(context) matmul sweep per layer per token; the expanded cache is many times
+      larger but read like plain attention. A target model at batch 1 with long contexts
+      took the expanded cache (bf16, head-major over this rank's heads, rounded once when
+      written); a small draft model with short contexts took the absorbed latent form,
+      scoring tiles of 16 positions x 16 queries so each latent row is read once per 16
+      (token, head) queries.
+    rationale: |
+      The choice trades cache bytes per position against recompute per step; it flips with
+      context length, batch and how many heads share each latent row.
+
+  - id: llm_exact_speculative_decoding
+    name: Speculative decoding verified as one batch, exact, with replayed recurrent state
+    stage: algorithmic
+    applies_to: [cpu, cpp, speculative, mtp, draft, decode, recurrent, kv_cache]
+    description: |
+      - Draft: a small model (or MTP head) that reads the target's hidden states proposes a
+        block of N tokens in one forward; an n-gram drafter proposes only when every
+        historical continuation agrees.
+      - Verify: run the pending token plus the drafts as one T = N + 1 batch; accept the
+        longest prefix where argmax(row i) == draft[i], emit it plus the target's next
+        token. With batch-invariant kernels whose arithmetic matches decode's
+        (llm_batch_invariant_reductions) the output is byte-identical to plain decoding.
+      - Roll back: positional KV rows past the accepted length are simply overwritten later
+        (reset the length). Recurrent state (linear attention, SSM, short convolutions)
+        cannot be truncated: snapshot it before the verify pass, record each layer's
+        per-token recurrence inputs during it, and on partial acceptance restore the
+        snapshot and replay the first a + 1 positions of the verify batch -- the pending
+        token and the a accepted drafts -- with the same arithmetic (parallel over layers x
+        heads); replaying only the drafts leaves the state one token short, and with a = 0
+        the pending token alone must still be replayed. Re-forwarding them is the fallback.
+      - Behind a one-token API (a server that asks for one token at a time): draft and
+        verify inside the one-token request, return the first row, cache the verified
+        logits, and answer the next request from the cache when it asks for exactly the
+        drafted token at the next position.
+    rationale: |
+      Each verify pass reads the weights once for N + 1 tokens; a drafter that is often
+      wrong pays a replay per partial acceptance and can be slower than none.
+      reference: 2.28 tokens accepted per block of 3 drafts, about 1.5x decode speed,
+      output identical; an eager n-gram drafter ran at 0.91x on code.
+
+  - id: llm_quantized_activation_reuse
+    name: Quantize an activation once per team and reuse it across the projections that read it
+    stage: fusion
+    applies_to: [cpu, cpp, int8, quantization, qkv, projections, llm]
+    description: |
+      When q, k, v (or gate and up) read the same X, the whole team quantizes X once into
+      one of two static slots, then syncs; the following projections reuse the slot. Key
+      the reuse on (pointer, leading dimension, T, width, barrier count, team generation):
+      X can only change across a barrier, so an unchanged barrier count means the cached
+      quantization is valid; two slots prevent overwriting one that readers still use.
+    rationale: |
+      A per-projection quantize repeats the same pass and its barrier for every reader.
+
+  - id: llm_prefill_big_forwards
+    name: Prefill in large forwards so each weight is decoded once for many tokens
+    stage: algorithmic
+    applies_to: [cpu, cpp, prefill, quantization, moe, batching, llama_cpp]
+    description: |
+      Low-bit weights are decoded once per forward, so make prefill forwards as large as
+      memory allows (llama.cpp: `-b` and `-ub` 4096-8192), and size every per-forward
+      buffer (MoE chunk, exchange buffers) to the whole forward: a buffer that is too
+      small silently falls back to a slower path. Stop where attention's quadratic cost
+      dominates (two forwards of 8192 beat one of 16384 in the reference).
+    rationale: |
+      reference: about 24% more prefill throughput on an 8192-token prompt going from the
+      default batch
+      to `-b 8192`; an undersized exchange buffer made 8192-token forwards 35% slower than
+      4096-token ones.
+
+  - id: llm_tp_rows_allgather_only
+    name: Tensor parallelism for batch-1 decode -- shard output rows, replicate activations, allgather
+    stage: algorithmic
+    applies_to: [cpu, cpp, tensor_parallel, mpi, allgather, decode, determinism, numa]
+    description: |
+      Every sharded matmul computes only this rank's contiguous output rows (or heads), then
+      an allgather gives every rank the full vector; row-parallel layers (o_proj, down) also
+      split by output rows after gathering their input. No allreduce or reduce-scatter:
+      every output element has the single-process arithmetic, and norms need no
+      communication. MoE experts are split by rows inside each expert across all ranks (no
+      expert parallelism or all-to-all); each rank scores its slice of the router, the
+      scores are gathered in fp32 (they select experts), and every rank runs the same
+      deterministic top-k. Each rank loads only its rows (first-touched by its own threads).
+    rationale: |
+      At batch 1 activations are kilobytes and each collective is latency-bound, so twice
+      as many tiny allgathers can beat half as many allreduces, and determinism comes free.
+      The cost is Amdahl: norms, the router and recurrences replicated per rank do not
+      shrink with more ranks. For large-batch prefill, reconsider reduce-scatter.
+      reference: going from 16 to 32 ranks (8 to 16 nodes) cut the time per token by about
+      23%; the same model through vLLM with Gloo allreduce over IPoIB was about two orders of
+      magnitude slower per token.
+
+  - id: llm_sequence_tagged_onesided_gather
+    name: One-sided allgather where every 8-byte word carries the call's sequence number
+    stage: device_specific
+    applies_to: [cpu, cpp, mpi, rdma, ucx, allgather, latency, tensor_parallel]
+    description: |
+      Send each 4-byte payload as a uint64 (seq << 32) | bits. The receiver knows a word has
+      arrived when its high half equals the current call's sequence number: no flag
+      message, tag matching or handshake. Details that make it correct:
+        - Two window halves alternate by seq parity; a rank can reach call s+2 only after
+          every peer has received its block of s+1, which they send only after finishing s.
+        - A rank with an empty block still writes one tagged word into its flag slot, so
+          every call orders every pair of ranks; seq skips 0 (fresh windows are zeroed).
+        - All team threads receive: the range is split over the OpenMP threads, each spins
+          (`_mm_pause`) on volatile words and unpacks straight into the destination.
+        - Assumes aligned 8-byte RDMA writes land atomically (true on the NICs used);
+          gathers above a size cap (2^16 words) fall back to MPI_Allgatherv.
+        - Intra-node, the same format in an MPI-3 shared window written with
+          `_mm512_stream_si512` for whole lines plus `sfence`, so the writer never takes
+          ownership of a line its reader is spinning on.
+    rationale: |
+      reference: at 16 ranks about half the latency per gather and about 6% less time per
+      token than the gather it replaced; direct UCX (llm_rdma_put_engineering) brought the
+      gather to about a quarter of that, at 32 ranks.
+
+  - id: llm_rdma_put_engineering
+    name: Direct RDMA puts -- send rings, lanes, eager wiring and progress
+    stage: device_specific
+    applies_to: [cpu, cpp, ucx, mpi, rdma, infiniband, latency]
+    description: |
+      Lessons from replacing MPI RMA (osc/ucx) puts with direct UCX `ucp_put_nbx`, each of
+      which cost a hang or a large slowdown when missing:
+        - A send buffer is reusable only after local completion, and a flush waits a round
+          trip to every peer: cycle through a ring of 32 send buffers per lane and flush
+          once per lap; pad per-lane counters to 64 bytes.
+        - Several lanes (own `ucp_worker`, endpoints to a contiguous share of the peers,
+          staggered (me + k) % P, own send ring), driven by different team threads: helped
+          at 32 ranks (8 lanes), hurt at 16 (1 lane best) -- measure.
+        - Call `ucp_worker_progress` after every put (an accepted put can sit unsent until
+          the next progress); wait on short puts that did not complete at once; end every
+          gather with a flush before the rank can block elsewhere, or peers spinning on it
+          deadlock.
+        - Set `UCX_RC_MLX5_TX_CQ_MODERATION=8` with setenv before `ucp_config_read`
+          (`ucp_config_modify` had no effect); SINGLE thread mode for one lane,
+          SERIALIZED for several.
+        - Wire every endpoint eagerly at init with a dummy put (a peer spinning on its
+          window never progresses a lazy handshake); setup barriers as `MPI_Ibarrier` plus
+          a progress loop.
+    rationale: |
+      reference: at 32 ranks, osc/ucx -> direct UCX with 8 lanes cut the time per token by
+      about 12% and the communication time per token about 3x.
+
+  - id: llm_split_phase_collectives
+    name: Split each collective into begin/end, overlap independent work, fuse segments
+    stage: fusion
+    applies_to: [cpu, cpp, mpi, overlap, allgather, tensor_parallel, moe, mla]
+    description: |
+      `gather_begin(segments)` (team barrier so the rows are visible, then send) and
+      `gather_end` (every thread receives its share), with at most one outstanding, and in
+      between work that does not need the result: the attention output-gate projection
+      while the latents are in flight; the shared expert's gate/up while the router scores
+      are in flight; the shared expert's down projection while the routed sum is in flight.
+      Put every vector that is ready at the same point into one collective as segments
+      ((q latent, kv latent), (scores, z), (all routed activations + the shared one)): each
+      collective removed saves its whole latency.
+    rationale: |
+      With hundreds of latency-bound collectives per token, their count times their latency
+      is the communication cost; overlap hides some, fusion removes the rest.
+
+  - id: llm_placement_per_memory_domain
+    name: One rank per socket or sub-NUMA domain, its NIC, its memory, its own rows
+    stage: device_specific
+    applies_to: [cpu, cpp, numa, snc, mpi, placement, infiniband, hugepages]
+    description: |
+      - One MPI rank per socket, or per sub-NUMA cluster (SNC) domain when the BIOS exposes
+        them: `mpirun --map-by ppr:1:package --bind-to package` (or `ppr:1:numa`),
+        `OMP_NUM_THREADS=<cores per domain>`, `OMP_PROC_BIND=close`, `OMP_PLACES=cores`,
+        SMT unused.
+        Two ranks per socket did not help (each still streams the same bytes; they share
+        a NIC).
+      - Pin each rank to the NIC of its socket (`UCX_NET_DEVICES=mlx5_<socket>:1`):
+        otherwise large transfers are split over both NICs and half the bytes cross the
+        socket link.
+      - Each rank reads and first-touches only its own rows, with its own threads
+        (`schedule(dynamic)` over (expert, piece)); 2 MB-aligned allocations with
+        `madvise(MADV_HUGEPAGE)`; `kernel.numa_balancing=0` so pages are not migrated.
+      - Communication cost follows the rank count (P-1 puts issued per gather), not the
+        node count.
+    rationale: |
+      Decode is bound by each domain's memory bandwidth; anything read across the socket
+      link or migrated by the kernel lowers it.
+
+  - id: llm_vocab_sharded_lm_head
+    name: Shard the lm_head by vocabulary, reduce to (value, index) before communicating
+    stage: algorithmic
+    applies_to: [cpu, cpp, lm_head, tensor_parallel, sampling, argmax]
+    description: |
+      Split lm_head rows by vocabulary across ranks. For greedy decoding (and draft
+      models), each rank takes the argmax of its slice and only (value, index) pairs are
+      gathered; break ties by the lowest index to match a serial argmax. Gather the full
+      logits only when the sampler needs them.
+    rationale: |
+      A full-vocabulary gather (hundreds of thousands of floats) is the largest message of
+      the step and needs the slow two-sided path; P pairs are a few words.
+
+  - id: llm_communication_aware_profiling
+    name: Profile phases net of communication, separate skew from transfer, measure in the engine
+    stage: analysis
+    applies_to: [cpu, cpp, profiling, mpi, tensor_parallel, bandwidth, noise]
+    description: |
+      - Phase timers (thread 0) that subtract the communication time accumulated inside the
+        phase, so compute phases are not charged for it; report per phase ms/step, an
+        untimed residual, collectives per step, bytes per collective and us per
+        collective, and "weights read per step X GB -> Y GB/s" against the measured read
+        bandwidth; exclude step 0 (cold caches, first touch).
+      - A skew mode that puts a barrier before each collective: the barrier time is rank
+        imbalance, the rest is transfer.
+      - An isolated benchmark of the engine's own collective shapes (with and without work
+        between begin and end) next to MPI's, to separate transport from engine effects.
+      - Measure the noise floor first (three identical runs) and report medians.
+      - A payload reduction (bf16 instead of fp32 words) that wins in isolation can do
+        nothing in the engine when collectives are latency-bound: decide in the engine.
+    rationale: |
+      reference: the bf16 wire format made a 7168-float gather about 19% faster in isolation,
+      no change in the engine; run-to-run spread about +-1% per token, a 33% spread when
+      streaming weights from disk.
+
+  - id: llm_remote_frontend_boundary
+    name: Serve through an existing frontend by sending token ids and returning logits
+    stage: discovery
+    applies_to: [cpu, cpp, llama_cpp, serving, frontend, recurrent, kv_cache]
+    description: |
+      A custom engine can sit behind llama.cpp's server without being a ggml backend: load
+      the model vocabulary-only in llama.cpp, and forward each decode call over a UNIX
+      socket as (op, n, first position, number of outputs, token ids, which rows want
+      logits); the engine returns the logits rows into llama.cpp's buffer. llama.cpp keeps
+      the tokenizer, chat template, sampler and HTTP API; the engine owns weights, caches
+      and parallelism (rank 0 owns the socket and broadcasts each request). For models with
+      recurrent state, report what can be truncated: keep the last few state snapshots
+      (after each multi-token batch), restore the latest one at or before the requested
+      position and replay from there, and refuse mid-range removal and context shifting;
+      sending the prompt's last few tokens as a separate batch puts a snapshot right where
+      the next turn's re-rendered prompt diverges. Run the server with one slot and its own
+      prompt cache and checkpoints off (`-np 1 --cache-ram 0 --ctx-checkpoints 0`).
+    rationale: |
+      Only token ids and logits cross the boundary, so the frontend's sampling and API
+      stay intact while the engine stays free in how it computes.

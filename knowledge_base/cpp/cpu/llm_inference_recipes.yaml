@@ -13,7 +13,8 @@
 #     AMX prefill, batch-invariant small-T kernels, speculative decoding with a block draft
 #     model, a llama.cpp frontend (src/core/k3_gq.c, k3_amx.c, k3_ops.c, src/cli/k3_run.c,
 #     integrations/llama.cpp/, docs/LLAMACPP-SERVE.md).
-# "reference:" lines are that project's measurements on its machines.
+# "reference:" lines are that project's measurements on its machines, given as ratios; they are
+# not predictions for this host.
 
 patterns:
   - id: llm_kernel_by_token_count
@@ -89,8 +90,9 @@ patterns:
         - Per-thread scratch per slot, grown by doubling, 64-byte aligned, never freed: no
           allocation in steady state.
     rationale: |
-      reference: a fork costs about 12 us and an OpenMP barrier about 4 us on a 64-core
-      socket; the dissemination barrier measured 0.9 us against 3.8 us for GOMP's.
+      reference: on a 64-core socket a fork cost about 3x an OpenMP barrier, and the
+      dissemination barrier was about 4x faster than GOMP's; time empty regions and barriers in
+      a loop to get both on this host.
 
   - id: llm_moe_expert_row_spans
     name: MoE decode -- spread the rows of all selected experts evenly over the threads
@@ -114,7 +116,8 @@ patterns:
     rationale: |
       Per-expert parallel regions (three calls per expert) or one task per expert leave the
       team idle on short runs and uneven tasks.
-      reference: 48 small regions per layer reached 58 GB/s on a 305 GB/s socket; one task
+      reference: 48 small regions per layer reached under a fifth of the socket's measured read
+      bandwidth; one task
       per expert ran at twice the makespan of the row-span split.
 
   - id: llm_moe_prefill_grouped
@@ -221,7 +224,8 @@ patterns:
       small silently falls back to a slower path. Stop where attention's quadratic cost
       dominates (two forwards of 8192 beat one of 16384 in the reference).
     rationale: |
-      reference: 170 -> 211 tokens/s on an 8192-token prompt going from the default batch
+      reference: about 24% more prefill throughput on an 8192-token prompt going from the
+      default batch
       to `-b 8192`; an undersized exchange buffer made 8192-token forwards 35% slower than
       4096-token ones.
 
@@ -243,8 +247,9 @@ patterns:
       as many tiny allgathers can beat half as many allreduces, and determinism comes free.
       The cost is Amdahl: norms, the router and recurrences replicated per rank do not
       shrink with more ranks. For large-batch prefill, reconsider reduce-scatter.
-      reference: 55.1 ms/token on 8 nodes (16 ranks), 42.5 on 16 nodes (32 ranks); the same
-      model through vLLM with Gloo allreduce over IPoIB took about 5.8 s/token.
+      reference: going from 16 to 32 ranks (8 to 16 nodes) cut the time per token by about
+      23%; the same model through vLLM with Gloo allreduce over IPoIB was about two orders of
+      magnitude slower per token.
 
   - id: llm_sequence_tagged_onesided_gather
     name: One-sided allgather where every 8-byte word carries the call's sequence number
@@ -266,8 +271,9 @@ patterns:
           `_mm512_stream_si512` for whole lines plus `sfence`, so the writer never takes
           ownership of a line its reader is spinning on.
     rationale: |
-      reference: 41 -> 21 us per gather and 91.7 -> 85.9 ms/token at 16 ranks; 5.5 us per
-      gather at 32 ranks with direct UCX.
+      reference: at 16 ranks about half the latency per gather and about 6% less time per
+      token than the gather it replaced; direct UCX (llm_rdma_put_engineering) brought the
+      gather to about a quarter of that, at 32 ranks.
 
   - id: llm_rdma_put_engineering
     name: Direct RDMA puts -- send rings, lanes, eager wiring and progress
@@ -293,8 +299,8 @@ patterns:
           window never progresses a lazy handshake); setup barriers as `MPI_Ibarrier` plus
           a progress loop.
     rationale: |
-      reference: 48.3 ms/token (osc/ucx) -> 42.5 (UCX, 8 lanes) at 32 ranks; communication
-      9.7 -> 3.2 ms/token.
+      reference: at 32 ranks, osc/ucx -> direct UCX with 8 lanes cut the time per token by
+      about 12% and the communication time per token about 3x.
 
   - id: llm_split_phase_collectives
     name: Split each collective into begin/end, overlap independent work, fuse segments
@@ -367,9 +373,9 @@ patterns:
       - A payload reduction (bf16 instead of fp32 words) that wins in isolation can do
         nothing in the engine when collectives are latency-bound: decide in the engine.
     rationale: |
-      reference: bf16 wire format 23.2 -> 18.9 us per 7168-float gather in isolation, no
-      change in the engine; run-to-run spread +-0.4 ms/token, a 33% spread when streaming
-      weights from disk.
+      reference: the bf16 wire format made a 7168-float gather about 19% faster in isolation,
+      no change in the engine; run-to-run spread about +-1% per token, a 33% spread when
+      streaming weights from disk.
 
   - id: llm_remote_frontend_boundary
     name: Serve through an existing frontend by sending token ids and returning logits

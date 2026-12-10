@@ -481,8 +481,8 @@ patterns:
       decodes the weight panel to bf16 (scales folded) into a per-thread buffer, then runs
       every token tile against it with AMX (2x2 tiles). Pick blocks in this order: the
       largest token block first (each panel is decoded once per token block), then the
-      fewest row blocks such that panel + C + activations fit the L2 budget (about 1.75 MB
-      per core on a 2 MB-L2 part), then require that at least ~90% of the threads get work
+      fewest row blocks such that panel + C + activations fit the L2 budget (about 85-90% of
+      the per-core L2 from `lscpu -C`), then require that at least ~90% of the threads get work
       per round. Load the decoded weight tiles with `_tile_stream_loadd` (used once per
       pass); pack the activations once per call into VNNI tiles (`cvtne2ps_pbh` plus a
       16x16 dword transpose).
@@ -501,5 +501,5 @@ patterns:
       512..4096 bytes; long sequential rows (dense layers) need little or none. Sweep D per
       stream type, not once globally.
     rationale: |
-      reference: raising the expert-GEMV prefetch distance from 512 to 4096 bytes took a
-      2-socket Granite Rapids node's expert phase from 140 to 201 GB/s (kimi-k3-in-c).
+      reference: raising the expert-GEMV prefetch distance from 512 to 4096 bytes raised a
+      2-socket node's expert-phase bandwidth by about 44% (kimi-k3-in-c).

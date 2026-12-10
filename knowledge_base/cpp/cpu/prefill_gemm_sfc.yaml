@@ -16,8 +16,9 @@
 #
 # Naming: the source computes C[M][N] = A[M][K] * B[K][N] with A the weights. For a linear
 # layer y = x W^T over T tokens that means M = output features, N = tokens (T), K = input
-# features. "reference:" lines are that project's measurements (64-core Emerald Rapids and a
-# 128-core Granite Rapids socket, SNC3, AMX bf16), not predictions for this host.
+# features. "reference:" lines are that project's measurements as ratios (a 64-core and a
+# 128-core AMX bf16 socket, the latter split into 3 sub-NUMA domains), not predictions for this
+# host: re-measure on the target.
 
 patterns:
   - id: sfc_gemm_k_layers_in_the_loop
@@ -44,8 +45,8 @@ patterns:
       branch drove oneDNN's brgemm ukernel with the same schedule: the micro-kernel is
       interchangeable.
     rationale: |
-      reference: 8192^3 bf16 on one GNR socket went from 99.7 TFLOPS (paper build) to 117.2
-      with the settings in this file.
+      reference: the settings in this file gave about 18% over the paper's build on the same
+      socket (8192^3 bf16).
     prerequisites:
       - Mb, Nb, Kb divide evenly into tiles (the code adjusts kbf and K_layers down until they
         divide; the later branches split K unevenly by at most one block, sfc_gemm_k_layer_reduction).
@@ -57,8 +58,8 @@ patterns:
     description: |
       brcount = K / bk / (K_layers * kbf) is the number of K blocks one BRGEMM call reduces.
         - Keep brcount around 16-64: BRGEMM efficiency drops below 16 (an L2-resident
-          efficiency table looked like 8: 70%, 16: 80%, 32: 90%, 64: 95% of peak). On GNR
-          kbf was chosen so each call reduces about 16 blocks (8192^3: kbf 5 with 3 layers).
+          efficiency table looked like 8: 70%, 16: 80%, 32: 90%, 64: 95% of peak). On the
+          128-core part kbf was chosen so each call reduces about 16 blocks (8192^3: kbf 5 with 3 layers).
         - K <= 2048: kbf = 1 (one round, C is never re-read).
         - Roofline rule (roofline_predictor.c): grow kbf until the panels a thread reuses
           (up to 4 A slices + 4 B slices of K/kbf each) fit in half of its L2.
@@ -72,8 +73,8 @@ patterns:
           (sfc_ca_gemm_heuristics.h, H9);
         - steps: m_step = 2 when M < N, else n_step = 2 (elongate cells along the shorter side).
       Platform matters: on a 64-core part with long K and small M*N the tuned K_layers reached
-      8; on GNR, near compute-bound, K_layers = 1 was usually best except one layer per SNC
-      domain (sfc_gemm_snc_placement), because the extra C copies and the reduction cost more
+      8; on a 128-core part near compute-bound, K_layers = 1 was usually best except one layer
+      per sub-NUMA domain (sfc_gemm_snc_placement), because the extra C copies and the reduction cost more
       than the 2.5D schedule saves.
     rationale: |
       reference: over 125 shapes (512..8192 per dimension) the size-bin table reached 95.3% of
@@ -117,15 +118,15 @@ patterns:
       Accuracy: owner, fine and vec sum all copies in fp32 and round once; tree and locks
       round intermediate sums to bf16 and land measurably further from the reference.
       Rejected around it: prefetching in the reduction, streaming stores of the reduced C,
-      CLDEMOTE of C tiles (+7% / +36% time, about 26 cycles per line).
+      CLDEMOTE of C tiles (+7% / +36% time).
       Uneven split: layers and rounds differ by at most one K block (8192 over 3 layers:
       86/85/85 blocks, rounds of 17/18): a per-(layer, round) table holds the first K block,
       the brcount and a BRGEMM JIT-ed for exactly that brcount (and beta), so the fully
       unrolled path is always taken.
       First round: dispatch a BETA_0 BRGEMM for round 0 instead of zeroing C beforehand.
     rationale: |
-      reference: owner reduction with 128-tile grain 8.1 -> 6.0 ms per 14 layers at 8192^3
-      (about 6% of the total); FIRST_BETA0 +2-3% (116.1 -> 118.8 TFLOPS turbo off).
+      reference: owner reduction with a 128-tile grain cut the reduction time by about a
+      quarter, to about 6% of the total at 8192^3; FIRST_BETA0 +2-3% (turbo off).
     pattern_after: |
       // after the K rounds, inside the same omp parallel region
       #pragma omp barrier
@@ -142,8 +143,8 @@ patterns:
     stage: device_specific
     applies_to: [cpu, cpp, gemm, numa, snc, prefill, placement, mbind, hierarchical]
     description: |
-      On a socket split into sub-NUMA clusters (GNR SNC3: 3 x 42 cores, ~168 MB LLC each),
-      one GEMM shared by all cores loses about 27% to cross-die forwards of A/B lines. Two
+      On a socket split into sub-NUMA clusters (`numactl -H` and `lscpu` give the domains,
+      their cores and the cache per domain), one GEMM shared by all cores loses about 27% to cross-die forwards of A/B lines. Two
       ways to keep each die on its own data:
         - Flat schedule, K_layers = number of domains: the task space is layer-major, so the
           static split hands whole K-layers to contiguous thread ranges, i.e. to domains.
@@ -175,8 +176,8 @@ patterns:
           proclist), one thread per physical core, OMP_NUM_THREADS a multiple of D.
         - Not combinable with the lock-based reduction, C groups or per-thread chunks.
     rationale: |
-      reference: 8192^3 one socket: one-layer-per-SNC 117.2 TFLOPS (46.3% of peak at the
-      measured clock); three independent 8192^3 GEMMs, one per SNC: 3 x 46.4 = 139 TFLOPS.
+      reference: 8192^3 on one socket: one K layer per domain reached about 46% of peak at
+      the measured clock; three independent GEMMs, one per domain, about 19% more in total.
     pattern_after: |
       // inside the GEMM's parallel region; task(round, i) is the per-tile BRGEMM body
       long d = t * D / T, t_lo = (d*T + D-1) / D, t_hi = ((d+1)*T + D-1) / D;
@@ -217,7 +218,7 @@ patterns:
       cannot hide it. C grouping: all threads run all K rounds on G consecutive SFC tiles
       (an aligned SFC sub-square, split among threads as usual), barrier, next group.
         - Enable when M*N*sizeof(C)*K_layers > ~0.7 x LLC and there is more than one round.
-        - G so that G*bm*bn*sizeof(C) is about LLC/4 (32768-65536 tiles of 32x32 bf16);
+        - G so that G*bm*bn*sizeof(C) is about LLC/4 (LLC size per domain from `lscpu -C`);
           much smaller groups were slower; the best kbf with grouping is often 2x the vanilla one.
         - Keep the barrier between groups: without it threads drift and it falls below vanilla.
         - Cost: each group re-reads its A/B panels (A/B traffic ~ sqrt(#groups)); with C in
@@ -238,7 +239,7 @@ patterns:
     description: |
       - Which operand to stream (the `_tile_stream_loadd` choice of ukernel_amx_tile_kernel;
         LIBXSMM `LIBXSMM_X86_AMX_GEMM_STREAMING_A/_B`): under SFC, stream A (weights) but not
-        B, which SFC neighbours reuse (+3-4% on GNR vs streaming both). A prototype picked per
+        B, which SFC neighbours reuse (+3-4% vs streaming both). A prototype picked per
         call: if the next SFC task keeps the same A panel, stream only B; if it keeps the same
         B panel, stream only A; otherwise both.
       - bf16 C with beta = 1: instead of converting the whole old C tile to fp32 scratch and
@@ -253,8 +254,8 @@ patterns:
         plan) exists as an experiment.
       - Larger tiles (bm/bn 64 or 128), brcount 8 and m_step >= 4 were all slower.
     rationale: |
-      reference: fused C conversion took a beta = 1 BRGEMM call from 1637 to 1585 cycles
-      (1024 = peak) and one die from 546 to 563.5 FLOPs/cycle/core.
+      reference: fusing the C conversion cut a beta = 1 BRGEMM call from about 1.6x to 1.55x
+      its peak-rate time and raised one domain's FLOPs/cycle/core by about 3%.
 
   - id: sfc_gemm_int8_with_fused_dequant
     name: int8 x int8 -> int32 GEMM with the per-row and per-column scales applied in the epilogue
@@ -275,21 +276,24 @@ patterns:
     stage: analysis
     applies_to: [cpu, cpp, amx, gemm, roofline, prefill, l2, profiling]
     description: |
-      A 32 x 32 2x2-tile AMX bf16 BRGEMM needs about 64 bytes/cycle of A/B at peak; GNR's L2
-      delivers about 44 bytes/cycle, so even with everything in L2 it reaches ~68% of peak
-      (81% with A and B in L1). Single-die loss breakdown at 8192^3, cycles per BRGEMM call:
-      1024 ideal; 1500 with L2-resident A/B; +103 for the beta = 1 C path; +105-207 for C
-      traffic; +276-378 for A/B refills -- compulsory, the per-thread perimeter of the
-      communication-avoiding schedule; ~1870 in total (55%). Turbo raised the AMX clock only to
-      ~2.1 GHz and gave no TFLOPS: the limit is data supply.
+      Ceiling = the core's measured L2 bytes/cycle divided by the bytes/cycle the tile needs at
+      peak (about 64 for a 32 x 32 2x2-tile AMX bf16 BRGEMM); measure L2 bandwidth on this host
+      with a stream over an L2-sized buffer. In the reference that ceiling was about two thirds
+      of peak with everything in L2 (about 80% with A and B in L1). One-domain loss breakdown
+      at 8192^3, per BRGEMM call relative to its peak-rate time: ~1.45x with L2-resident A/B;
+      +~10% for the beta = 1 C path; +10-20% for C traffic; +27-37% for A/B refills --
+      compulsory, the per-thread perimeter of the communication-avoiding schedule; ~1.8x in
+      total (55% of peak). Turbo raised the AMX clock only slightly and gave no throughput: the
+      limit is data supply.
       Measurement practice from the same study, beyond perf_evidence.yaml:
         - report FLOPs/cycle/core and % of peak at the measured core clock (per-thread cycle
           counters), not at the nominal one; compare variants with turbo and deep C-states
           off (noise ~0.2%), and run minutes for the steady-state clock;
-        - rotate over enough GEMM "layers" (~5 GB of operands) that weights come from
-          memory as in a model's layer sequence, and report the weights' effective bandwidth;
+        - rotate over enough GEMM "layers" (operands several times the total LLC) that weights
+          come from memory as in a model's layer sequence, and report the weights' effective
+          bandwidth;
         - more than ~4 uncore or ~8 core events did not just scale the counts but slowed the
-          run (690 -> 512 FLOPs/cycle): cross-check the rate without perf; PEBS memory
+          run (about 25% fewer FLOPs/cycle): cross-check the rate without perf; PEBS memory
           events do not see AMX tile loads (`l1d_pend_miss.*` does);
         - check each variant against a naive GEMM (bf16: relative check-norm < 0.01).
     rationale: |
@@ -317,8 +321,8 @@ patterns:
            A C miss after round 0 is a partial evicted between rounds: a write-back plus a
            re-read.
         3. Where a missing slice comes from: from memory at the per-core bandwidth for its
-           sharer count (shared panels arrive faster, e.g. 4.8 bytes/cycle with 1 sharer up to
-           16.7 with 32 in the README's example); a core's own re-miss within the same
+           sharer count (shared panels arrive faster per core: about 3.5x from 1 to 32
+           sharers in the README's example); a core's own re-miss within the same
            (group, round) from the LLC when the round's working set (C tiles + brcount x
            (A panels + B panels) slices) fits; optionally first-touch: only the core(s) that
            read the slice first in the round (within W tasks) load it from memory, later

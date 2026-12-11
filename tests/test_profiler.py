@@ -1355,10 +1355,12 @@ def test_cli_defers_variant_default_to_spec(monkeypatch, skill, variant):
     assert received[0].variant == variant
 
 
-def _sysctls(tmp_path, monkeypatch, cap_eff=0, file_caps=None, **values):
+def _sysctls(tmp_path, monkeypatch, cap_eff=0, cap_bnd=(1 << 41) - 1, no_new_privs=0,
+             file_caps=None, nosuid=False, **values):  # fmt: skip
     """Fake what decides counter access: ``xe=`` and ``i915=`` set the value of each sysctl
-    present, ``cap_eff`` this process's effective capabilities, ``file_caps`` the
-    ``security.capability`` bytes of every binary (None: no file capabilities)."""
+    present; ``cap_eff``, ``cap_bnd`` and ``no_new_privs`` this process's status;
+    ``file_caps`` the ``security.capability`` bytes of every binary (None: no file
+    capabilities) and ``nosuid`` whether its file system is mounted so."""
     from x_forge.core import profiler
 
     names = {"xe": "observation_paranoid", "i915": "perf_stream_paranoid"}
@@ -1371,7 +1373,10 @@ def _sysctls(tmp_path, monkeypatch, cap_eff=0, file_caps=None, **values):
         paths.append(path)
     tmp_path.mkdir(parents=True, exist_ok=True)
     status = tmp_path / "status"
-    status.write_text(f"Name:\tpython\nCapEff:\t{cap_eff:016x}\n")
+    status.write_text(
+        f"Name:\tpython\nNoNewPrivs:\t{no_new_privs}\n"
+        f"CapEff:\t{cap_eff:016x}\nCapBnd:\t{cap_bnd:016x}\n"
+    )
 
     def getxattr(path, name):
         if file_caps is None:
@@ -1380,7 +1385,15 @@ def _sysctls(tmp_path, monkeypatch, cap_eff=0, file_caps=None, **values):
 
     monkeypatch.setattr(profiler, "PARANOID_SYSCTLS", tuple(paths))
     monkeypatch.setattr(profiler, "PROC_STATUS", status)
+    real_statvfs = os.statvfs
+
+    def statvfs(path):
+        if not os.path.basename(str(path)) == "unitrace":
+            return real_statvfs(path)
+        return SimpleNamespace(f_flag=os.ST_NOSUID if nosuid else 0)
+
     monkeypatch.setattr(os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(os, "statvfs", statvfs)
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
 
 
@@ -1422,6 +1435,10 @@ CAP_SYS_ADMIN, CAP_PERFMON, CAP_NET_ADMIN = 1 << 21, 1 << 38, 1 << 12
     ({"file_caps": _file_caps(CAP_SYS_ADMIN)}, True),
     ({"file_caps": _file_caps(CAP_SYS_ADMIN, revision=1)}, True),
     ({"file_caps": _file_caps(CAP_PERFMON, effective=False)}, False),  # +p only: inactive
+    # file capabilities the kernel does not grant when it starts the binary
+    ({"file_caps": _file_caps(CAP_PERFMON), "cap_bnd": CAP_SYS_ADMIN}, False),  # not bounded
+    ({"file_caps": _file_caps(CAP_PERFMON), "no_new_privs": 1}, False),
+    ({"file_caps": _file_caps(CAP_PERFMON), "nosuid": True}, False),
 ])  # fmt: skip
 def test_a_capability_that_opens_counter_streams_allows_them(tmp_path, monkeypatch, caps, allowed):
     from x_forge.core.profiler import counter_access_denied

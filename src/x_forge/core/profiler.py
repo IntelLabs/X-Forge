@@ -30,43 +30,61 @@ PARANOID_SYSCTLS = (
     Path("/proc/sys/dev/xe/observation_paranoid"),
     Path("/proc/sys/dev/i915/perf_stream_paranoid"),
 )
-# Where this process's capabilities are listed (CapEff: its effective set, in hex).
+# This process's status: its capability sets (CapEff, CapBnd, in hex) and NoNewPrivs.
 PROC_STATUS = Path("/proc/self/status")
 # The capabilities that open a counter stream while the sysctl is set.
 _COUNTER_CAPS = (1 << 21) | (1 << 38)  # CAP_SYS_ADMIN, CAP_PERFMON
 
 
+def _status(field: str) -> str | None:
+    """A field of this process's status, or None when it is not there."""
+    try:
+        for line in PROC_STATUS.read_text().splitlines():
+            if line.startswith(f"{field}:"):
+                return line.split()[1]
+    except (OSError, IndexError):
+        pass
+    return None
+
+
+def _status_caps(field: str) -> int | None:
+    """A capability set of this process's status, or None when it cannot be read."""
+    try:
+        return int(_status(field) or "", 16)
+    except ValueError:
+        return None
+
+
 def _process_has_counter_caps() -> bool:
     """Whether this process holds CAP_PERFMON or CAP_SYS_ADMIN, as a container or a launcher
     may grant it to a non-root user."""
-    try:
-        for line in PROC_STATUS.read_text().splitlines():
-            if line.startswith("CapEff:"):
-                return bool(int(line.split()[1], 16) & _COUNTER_CAPS)
-    except (OSError, ValueError, IndexError):
-        pass
-    return False
+    return bool((_status_caps("CapEff") or 0) & _COUNTER_CAPS)
 
 
 def _binary_has_counter_caps(binary: str | None) -> bool:
-    """Whether ``binary`` raises CAP_PERFMON or CAP_SYS_ADMIN when it runs: its file
-    capabilities (the ``security.capability`` attribute ``setcap cap_perfmon+ep`` writes),
-    permitted and with the effective flag set."""
+    """Whether ``binary`` runs with CAP_PERFMON or CAP_SYS_ADMIN: its file capabilities (the
+    ``security.capability`` attribute ``setcap cap_perfmon+ep`` writes), permitted with the
+    effective flag set, as far as the kernel grants them when it starts the binary. It limits
+    them to this process's bounding set, and ignores them under no_new_privs or on a file
+    system mounted nosuid."""
     path = shutil.which(binary) if binary else None
     if not path:
         return False
     try:
         raw = os.getxattr(path, "security.capability")
+        nosuid = os.statvfs(path).f_flag & os.ST_NOSUID
     except (OSError, AttributeError):
         return False
-    if len(raw) < 8:
+    if len(raw) < 8 or nosuid or _status("NoNewPrivs") == "1":
         return False
     # The attribute's layout: a word holding the version and flags, then the permitted
     # capabilities 0-31 at byte 4 and, except in version 1, the permitted 32-63 at byte 12.
     magic, low = struct.unpack_from("<II", raw, 0)
     high = struct.unpack_from("<I", raw, 12)[0] if len(raw) >= 16 else 0
     effective = magic & 0x1  # VFS_CAP_FLAGS_EFFECTIVE: active as soon as the program starts
-    return bool(effective and (low | high << 32) & _COUNTER_CAPS)
+    bounding = _status_caps("CapBnd")  # None, unreadable: it limits nothing here
+    granted = (low | high << 32) & (~0 if bounding is None else bounding)
+    return bool(effective and granted & _COUNTER_CAPS)
 
 
 def counter_access_denied(unitrace: str | None = None) -> str | None:

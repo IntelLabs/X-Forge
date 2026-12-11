@@ -79,6 +79,19 @@ Asking unitrace for a group the device lacks makes it exit before it runs the pr
 `capture run` asks `unitrace --metric-list` first and goes without counters when
 `ComputeBasic` is absent.
 
+A metric group being listed means the device supports it, not that every user may read it. While
+the driver's paranoid sysctl is 1, its default (`dev.xe.observation_paranoid`, or
+`dev.i915.perf_stream_paranoid` on i915), only root or a process with CAP_PERFMON or
+CAP_SYS_ADMIN opens a counter stream, and unitrace records the kernels without counters, without
+saying so. The capability can be the process's own (a container may grant it) or the unitrace
+binary's (`setcap cap_perfmon+ep <unitrace>`). The binary's counts only where the kernel grants
+it: within the process's bounding set (a default Docker container's lacks CAP_PERFMON), without
+`no_new_privs`, and not on a file system mounted `nosuid`. Without one, `capture run` goes
+without counters, `profile` fails with that reason, and `x-forge run` refuses to start its
+optimize sessions on an Intel GPU unless `-- --no-unitrace` is passed. X-Forge only reads these
+settings; an administrator allows counters with `sudo sysctl dev.xe.observation_paranoid=0`,
+which lasts until reboot, or with the `setcap` above.
+
 ## VTune
 
 Install VTune Profiler (part of the oneAPI Base Toolkit) and source oneAPI's environment so

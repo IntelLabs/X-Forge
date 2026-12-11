@@ -1353,3 +1353,144 @@ def test_cli_defers_variant_default_to_spec(monkeypatch, skill, variant):
     main()
     assert len(received) == 1
     assert received[0].variant == variant
+
+
+def _sysctls(tmp_path, monkeypatch, cap_eff=0, cap_bnd=(1 << 41) - 1, no_new_privs=0,
+             file_caps=None, nosuid=False, **values):  # fmt: skip
+    """Fake what decides counter access: ``xe=`` and ``i915=`` set the value of each sysctl
+    present; ``cap_eff``, ``cap_bnd`` and ``no_new_privs`` this process's status;
+    ``file_caps`` the ``security.capability`` bytes of every binary (None: no file
+    capabilities) and ``nosuid`` whether its file system is mounted so."""
+    from x_forge.core import profiler
+
+    names = {"xe": "observation_paranoid", "i915": "perf_stream_paranoid"}
+    paths = []
+    for driver in ("xe", "i915"):
+        path = tmp_path / "dev" / driver / names[driver]
+        if driver in values:
+            path.parent.mkdir(parents=True)
+            path.write_text(f"{values[driver]}\n")
+        paths.append(path)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    status = tmp_path / "status"
+    status.write_text(
+        f"Name:\tpython\nNoNewPrivs:\t{no_new_privs}\n"
+        f"CapEff:\t{cap_eff:016x}\nCapBnd:\t{cap_bnd:016x}\n"
+    )
+
+    def getxattr(path, name):
+        if file_caps is None:
+            raise OSError(61, "No data available")
+        return file_caps
+
+    monkeypatch.setattr(profiler, "PARANOID_SYSCTLS", tuple(paths))
+    monkeypatch.setattr(profiler, "PROC_STATUS", status)
+    real_statvfs = os.statvfs
+
+    def statvfs(path):
+        if not os.path.basename(str(path)) == "unitrace":
+            return real_statvfs(path)
+        return SimpleNamespace(f_flag=os.ST_NOSUID if nosuid else 0)
+
+    monkeypatch.setattr(os, "getxattr", getxattr, raising=False)
+    monkeypatch.setattr(os, "statvfs", statvfs)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+
+def _file_caps(caps, effective=True, revision=2):
+    """``security.capability`` as setcap writes it (struct vfs_cap_data, little-endian)."""
+    import struct
+
+    magic = revision << 24 | (1 if effective else 0)
+    if revision == 1:
+        return struct.pack("<III", magic, caps & 0xFFFFFFFF, 0)
+    return struct.pack("<IIIII", magic, caps & 0xFFFFFFFF, 0, caps >> 32, 0)
+
+
+@pytest.mark.parametrize("values, refused", [
+    ({}, None),                        # neither driver's sysctl: nothing says no
+    ({"xe": 0}, None),
+    ({"xe": 1}, "dev.xe.observation_paranoid=0"),
+    ({"i915": 1}, "dev.i915.perf_stream_paranoid=0"),
+    ({"xe": 0, "i915": 1}, None),      # the loaded driver's is the first present
+])  # fmt: skip
+def test_counter_access_is_read_from_the_drivers_sysctl(tmp_path, monkeypatch, values, refused):
+    from x_forge.core.profiler import counter_access_denied
+
+    _sysctls(tmp_path, monkeypatch, **values)
+    why = counter_access_denied()
+    assert why is None if refused is None else refused in why
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert counter_access_denied() is None  # root reads counters whatever the sysctl says
+
+
+CAP_SYS_ADMIN, CAP_PERFMON, CAP_NET_ADMIN = 1 << 21, 1 << 38, 1 << 12
+
+
+@pytest.mark.parametrize("caps, allowed", [
+    ({"cap_eff": CAP_PERFMON}, True),                            # this process holds one
+    ({"cap_eff": CAP_SYS_ADMIN}, True),
+    ({"cap_eff": CAP_NET_ADMIN}, False),                         # one that opens no stream
+    ({"file_caps": _file_caps(CAP_PERFMON)}, True),              # setcap cap_perfmon+ep
+    ({"file_caps": _file_caps(CAP_SYS_ADMIN)}, True),
+    ({"file_caps": _file_caps(CAP_SYS_ADMIN, revision=1)}, True),
+    ({"file_caps": _file_caps(CAP_PERFMON, effective=False)}, False),  # +p only: inactive
+    # file capabilities the kernel does not grant when it starts the binary
+    ({"file_caps": _file_caps(CAP_PERFMON), "cap_bnd": CAP_SYS_ADMIN}, False),  # not bounded
+    ({"file_caps": _file_caps(CAP_PERFMON), "no_new_privs": 1}, False),
+    ({"file_caps": _file_caps(CAP_PERFMON), "nosuid": True}, False),
+])  # fmt: skip
+def test_a_capability_that_opens_counter_streams_allows_them(tmp_path, monkeypatch, caps, allowed):
+    from x_forge.core.profiler import counter_access_denied
+
+    binary = tmp_path / "unitrace"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    _sysctls(tmp_path, monkeypatch, xe=1, **caps)
+    assert (counter_access_denied(str(binary)) is None) is allowed
+
+
+@pytest.mark.parametrize("group", ["ComputeBasic", "EuStallSampling"])
+def test_a_profile_without_counter_access_says_why_and_runs_nothing(tmp_path, monkeypatch, group):
+    _sysctls(tmp_path, monkeypatch, xe=1)
+    kernel = tmp_path / "k.py"
+    kernel.write_text("")
+    profiler = UnitraceXPUProfiler(artifacts_dir=tmp_path / "profiles", metric_group=group)
+
+    def collect(*a, **k):
+        raise AssertionError("a collection that cannot read counters was started")
+
+    monkeypatch.setattr(profiler, "_run_collection", collect)
+    result = profiler._collect_and_parse(kernel, None, None, 1, 2)
+    assert result.error.startswith(f"{group} not collected:")
+    assert "dev.xe.observation_paranoid=0" in result.error
+
+
+def test_capture_goes_without_counters_it_may_not_read(tmp_path, monkeypatch, capsys):
+    from x_forge.skills import capture
+
+    _sysctls(tmp_path, monkeypatch, xe=1)
+    assert capture._counters_allowed(None) is False
+    assert "no counters this time" in capsys.readouterr().out
+    _sysctls(tmp_path / "ok", monkeypatch, xe=0)
+    assert capture._counters_allowed(None) is True
+
+
+@pytest.mark.parametrize("device, rest, paranoid, refused", [
+    ("xpu", [], 1, True),
+    ("xpu:1", [], 1, True),
+    ("xpu", ["--no-unitrace"], 1, False),   # the way out the message names
+    ("cuda", [], 1, False),                 # not the Intel driver's setting
+    ("xpu", [], 0, False),
+])  # fmt: skip
+def test_x_forge_run_refuses_an_intel_gpu_run_without_counters(
+    tmp_path, monkeypatch, device, rest, paranoid, refused
+):
+    _sysctls(tmp_path / "s", monkeypatch, xe=paranoid)
+    from x_forge.frontend.cli import _refuse_without_counters
+
+    if refused:
+        with pytest.raises(SystemExit, match="-- --no-unitrace"):
+            _refuse_without_counters(device, rest, "unitrace")
+    else:
+        _refuse_without_counters(device, rest, "unitrace")

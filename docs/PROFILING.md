@@ -81,11 +81,15 @@ Asking unitrace for a group the device lacks makes it exit before it runs the pr
 
 A metric group being listed means the device supports it, not that every user may read it.
 While the driver's paranoid sysctl is 1, its default (`dev.xe.observation_paranoid`, or
-`dev.i915.perf_stream_paranoid` on i915), only root or a program with CAP_PERFMON opens a
-counter stream, and unitrace records the kernels without counters, without saying so.
-`capture run` then goes without counters, `profile` fails with that reason, and `x-forge run`
-says so before its optimize sessions start. X-Forge only reads the setting; an administrator
-allows counters with `sudo sysctl dev.xe.observation_paranoid=0`, which lasts until reboot.
+`dev.i915.perf_stream_paranoid` on i915), only root or a process with CAP_PERFMON or
+CAP_SYS_ADMIN opens a counter stream, and unitrace records the kernels without counters,
+without saying so. The capability can be the process's own (a container may grant it) or
+the unitrace binary's (`setcap cap_perfmon+ep <unitrace>`). Without one, `capture run` goes
+without counters, `profile` fails with that reason, and `x-forge run` refuses to start its
+optimize sessions on an Intel GPU unless `-- --no-unitrace` is passed. X-Forge only reads
+these settings; an administrator allows counters with
+`sudo sysctl dev.xe.observation_paranoid=0`, which lasts until reboot, or with the `setcap`
+above.
 
 ## VTune
 

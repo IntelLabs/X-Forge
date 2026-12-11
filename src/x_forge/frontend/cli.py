@@ -1130,6 +1130,19 @@ def x_forge_command(entry: dict, variant: str, repo: Path, workspace: Path, opts
     return cmd + list(inmodel or []) + list(opts.passthrough)
 
 
+def _refuse_without_counters(device: str | None, rest: list, unitrace: str) -> None:
+    """Stop before the optimize sessions start when unitrace may not read this Intel GPU's
+    counters: every trial's profile would fail. Another GPU's counters are not the Intel
+    driver's setting."""
+    if (device or "").split(":")[0] != "xpu" or "--no-unitrace" in rest:
+        return
+    from x_forge.core.profiler import counter_access_denied
+
+    why = counter_access_denied(unitrace)
+    if why:
+        raise SystemExit(f"optimize: {why}; or pass -- --no-unitrace to run without counters")
+
+
 def optimize(
     manifest_path: Path, run_dir: Path, opts, built: Path | None = None
 ) -> list[tuple[str, str]]:
@@ -1156,16 +1169,7 @@ def optimize(
     if on_gpu and "--no-unitrace" not in rest and shutil.which(unitrace) is None:
         raise SystemExit(f"optimize: profiling needs unitrace ({unitrace!r} not found); "
                          "set UNITRACE_BIN, or pass -- --no-unitrace")  # fmt: skip
-    if (opts.device or "").split(":")[0] == "xpu" and "--no-unitrace" not in rest:
-        from x_forge.core.profiler import counter_access_denied
-
-        # Said before the sessions start, not found out from their first failed profile. Only
-        # for an Intel GPU: another GPU's counters are not the Intel driver's setting.
-        why = counter_access_denied()
-        if why:
-            print(f"optimize: {why}: every trial's profile will fail and has no counters "
-                  "to report; allow them first, or pass -- --no-unitrace",
-                  file=sys.stderr)  # fmt: skip
+    _refuse_without_counters(getattr(opts, "device", None), rest, unitrace)
 
     low_bit = set(low_bit_repos(opts, built or run_dir))
     once = {name for name, tests in _build_tests(built or run_dir).items() if any(tests.values())}

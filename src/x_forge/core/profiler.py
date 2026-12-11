@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,22 +23,62 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # Kernel settings (sysctls) that decide who may read the GPU's hardware counters. While one is
-# set to 1, the default, only root or a program with CAP_PERFMON may. One per Intel GPU
-# driver; xe's is checked first.
+# set to 1, the default, a counter stream needs root, CAP_PERFMON or CAP_SYS_ADMIN. One per
+# Intel GPU driver; xe's is checked first. With both drivers loaded, the first one present is
+# not necessarily the driver of the device the run uses.
 PARANOID_SYSCTLS = (
     Path("/proc/sys/dev/xe/observation_paranoid"),
     Path("/proc/sys/dev/i915/perf_stream_paranoid"),
 )
+# Where this process's capabilities are listed (CapEff: its effective set, in hex).
+PROC_STATUS = Path("/proc/self/status")
+# The capabilities that open a counter stream while the sysctl is set.
+_COUNTER_CAPS = (1 << 21) | (1 << 38)  # CAP_SYS_ADMIN, CAP_PERFMON
 
 
-def counter_access_denied() -> str | None:
-    """Why this user may not read hardware counters, or None when nothing forbids it.
+def _process_has_counter_caps() -> bool:
+    """Whether this process holds CAP_PERFMON or CAP_SYS_ADMIN, as a container or a launcher
+    may grant it to a non-root user."""
+    try:
+        for line in PROC_STATUS.read_text().splitlines():
+            if line.startswith("CapEff:"):
+                return bool(int(line.split()[1], 16) & _COUNTER_CAPS)
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def _binary_has_counter_caps(binary: str | None) -> bool:
+    """Whether ``binary`` raises CAP_PERFMON or CAP_SYS_ADMIN when it runs: its file
+    capabilities (the ``security.capability`` attribute ``setcap cap_perfmon+ep`` writes),
+    permitted and with the effective flag set."""
+    path = shutil.which(binary) if binary else None
+    if not path:
+        return False
+    try:
+        raw = os.getxattr(path, "security.capability")
+    except (OSError, AttributeError):
+        return False
+    if len(raw) < 8:
+        return False
+    # The attribute's layout: a word holding the version and flags, then the permitted
+    # capabilities 0-31 at byte 4 and, except in version 1, the permitted 32-63 at byte 12.
+    magic, low = struct.unpack_from("<II", raw, 0)
+    high = struct.unpack_from("<I", raw, 12)[0] if len(raw) >= 16 else 0
+    effective = magic & 0x1  # VFS_CAP_FLAGS_EFFECTIVE: active as soon as the program starts
+    return bool(effective and (low | high << 32) & _COUNTER_CAPS)
+
+
+def counter_access_denied(unitrace: str | None = None) -> str | None:
+    """Why ``unitrace`` may not read hardware counters for this user, or None when nothing
+    forbids it.
 
     A metric group in ``unitrace --metric-list`` is one the device supports, not one this
     user may read: while the driver's paranoid sysctl is 1, its default, only root or a
-    program with CAP_PERFMON opens a counter stream, and unitrace then records the kernels
-    without counters, without saying so. The first sysctl present is the loaded driver's.
-    The setting is only read, never changed: allowing counters is an administrator's decision.
+    process with CAP_PERFMON or CAP_SYS_ADMIN opens a counter stream, and unitrace then
+    records the kernels without counters, without saying so. Such a capability can be this
+    process's or the unitrace binary's own. The settings are only read, never changed:
+    allowing counters is an administrator's decision.
     """
     if os.geteuid() == 0:
         return None
@@ -46,12 +87,14 @@ def counter_access_denied() -> str | None:
             value = path.read_text().strip()
         except OSError:
             continue
-        if value == "0":
+        if value == "0" or _process_has_counter_caps() or _binary_has_counter_caps(unitrace):
             return None
         name = "dev." + ".".join(path.parts[-2:])
         return (
-            f"{path} is {value}, so only root or a program with CAP_PERFMON reads hardware "
-            f"counters; an administrator allows them with `sysctl {name}=0` (until reboot)"
+            f"{path} is {value}, so a counter stream needs root, CAP_PERFMON or CAP_SYS_ADMIN, "
+            f"and neither this process nor {unitrace or 'unitrace'} has one; an administrator "
+            f"allows counters with `sysctl {name}=0` (until reboot) or by granting the unitrace "
+            f"binary `setcap cap_perfmon+ep`"
         )
     return None
 
@@ -1185,7 +1228,7 @@ class UnitraceXPUProfiler:
             if discovery is not None:
                 (artifacts / "metric-list.json").write_text(json.dumps(discovery, indent=2))
                 listing = discovery["stdout"] + discovery["stderr"]
-            denied = counter_access_denied()
+            denied = counter_access_denied(self.unitrace_bin)
             if denied:
                 result = ProfileResult(
                     error=f"{self.metric_group} not collected: {denied}.", source="Unitrace"

@@ -1355,10 +1355,10 @@ def test_cli_defers_variant_default_to_spec(monkeypatch, skill, variant):
     assert received[0].variant == variant
 
 
-def _sysctls(tmp_path, monkeypatch, cap_eff=0, cap_bnd=(1 << 41) - 1, no_new_privs=0,
-             file_caps=None, nosuid=False, **values):  # fmt: skip
+def _sysctls(tmp_path, monkeypatch, cap_eff=0, cap_amb=0, cap_bnd=(1 << 41) - 1,
+             no_new_privs=0, file_caps=None, nosuid=False, **values):  # fmt: skip
     """Fake what decides counter access: ``xe=`` and ``i915=`` set the value of each sysctl
-    present; ``cap_eff``, ``cap_bnd`` and ``no_new_privs`` this process's status;
+    present; ``cap_eff``, ``cap_amb``, ``cap_bnd`` and ``no_new_privs`` this process's status;
     ``file_caps`` the ``security.capability`` bytes of every binary (None: no file
     capabilities) and ``nosuid`` whether its file system is mounted so."""
     from x_forge.core import profiler
@@ -1375,7 +1375,7 @@ def _sysctls(tmp_path, monkeypatch, cap_eff=0, cap_bnd=(1 << 41) - 1, no_new_pri
     status = tmp_path / "status"
     status.write_text(
         f"Name:\tpython\nNoNewPrivs:\t{no_new_privs}\n"
-        f"CapEff:\t{cap_eff:016x}\nCapBnd:\t{cap_bnd:016x}\n"
+        f"CapEff:\t{cap_eff:016x}\nCapBnd:\t{cap_bnd:016x}\nCapAmb:\t{cap_amb:016x}\n"
     )
 
     def getxattr(path, name):
@@ -1428,9 +1428,13 @@ CAP_SYS_ADMIN, CAP_PERFMON, CAP_NET_ADMIN = 1 << 21, 1 << 38, 1 << 12
 
 
 @pytest.mark.parametrize("caps, allowed", [
-    ({"cap_eff": CAP_PERFMON}, True),                            # this process holds one
-    ({"cap_eff": CAP_SYS_ADMIN}, True),
-    ({"cap_eff": CAP_NET_ADMIN}, False),                         # one that opens no stream
+    ({"cap_amb": CAP_PERFMON}, True),                            # passed on to unitrace
+    ({"cap_amb": CAP_SYS_ADMIN}, True),
+    ({"cap_amb": CAP_NET_ADMIN}, False),                         # one that opens no stream
+    ({"cap_eff": CAP_PERFMON | CAP_SYS_ADMIN}, False),           # held, but not passed on
+    # file capabilities replace the ambient set, unless the kernel ignores them
+    ({"cap_amb": CAP_PERFMON, "file_caps": _file_caps(CAP_NET_ADMIN)}, False),
+    ({"cap_amb": CAP_PERFMON, "file_caps": _file_caps(CAP_NET_ADMIN), "nosuid": True}, True),
     ({"file_caps": _file_caps(CAP_PERFMON)}, True),              # setcap cap_perfmon+ep
     ({"file_caps": _file_caps(CAP_SYS_ADMIN)}, True),
     ({"file_caps": _file_caps(CAP_SYS_ADMIN, revision=1)}, True),

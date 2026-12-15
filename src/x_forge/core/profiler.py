@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,107 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# Kernel settings (sysctls) that decide who may read the GPU's hardware counters. While one is
+# set to 1, the default, a counter stream needs root, CAP_PERFMON or CAP_SYS_ADMIN. One per
+# Intel GPU driver; xe's is checked first. With both drivers loaded, the first one present is
+# not necessarily the driver of the device the run uses.
+PARANOID_SYSCTLS = (
+    Path("/proc/sys/dev/xe/observation_paranoid"),
+    Path("/proc/sys/dev/i915/perf_stream_paranoid"),
+)
+# This process's status: its capability sets (CapAmb, CapBnd, in hex) and NoNewPrivs.
+PROC_STATUS = Path("/proc/self/status")
+# The capabilities that open a counter stream while the sysctl is set.
+_COUNTER_CAPS = (1 << 21) | (1 << 38)  # CAP_SYS_ADMIN, CAP_PERFMON
+
+
+def _status(field: str) -> str | None:
+    """A field of this process's status, or None when it is not there."""
+    try:
+        for line in PROC_STATUS.read_text().splitlines():
+            if line.startswith(f"{field}:"):
+                return line.split()[1]
+    except (OSError, IndexError):
+        pass
+    return None
+
+
+def _status_caps(field: str) -> int | None:
+    """A capability set of this process's status, or None when it cannot be read."""
+    try:
+        return int(_status(field) or "", 16)
+    except ValueError:
+        return None
+
+
+def _file_caps(path: str) -> bytes | None:
+    """The file capabilities of ``path`` (the ``security.capability`` attribute ``setcap``
+    writes) the kernel applies when it starts it, or None: when it has none, or is on a file
+    system mounted nosuid, where the kernel ignores them."""
+    try:
+        raw = os.getxattr(path, "security.capability")
+        if os.statvfs(path).f_flag & os.ST_NOSUID:
+            return None
+    except (OSError, AttributeError):
+        return None
+    return raw
+
+
+def _unitrace_has_counter_caps(binary: str | None) -> bool:
+    """Whether ``binary``, started by this process, runs with CAP_PERFMON or CAP_SYS_ADMIN.
+
+    A program without file capabilities starts with this process's ambient set, which a
+    launcher such as systemd's AmbientCapabilities= fills for a non-root user. A program with
+    file capabilities starts with its ambient set cleared and gets those instead, permitted
+    with the effective flag set: limited to this process's bounding set, and not counted under
+    no_new_privs, where the kernel grants no more than this process already holds."""
+    path = shutil.which(binary or "unitrace")
+    raw = _file_caps(path) if path else None
+    if raw is None:
+        return bool((_status_caps("CapAmb") or 0) & _COUNTER_CAPS)
+    if len(raw) < 8 or _status("NoNewPrivs") == "1":
+        return False
+    # The attribute's layout: a word holding the version and flags, then the permitted
+    # capabilities 0-31 at byte 4 and, except in version 1, the permitted 32-63 at byte 12.
+    magic, low = struct.unpack_from("<II", raw, 0)
+    high = struct.unpack_from("<I", raw, 12)[0] if len(raw) >= 16 else 0
+    effective = magic & 0x1  # VFS_CAP_FLAGS_EFFECTIVE: active as soon as the program starts
+    bounding = _status_caps("CapBnd")  # None, unreadable: it limits nothing here
+    granted = (low | high << 32) & (~0 if bounding is None else bounding)
+    return bool(effective and granted & _COUNTER_CAPS)
+
+
+def counter_access_denied(unitrace: str | None = None) -> str | None:
+    """Why ``unitrace`` may not read hardware counters for this user, or None when nothing
+    forbids it.
+
+    A metric group in ``unitrace --metric-list`` is one the device supports, not one this
+    user may read: while the driver's paranoid sysctl is 1, its default, only root or a
+    process with CAP_PERFMON or CAP_SYS_ADMIN opens a counter stream, and unitrace then
+    records the kernels without counters, without saying so. Such a capability reaches
+    unitrace from this process's ambient set or the binary's own file capabilities (see
+    :func:`_unitrace_has_counter_caps`). The settings are only read, never changed:
+    allowing counters is an administrator's decision.
+    """
+    if os.geteuid() == 0:
+        return None
+    for path in PARANOID_SYSCTLS:
+        try:
+            value = path.read_text().strip()
+        except OSError:
+            continue
+        if value == "0" or _unitrace_has_counter_caps(unitrace):
+            return None
+        name = "dev." + ".".join(path.parts[-2:])
+        return (
+            f"{path} is {value}, so a counter stream needs root, CAP_PERFMON or CAP_SYS_ADMIN, "
+            f"and {unitrace or 'unitrace'} would start with neither; an administrator "
+            f"allows counters with `sysctl {name}=0` (until reboot) or by granting the unitrace "
+            f"binary `setcap cap_perfmon+ep`"
+        )
+    return None
+
 
 _OVERHEAD_KERNEL_PATTERNS = [
     re.compile(r"VectorizedElementwiseKernel"),
@@ -1150,7 +1252,12 @@ class UnitraceXPUProfiler:
             if discovery is not None:
                 (artifacts / "metric-list.json").write_text(json.dumps(discovery, indent=2))
                 listing = discovery["stdout"] + discovery["stderr"]
-            if discovery is not None and (
+            denied = counter_access_denied(self.unitrace_bin)
+            if denied:
+                result = ProfileResult(
+                    error=f"{self.metric_group} not collected: {denied}.", source="Unitrace"
+                )
+            elif discovery is not None and (
                 discovery["returncode"] or not re.search(rf"\b{self.metric_group}\b", listing)
             ):
                 result = ProfileResult(

@@ -9,6 +9,7 @@ Usage:
     x-forge-skill benchmark <baseline> <optimized> --spec <spec.yaml> [--builtin-benchmark] [--baseline-us N] [--kernel-name K --trial-id T]
     x-forge-skill trial {init|save|result|status|best|baseline-us|finalize} [args]
     x-forge-skill upstream {clone <repo> [--name N]|patch <kernel_name> [--kind K] [--notes TEXT]}
+    x-forge-skill repos {known <framework>|clone <url> --repos <dir> [--ref R]}
     x-forge-skill profile <kernel_file> --spec <spec.yaml> [--tool auto|unitrace|vtune|perf] [--warmup 5] [--iters 20]
 """
 
@@ -450,6 +451,17 @@ def main():
     ic.add_argument("inputs", help="inputs.json: {kernel: {shapes, why}}")
     ic.add_argument("--manifest", required=True, help="kernels.yaml")
 
+    # -- repos --
+    p_repos = subparsers.add_parser("repos", help="Find and clone a framework's kernel repos")
+    repos_sub = p_repos.add_subparsers(dest="repos_command", required=True)
+    rk = repos_sub.add_parser("known", help="the repositories the docs list for a framework")
+    rk.add_argument("framework")
+    rc = repos_sub.add_parser("clone", help="a full clone into the kernel repos' directory")
+    rc.add_argument("url")
+    rc.add_argument("--repos", required=True, help="the kernel repos' directory")
+    rc.add_argument("--ref", help="tag, branch or commit (default: the default branch)")
+    rc.add_argument("--name", help="directory name (default: the repository's)")
+
     # -- fuse --
     p_fuse = subparsers.add_parser("fuse", help="Gate the fusions proposed after optimizing")
     fuse_sub = p_fuse.add_subparsers(dest="fuse_command", required=True)
@@ -489,6 +501,8 @@ def main():
         from x_forge.skills.patch import run
     elif args.skill == "inputs":
         from x_forge.skills.inputs import run
+    elif args.skill == "repos":
+        from x_forge.skills.repos import run
     elif args.skill == "fuse":
         from x_forge.skills.fuse import run
     elif args.skill == "inmodel":

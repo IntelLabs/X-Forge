@@ -1,0 +1,107 @@
+"""``repos``: the kernel repositories an agent works in, for a run given no ``--kernel-repos``.
+
+``repos known <framework>``: the repositories X-Forge's docs list for a framework
+(docs/frameworks/<framework>.md, "Kernel repositories"), one JSON line each: a starting
+point, to confirm against what the framework has installed -- not the answer.
+
+``repos clone <url> --repos <dir> [--ref REF] [--name N]``: a full clone of ``url`` into
+``<dir>/<name>`` (default: the repository's own name), checked out at ``ref`` when given (a
+tag, branch or commit, also one on no branch); a clone of the same url already there is
+reused, and moved to ``ref`` when given. Prints {"name", "path", "url", "commit"}.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+DOCS = Path(__file__).resolve().parents[3] / "docs" / "frameworks"
+
+
+def known(framework: str) -> list[dict]:
+    """[{name, url, holds, routes}] from the framework doc's "Kernel repositories" table."""
+    docs = DOCS.glob("*.md") if DOCS.is_dir() else []
+    doc = next((p for p in docs if p.stem.lower() == framework.lower()), None)
+    if doc is None:
+        return []
+    section = re.split(r"\n## ", doc.read_text())
+    table = next((s for s in section if re.match(r"\d+\.\s*Kernel repositories", s)), "")
+    out = []
+    for row in re.finditer(r"^\|\s*\[([^\]]+)\]\(([^)]+)\)\s*\|([^|]*)\|([^|]*)\|", table, re.M):
+        name, url, holds, routes = (g.strip() for g in row.groups())
+        out.append({"name": name, "url": url, "holds": holds, "routes": routes})
+    return out
+
+
+def _git(*argv: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["git", *argv], cwd=cwd, capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("git is not on PATH") from exc
+
+
+def _where(url: str) -> str:
+    """host/org/repo of an https, ssh or scp-style URL; a local path as it is."""
+    u = url.strip().rstrip("/").removesuffix(".git")
+    u = re.sub(r"^[a-z+]+://(?:[^@/]+@)?", "", u)  # scheme and user
+    u = re.sub(r"^[^@/]+@([^:/]+):", r"\1/", u)  # git@host:org/repo
+    return u.lower()
+
+
+def _checkout(path: Path, ref: str) -> None:
+    """``ref`` checked out, fetched by name first when the clone does not have it (a
+    commit on no branch, which a clone does not bring)."""
+    if _git("checkout", "-q", ref, cwd=path).returncode == 0:
+        return
+    got = _git("fetch", "-q", "origin", ref, cwd=path)
+    if got.returncode or _git("checkout", "-q", "FETCH_HEAD", cwd=path).returncode:
+        raise RuntimeError(f"cannot check out {ref}: {got.stderr.strip() or 'checkout failed'}")
+
+
+def clone(url: str, repos: Path, ref: str | None = None, name: str | None = None) -> dict:
+    """Clone ``url`` under ``repos``; raises RuntimeError on a clash or a failed git."""
+    name = name or url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+    path = repos / name
+    if path.exists():
+        origin = _git("remote", "get-url", "origin", cwd=path).stdout.strip()
+        if not origin or _where(origin) != _where(url):
+            raise RuntimeError(f"{path} exists and is not a clone of {url} ({origin or 'no git'})")
+        if ref and _git("status", "--porcelain", "--untracked-files=no", cwd=path).stdout:
+            raise RuntimeError(
+                f"{path} has local changes (a patch?): left as it is, not moved to {ref}"
+            )
+    else:
+        repos.mkdir(parents=True, exist_ok=True)
+        got = _git("clone", url, str(path))
+        if got.returncode:
+            raise RuntimeError(f"git clone {url}: {got.stderr.strip()}")
+        try:
+            if ref:
+                _checkout(path, ref)
+        except RuntimeError:
+            shutil.rmtree(path)  # not left behind at a commit nobody asked for
+            raise
+        ref = None
+    if ref:
+        _checkout(path, ref)
+    commit = _git("rev-parse", "HEAD", cwd=path).stdout.strip()
+    return {"name": name, "path": str(path), "url": url, "commit": commit}
+
+
+def run(args) -> int:
+    if args.repos_command == "known":
+        found = known(args.framework)
+        for r in found:
+            print(json.dumps(r))
+        if not found:
+            print(f"repos known: none listed for {args.framework}; find them from its source")
+        return 0
+    try:
+        print(json.dumps(clone(args.url, Path(args.repos).resolve(), args.ref, args.name)))
+    except RuntimeError as exc:
+        print(f"repos clone: PROBLEM {exc}")
+        return 1
+    return 0

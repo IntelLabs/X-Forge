@@ -17,9 +17,13 @@ For each key, find where the op is implemented -- the registration of its namesp
 kernels it launches, the source behind them -- by reading the framework and the
 repositories, not by guessing from names. A kernel whose source is in a repository that is
 not under {{ repos }} (the upstream of the installed package that ships it -- its metadata
-or source says which): clone it there. A repository you name that is on a branch with no
-local changes: `git pull --ff-only`, so the kernel is optimized in its latest code; a
-detached or modified checkout was put there on purpose: leave it. Then write names.json:
+or source says which): clone it there with `x-forge-skill repos clone <url> --repos
+{{ repos }} --ref <the installed package's commit or version tag, from its metadata>`, so
+its kernels are optimized in the code the framework runs; `x-forge-skill repos known
+{{ framework }}` lists the repositories X-Forge knows for {{ framework }}, to confirm against
+what is installed. A repository you name that was already there, on a branch with no local
+changes: `git pull --ff-only`, so the kernel is optimized in its latest code; a detached or
+modified checkout was put there on purpose: leave it. Then write names.json:
 
 {"ops": {"<key>": {
    "route": one of {{ routes | join(", ") }}:

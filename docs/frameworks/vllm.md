@@ -39,6 +39,7 @@ off and the prompts passed as token ids.
 |---|---|---|
 | [vllm-xpu-kernels](https://github.com/vllm-project/vllm-xpu-kernels) | the SYCL kernels vLLM's XPU ops launch (attention, norms, activations, rotary embedding, KV cache, quantization), and oneDNN GEMM calls | `kernel` (`sycl`), `library` |
 | [vllm](https://github.com/vllm-project/vllm) | Triton kernels (KV cache, sampling and others), and the code that makes oneDNN GEMM calls | `kernel` (`triton`), `library` |
+| [sycl-tla](https://github.com/intel/sycl-tla) | the CUTLASS templates `vllm-xpu-kernels`' MoE grouped GEMM and GDN attention kernels instantiate, at the commit its CMake fetches | `kernel` (`sycl`) |
 
 A patch the model needs to run (a missing architecture or op) is made in a clone of `vllm`
 under `--kernel-repos`; later kernels of the run may then be named in that clone.

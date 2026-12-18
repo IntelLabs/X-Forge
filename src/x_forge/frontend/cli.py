@@ -1154,7 +1154,8 @@ def optimize(
     from x_forge.skills.capture import on_host
 
     data = manifest.load(manifest_path)
-    repos_dir = Path(opts.kernel_repos).resolve() if opts.kernel_repos else REPO_DIR.parent
+    fresh = run_dir / "kernel-repos"  # where run's agents cloned them, given none
+    repos_dir = Path(opts.kernel_repos or (fresh if fresh.is_dir() else REPO_DIR.parent)).resolve()
     ws_root = run_dir / "workspaces"
     ws_root.mkdir(parents=True, exist_ok=True)
     from x_forge import agent_cli as agents
@@ -1320,7 +1321,8 @@ def _add_optimize_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--only", nargs="*", help="kernel names to run (default: every enabled)")
     p.add_argument(
         "--kernel-repos",
-        help="directory holding the kernel repositories (default: beside this checkout)",
+        help="directory holding the kernel repositories (default: run's agents clone them into "
+        "<output>/kernel-repos; optimize uses that, else the directory beside this checkout)",
     )
     p.add_argument(
         "--compiler-flags",
@@ -1520,7 +1522,13 @@ def main(argv: list[str]) -> int:
     a.passthrough = passthrough
     turns = a.agent_max_turns or a.max_turns
     run_dir = a.output.resolve()
-    repos = Path(a.kernel_repos).resolve() if a.kernel_repos else REPO_DIR.parent
+    # Without --kernel-repos, a fresh directory the agents clone what they need into; a run
+    # captured before there was one keeps the directory its names.json was written against.
+    fresh = run_dir / "kernel-repos"
+    old = not fresh.is_dir() and (run_dir / "capture.json").is_file()
+    a.kernel_repos = a.kernel_repos or str(REPO_DIR.parent if old else fresh)
+    repos = Path(a.kernel_repos).resolve()
+    repos.mkdir(parents=True, exist_ok=True)
     # Before an agent is started and a model is loaded: a missing input image would
     # otherwise surface as a launcher failure minutes in, blamed on the framework.
     missing = [x for x in (getattr(a, "input_image", []) or []) if not Path(x).is_file()]

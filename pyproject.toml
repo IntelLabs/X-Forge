@@ -75,6 +75,10 @@ url = "https://download.pytorch.org/whl/cu128"
 [tool.hatch.build.targets.wheel]
 packages = ["src/x_forge"]
 
+[tool.hatch.build.targets.wheel.force-include]
+# the kernel repository tables `x-forge-skill repos known` reads
+"docs/frameworks" = "x_forge/docs/frameworks"
+
 [tool.hatch.metadata]
 allow-direct-references = true
 

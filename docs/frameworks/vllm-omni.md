@@ -39,9 +39,14 @@ path for that op (`X_FORGE_NATIVE=1`), stage by stage ([FRAMEWORK.md](../FRAMEWO
 
 ## 5. Kernel repositories
 
-vLLM-Omni runs on vLLM, so most kernels are in the repositories on the [vllm](vllm.md) page
-(`vllm-xpu-kernels`, `vllm`). Pipelines, and patches that add one, are in
-[vllm-omni](https://github.com/vllm-project/vllm-omni).
+vLLM-Omni runs on vLLM, so most kernels are in the repositories on the [vllm](vllm.md) page.
+
+| Repository | Holds | Routes |
+|---|---|---|
+| [vllm-omni](https://github.com/vllm-project/vllm-omni) | the pipelines, and patches that add one | `kernel` (`triton`), `library` |
+| [vllm-xpu-kernels](https://github.com/vllm-project/vllm-xpu-kernels) | the SYCL kernels vLLM's XPU ops launch, and oneDNN GEMM calls | `kernel` (`sycl`), `library` |
+| [vllm](https://github.com/vllm-project/vllm) | Triton kernels, and the code that makes oneDNN GEMM calls | `kernel` (`triton`), `library` |
+| [sycl-tla](https://github.com/intel/sycl-tla) | the CUTLASS templates `vllm-xpu-kernels` instantiates | `kernel` (`sycl`) |
 
 ## 6. Known limits
 

@@ -28,7 +28,7 @@ build, generate.sh and anything you make for it too:
    a team barrier between ops, and every host kernel a function each thread of the team
    calls for its share -- no kernel opens a parallel region of its own.{% endif %} Nothing that only hides the gap:{% else %} - Clone the upstream source of the package that needs the change (the one {{ python }} has
    installed, at its latest default branch) into {{ repos }}/<its name>, unless a clone is
-   there; record its HEAD as the base. Work on a branch `x-forge/<what>` and commit the patch
+   there (`x-forge-skill repos clone <url> --repos {{ repos }}`); record its HEAD as the base. Work on a branch `x-forge/<what>` and commit the patch
    there, so HEAD is the base plus the patch.
  - Deliver it as the framework's maintainers would accept it: read its contribution guide,
    recent `git log` and lint, format and pre-commit configuration, and follow them -- commit

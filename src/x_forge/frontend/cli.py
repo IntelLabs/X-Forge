@@ -1154,8 +1154,11 @@ def optimize(
     from x_forge.skills.capture import on_host
 
     data = manifest.load(manifest_path)
-    fresh = run_dir / "kernel-repos"  # where run's agents cloned them, given none
-    repos_dir = Path(opts.kernel_repos or (fresh if fresh.is_dir() else REPO_DIR.parent)).resolve()
+    # Where run's agents cloned them, given none: this run's, or (a fusion's manifest, in
+    # <run>/fuse) the run's it was made in.
+    fresh = [d / "kernel-repos" for d in (built or run_dir, run_dir.parent)]
+    fresh = next((d for d in fresh if d.is_dir()), REPO_DIR.parent)
+    repos_dir = Path(opts.kernel_repos or fresh).resolve()
     ws_root = run_dir / "workspaces"
     ws_root.mkdir(parents=True, exist_ok=True)
     from x_forge import agent_cli as agents
@@ -1523,9 +1526,10 @@ def main(argv: list[str]) -> int:
     turns = a.agent_max_turns or a.max_turns
     run_dir = a.output.resolve()
     # Without --kernel-repos, a fresh directory the agents clone what they need into; a run
-    # captured before there was one keeps the directory its names.json was written against.
+    # begun before there was one (patched or captured) keeps the directory it began with.
     fresh = run_dir / "kernel-repos"
-    old = not fresh.is_dir() and (run_dir / "capture.json").is_file()
+    began = [run_dir / "capture.json", run_dir / "stack.json", *run_dir.glob("patch-*")]
+    old = not fresh.is_dir() and any(p.exists() for p in began)
     a.kernel_repos = a.kernel_repos or str(REPO_DIR.parent if old else fresh)
     repos = Path(a.kernel_repos).resolve()
     repos.mkdir(parents=True, exist_ok=True)

@@ -44,43 +44,59 @@ def _git(*argv: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
 
 
 def _where(url: str) -> str:
-    """host/org/repo of an https, ssh or scp-style URL; a local path as it is."""
-    u = url.strip().rstrip("/").removesuffix(".git")
-    u = re.sub(r"^[a-z+]+://(?:[^@/]+@)?", "", u)  # scheme and user
-    u = re.sub(r"^[^@/]+@([^:/]+):", r"\1/", u)  # git@host:org/repo
-    return u.lower()
+    """host/org/repo of an https, ssh or scp-style URL; a local path resolved, its case and
+    any .git kept (two such paths are two repositories)."""
+    u = url.strip().rstrip("/")
+    remote = re.match(r"^[a-z+]+://(?:[^@/]+@)?(.+)$", u) or re.match(r"^[^@/]+@([^:/]+):(.+)$", u)
+    if not remote or u.startswith("file://"):
+        return str(Path(u.removeprefix("file://")).resolve())
+    return "/".join(remote.groups()).removesuffix(".git").lower()
 
 
 def _checkout(path: Path, ref: str) -> None:
-    """``ref`` checked out, fetched by name first when the clone does not have it (a
-    commit on no branch, which a clone does not bring)."""
-    if _git("checkout", "-q", ref, cwd=path).returncode == 0:
-        return
-    got = _git("fetch", "-q", "origin", ref, cwd=path)
-    if got.returncode or _git("checkout", "-q", "FETCH_HEAD", cwd=path).returncode:
+    """``ref`` as origin has it now (a local branch of an older clone may be behind; a commit
+    on no branch is not in a clone), else as the clone has it (a commit origin will not
+    serve by name); then its submodules."""
+    got = _git("fetch", "-q", "origin", "--end-of-options", ref, cwd=path)
+    target = "FETCH_HEAD" if got.returncode == 0 else ref
+    if _git("checkout", "-q", "--detach", target, "--", cwd=path).returncode:
         raise RuntimeError(f"cannot check out {ref}: {got.stderr.strip() or 'checkout failed'}")
+    _submodules(path)
+
+
+def _submodules(path: Path) -> None:
+    got = _git("submodule", "update", "-q", "--init", "--recursive", cwd=path)
+    if got.returncode:
+        raise RuntimeError(f"submodules of {path}: {got.stderr.strip()}")
 
 
 def clone(url: str, repos: Path, ref: str | None = None, name: str | None = None) -> dict:
     """Clone ``url`` under ``repos``; raises RuntimeError on a clash or a failed git."""
-    name = name or url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+    name = name or url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1].removesuffix(".git")
+    if url.startswith("-") or (ref or "").startswith("-"):
+        raise RuntimeError("a url or ref may not start with '-'")
+    if Path(name).name != name or name in ("", ".", ".."):
+        raise RuntimeError(f"--name {name!r} must be a single path component")
     path = repos / name
     if path.exists():
         origin = _git("remote", "get-url", "origin", cwd=path).stdout.strip()
         if not origin or _where(origin) != _where(url):
             raise RuntimeError(f"{path} exists and is not a clone of {url} ({origin or 'no git'})")
-        if ref and _git("status", "--porcelain", "--untracked-files=no", cwd=path).stdout:
+        # A patch is uncommitted edits, or commits on no remote branch (the patch step's
+        # x-forge/<what>): never moved away from.
+        dirty = _git("status", "--porcelain", "--untracked-files=no", cwd=path).stdout
+        local = _git("rev-list", "-1", "HEAD", "--not", "--remotes", cwd=path).stdout
+        if ref and (dirty or local):
             raise RuntimeError(
-                f"{path} has local changes (a patch?): left as it is, not moved to {ref}"
+                f"{path} has local changes (a patch, committed or not): left as it is, not moved to {ref}"
             )
     else:
         repos.mkdir(parents=True, exist_ok=True)
-        got = _git("clone", url, str(path))
+        got = _git("clone", "-q", "--end-of-options", url, str(path))
         if got.returncode:
             raise RuntimeError(f"git clone {url}: {got.stderr.strip()}")
         try:
-            if ref:
-                _checkout(path, ref)
+            _checkout(path, ref) if ref else _submodules(path)
         except RuntimeError:
             shutil.rmtree(path)  # not left behind at a commit nobody asked for
             raise

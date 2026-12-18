@@ -18,7 +18,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
-DOCS = Path(__file__).resolve().parents[3] / "docs" / "frameworks"
+# The checkout's docs, else the copy a wheel ships inside the package (pyproject.toml).
+_HERE = Path(__file__).resolve()
+DOCS = next(
+    (d for d in (_HERE.parents[3] / "docs" / "frameworks", _HERE.parents[1] / "docs" / "frameworks")
+     if d.is_dir()),
+    _HERE.parents[1] / "docs" / "frameworks",
+)  # fmt: skip
+BASE = "refs/x-forge/base"  # the commit a ref was checked out at, a remote's even off-branch
 
 
 def known(framework: str) -> list[dict]:
@@ -61,6 +68,7 @@ def _checkout(path: Path, ref: str) -> None:
     target = "FETCH_HEAD" if got.returncode == 0 else ref
     if _git("checkout", "-q", "--detach", target, "--", cwd=path).returncode:
         raise RuntimeError(f"cannot check out {ref}: {got.stderr.strip() or 'checkout failed'}")
+    _git("update-ref", BASE, "HEAD", cwd=path)  # origin's: not a patch, though on no branch
     _submodules(path)
 
 
@@ -85,7 +93,10 @@ def clone(url: str, repos: Path, ref: str | None = None, name: str | None = None
         # A patch is uncommitted edits, or commits on no remote branch (the patch step's
         # x-forge/<what>): never moved away from.
         dirty = _git("status", "--porcelain", "--untracked-files=no", cwd=path).stdout
-        local = _git("rev-list", "-1", "HEAD", "--not", "--remotes", cwd=path).stdout
+        local = _git(
+            "rev-list", "-1", "HEAD", "--not", "--remotes", "--glob=refs/x-forge/*", cwd=path
+        )
+        local = local.stdout
         if ref and (dirty or local):
             raise RuntimeError(
                 f"{path} has local changes (a patch, committed or not): left as it is, not moved to {ref}"

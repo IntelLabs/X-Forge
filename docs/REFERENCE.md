@@ -127,7 +127,7 @@ passed to every per-kernel `x-forge` run (for example `-- --no-unitrace`).
 | `--device` | `X_FORGE_DEVICE`, else the first device torch sees | Device; exported as `X_FORGE_DEVICE` to every step |
 | `--max-turns` | 80 | Turn limit of one kernel session |
 | `--only NAME ...` | every enabled kernel | Kernels to run |
-| `--kernel-repos` | the directory holding this checkout | Directory of the kernel repositories |
+| `--kernel-repos` | `<run>/kernel-repos` if `run` made it, else the directory holding this checkout | Directory of the kernel repositories; without it, `run`'s agents clone what they need (`x-forge-skill repos`) into `<output>/kernel-repos` |
 | `--compiler-flags` | `X_FORGE_SYCL_FLAGS` | Compile flags for `sycl` entries; `{kernel_repo}` expands to the entry's repository |
 
 ## `x-forge calibrate`: measure the device's ceilings

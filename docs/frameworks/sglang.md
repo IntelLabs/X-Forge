@@ -39,6 +39,7 @@ one prefill, and records the trace with SGLang's own `start_profile` / `stop_pro
 |---|---|---|
 | [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) | SGLang's SYCL kernels for XPU (attention, norms, activations, rotary embedding, KV cache) | `kernel` (`sycl`) |
 | [sglang](https://github.com/sgl-project/sglang) | Triton kernels (attention), and the code that makes oneDNN GEMM calls | `kernel` (`triton`), `library` |
+| [sycl-tla](https://github.com/intel/sycl-tla) | the CUTLASS templates `sgl-kernel-xpu`'s kernels instantiate, at the commit its CMake pins (on no branch: `repos clone --ref <sha>` fetches it) | `kernel` (`sycl`) |
 
 A patch for a missing architecture is made in a clone of `sglang` under `--kernel-repos`.
 

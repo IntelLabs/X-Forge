@@ -15,6 +15,8 @@ Usage:
 import argparse
 import os
 
+from xe_forge.frontend.abilities import KINDS
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -291,6 +293,51 @@ def main():
     pc.add_argument("--precision", default="bfloat16",
                     help="the float dtype scored first: the run's declared compute")  # fmt: skip
     pc.add_argument(
+        "--outputs", nargs="*", default=[], choices=KINDS,
+        help="the output kinds the run asked for [--missing ability]: each must leave its "
+        "artifact in $OUT (output.png, frames/ or output.mp4, output.wav, output.txt, mask.png "
+        "or mask/), or the check fails. "
+        "The comparisons skip a stage whose artifact is absent, so a port asked for sound "
+        "that writes only frames would otherwise pass",
+    )  # fmt: skip
+    pc.add_argument(
+        "--reference-arm", metavar="WHAT",
+        help="[--missing ability] what generate.sh runs under XE_FORGE_NATIVE=1 -- the model's "
+        "own implementation or the framework's fallback, as the port found it. Given, the "
+        "check also compares against it and records that as the strong check beside the "
+        "weak one; not given, only the weak check runs",
+    )  # fmt: skip
+    pc.add_argument(
+        "--baseline-mode", metavar="MODE",
+        help="[--missing ability, with --reference-arm] the nearest mode the framework already "
+        "served, which this ability extends. The framework before the port (--framework-python) "
+        "and the reference both run it (generate.sh with XE_FORGE_BASELINE=1), and the port "
+        "may sit no further from the reference than the framework already does",
+    )  # fmt: skip
+    pc.add_argument(
+        "--timed-steps", type=int, metavar="N",
+        help="[--missing ability] after both checks pass, time the port against the reference "
+        "arm (and the served mode it extends, under the framework before the port): generate.sh "
+        "with XE_FORGE_TIMED=1 at N denoising steps -- the mode's own count -- the model loaded "
+        "once, one warm-up and --timed-repeat timed requests. Recorded as check.json timing, "
+        "not a gate. Not given: no timing",
+    )  # fmt: skip
+    pc.add_argument(
+        "--check-repeat", type=int, default=3, metavar="N",
+        help="[--missing ability] run the port, the reference and the baseline arms N times "
+        "each: the spread of a reference's own runs is the run-to-run noise, which the compare "
+        "and the baseline rule allow on top of the margin (default 3; 1: no repeats)",
+    )  # fmt: skip
+    for name in ("frames", "height", "width"):
+        pc.add_argument(
+            f"--{name}", type=int, metavar="N",
+            help=f"[--missing ability] the {name} the user asked for: the port's output must "
+            "have it (a difference below the model's grid step is a rounding). Not given: not "
+            "checked",
+        )  # fmt: skip
+    pc.add_argument("--timed-repeat", type=int, default=2, metavar="N",
+                    help="timed requests per arm after the warm-up (default 2)")  # fmt: skip
+    pc.add_argument(
         "--reference-unavailable", metavar="WHY",
         help="why nothing could judge this patch, when nothing could: the number that "
         "stopped it (the memory the reference needs against the card's, the weight that is "
@@ -321,6 +368,15 @@ def main():
     ic = inputs_sub.add_parser("check", help="each chosen shape captured, weights sum to 1")
     ic.add_argument("inputs", help="inputs.json: {kernel: {weights, why}}")
     ic.add_argument("--manifest", required=True, help="kernels.yaml")
+
+    # -- abilities --
+    p_ab = subparsers.add_parser("abilities", help="Gate the mode names of a sweep answer")
+    ab_sub = p_ab.add_subparsers(dest="abilities_command", required=True)
+    abc = ab_sub.add_parser("check", help="each mode named <module>:<Symbol>[arg=value], in code")
+    abc.add_argument("answer", help="abilities.json")
+    abc.add_argument("--root", action="append", default=[],
+                     help="a tree the modules are in (reference, target). Repeatable")  # fmt: skip
+    abc.add_argument("--python", help="the framework's interpreter: its site-packages is a root")
 
     # -- fuse --
     p_fuse = subparsers.add_parser("fuse", help="Gate the fusions proposed after optimizing")
@@ -354,6 +410,8 @@ def main():
         from xe_forge.skills.inputs import run
     elif args.skill == "fuse":
         from xe_forge.skills.fuse import run
+    elif args.skill == "abilities":
+        from xe_forge.skills.abilities import run
 
     # A tool's verdict is its exit code: a failed check must not exit 0.
     return run(args)

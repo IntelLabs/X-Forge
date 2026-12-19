@@ -97,6 +97,16 @@ If `output/` holds no winner, stop: there is nothing to port.
      check then only proves the stack runs with it.
 {%- endif %}
 
+## A weight the winner converts
+
+If the winner converts a weight in `Model.__init__` (a different layout or dtype), the port
+does that once at load, in the framework's load hook for the layer's method
+(`process_weights_after_loading` in vLLM and SGLang, or the framework's own), and replaces
+the parameter -- never a cache keyed by the tensor (`id()`, `data_ptr()`) and filled at the
+first call, which keeps a second copy that weight offload never moves. Every reader of that
+weight (other shapes' paths, LoRA, a fallback) then reads the converted one, so change them
+too. If the framework has no load hook for this layer, port the conversion at each call.
+
 ## Output
 
 - `output/PR.md`, written before `upstream patch` -- the pull-request description, in the

@@ -1,6 +1,10 @@
 {{ framework }} cannot run {{ model }} on this machine's GPU as it is: {{ what }} -- {{ reason }}.
 Establish the patch that makes it run, correctly, before anything is measured. The framework's
 interpreter is {{ python }}.
+{% include "_given-inputs.md.j2" %}
+{% include "_settings.md.j2" %}
+
+{% include "_memory-check.md.j2" %}
 
  - Clone the upstream source of the package that needs the change (the one {{ python }} has
    installed, at its latest default branch) into {{ repos }}/<its name>, unless a clone is
@@ -18,6 +22,13 @@ interpreter is {{ python }}.
    torch, or the framework's own portable kernels; making it fast is Xe-Forge's job later.
    Nothing that only hides the gap: no generic fallback backend, no CPU path, no emulation of
    a number format this device has no kernel for (that is {"error": ...}, not a patch).
+ - A kernel of your own -- Triton, SYCL, anything launched without a torch op -- goes behind a
+   named op, and the model calls that op: the framework's own op registry where it has one,
+   else `torch.library.custom_op("<package>::<name>", mutates_args=())` with a
+   `register_fake` beside it so the op still traces. The profiler records argument shapes
+   only for ops. A kernel launched straight from Python is timed but has no shapes, so nothing
+   can write a test for it and it is never optimized -- in one decoder port a Triton kernel
+   with 69% of the device time was skipped for exactly that reason.
  - Build it into a venv layered over {{ python }}, holding only what you rebuilt, and check
    that the patched package imports from there and the framework still imports.
 {% if workload == "text" %} - Write generate.sh here: under $FRAMEWORK_PYTHON, run {{ model }} with the framework, on
@@ -36,7 +47,13 @@ interpreter is {{ python }}.
        `latent_final.npy` -- the latent after the last, before the VAE. Both float32 `.npy`
        of the array as the model holds it;
      - `output.png`{% if frames > 1 %}, plus one float32 `frames/f0000.npy` per frame, in order. The encoded video
-       cannot be compared: the encoder is lossy, so it hides this difference and adds its own{% endif %}.
+       cannot be compared: the encoder is lossy, so it hides this difference and adds its own{% endif %};
+     - `output.wav` -- 16-bit PCM at the rate the model produced -- when the mode returns sound;
+     - `mask.png` (one image) or one float32 `mask/m0000.npy` per frame -- when it returns a mask;
+     - `output.txt` -- UTF-8, the text as returned -- when it returns text.
+       The check is told which output kinds the run asked for and fails when one of them left
+       no artifact here: a port asked for sound that writes only frames passes every
+       comparison otherwise, because a stage with nothing to compare is skipped.
    Keep it short: `XE_FORGE_CHECK_STEPS` steps, default 1. The sampling loop feeds each step
    into the next, so a rounding difference grows with every step; at step 1 it has not grown
    yet, and a real defect still stands out by orders of magnitude. Switch off anything that
@@ -59,6 +76,12 @@ interpreter is {{ python }}.
    of this session, carrying everything you read to get here on every step of it. So leave
    `XE_FORGE_NATIVE=1` unimplemented, and do not run `xe-forge-skill patch check`: the next
    session starts small, from what you hand it, and does both.
+   **The patch is the framework's own path for this mode** -- its pipeline, its stages, its
+   kernels -- even where its fallback library already runs the mode{% if ability_fallback %} (an earlier read
+   says `{{ ability_fallback }}` does){% endif %}. Registering the mode so that requests reach that fallback is
+   not a port: the user already had the fallback, nothing of the framework's runs, and the
+   fallback can then only judge itself. One VACE port did exactly that and came back
+   "identical" to the fallback it routed to.
    Read the model's own implementation{% if reference %} at `{{ reference }}`{% endif %} at every seam and
    follow it rather than inventing an equivalent: the front end that turns the input into
    what the model consumes (every constant: window and hop sizes, bin counts, clamping, axis
@@ -67,6 +90,11 @@ interpreter is {{ python }}.
    generate.sh must honour **`XE_FORGE_CONDITION=0`**: the same workload, same weights, same
    seed, with the ability's new input **withheld** -- the request without it. Run generate.sh
    once each way before you stop, and confirm the outputs differ and nothing failed.
+   When **`XE_FORGE_CONDITION_OUT`** is set, also write that withheld run into it, **in the
+   same process**, after the normal one and from the model already loaded: the same seed,
+   the same artifacts, only the new input left out. Loading the model is most of a short
+   check run, so this halves the check's GPU time; the check falls back to a separate
+   `XE_FORGE_CONDITION=0` run when the folder is left empty.
 {%- elif missing | default("op") == "ability" %}   An **ability** was missing here, not the model: the framework already runs
    {{ model }}, and what it has no path for is {{ what }}.
    What can judge that is whatever on this machine can already run **this mode** -- which is
@@ -104,6 +132,11 @@ interpreter is {{ python }}.
    and requires the artifacts to **differ**: if they match stage for stage, the patch accepts
    the input and does not condition on it, and that is a FAIL. It is a weak gate on purpose
    -- it establishes that the input is read, never that it is read correctly.
+   When **`XE_FORGE_CONDITION_OUT`** is set, also write that withheld run into it, **in the
+   same process**, after the normal one and from the model already loaded: the same seed,
+   the same artifacts, only the new input left out. Loading the model is most of a short
+   check run, so this halves the check's GPU time; the check falls back to a separate
+   `XE_FORGE_CONDITION=0` run when the folder is left empty.
    Reading it correctly is yours to establish, because only the model's own implementation
    says what correct is. Follow it at every seam rather than inventing an equivalent: the
    front end that turns the input into what the model consumes (every constant of it: window

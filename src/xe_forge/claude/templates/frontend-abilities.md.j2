@@ -204,16 +204,32 @@ cited does not say what the row claimed -- that is the finding this run exists f
       "routes": {"<the route you used>": "<what it added, or nothing>"},
       "fallback": "<the library the framework falls back to, as you found it, or null>",
       "abilities": [
-        {"name": "<reference entry point or input group>",
+        {"name": "<the mode's entry point in code, by the naming rule below>",
+         "description": "<what the mode does, in words: its inputs and its output>",
          "reference": "<file:line>",
          "kind": "mode" | "conditioning" | "control" | "output" | "scale" | "tooling",
          "state": "served" | "partial" | "absent",
          "rank": <1 first, among the not-served ones; null when served>,
          "found_by": "<the route that surfaced it>",
-         "inputs": ["<modality the mode consumes: text, image, video, audio>", ...],
-         "outputs": ["<modality it emits>", ...],
+         "inputs": ["<every kind the mode accepts, one word each from: text, image, video,
+                     audio, mask -- what an input is for (pose, face, reference) is not a
+                     kind and goes in "notes". A
+                     mask (which region to generate) is its own kind even when it is a video
+                     file, because a masked edit and a control video both take a video and
+                     only the mask tells them apart>", ...],
+         "required_inputs": ["<the ones it cannot run without -- a first-frame image a
+                              mode merely accepts is not one>", ...],
+         "outputs": ["<every kind it returns, from the same list as the inputs: text,
+                      image, video, audio, mask>", ...],
          "found_in": "reference" | "fallback" | "both",
+         "extends": "<the name of the served row this one builds on -- audio-to-video builds on
+                     the plain mode that runs the same stages -- or null when none does>",
          "fallback_serves": "<the fallback's class that runs this mode, or null>",
+         "default_steps": <the denoising steps this mode runs when nobody chooses, read from
+                           its own call default or its checkpoint's config; null when it has
+                           no denoising loop>,
+         "steps_of": "<the model those steps repeat -- the transformer, a decoder -- or null>",
+         "steps_source": "<file:line the default_steps came from, or null>",
          "missing_inputs": ["<parameter the target has nowhere>", ...],
          "needs_weights": "<what it loads that the target does not, or none>",
          "target_seams": ["<file:line the work would land in>", ...],
@@ -225,6 +241,34 @@ cited does not say what the row claimed -- that is the finding this run exists f
       "corrections": ["<row in {{ previous }}>: <what it claimed, what the lines say>"],
       "added": ["<row the earlier pass did not have>: <the route that found it>"]{% endif %}
     }
+
+**Naming rule -- the name is the entry point in code, never a description.** A run names
+its mode ahead of time, before any sweep, so two sweeps of these trees must write the same
+name for the same mode. Every row except a `control` or `tooling` one is named
+
+    <module>:<Symbol>[<arg>=<value>,...]
+
+- `module`: the dotted import path of the file that **defines** the symbol, as one would
+  `import` it -- not a package `__init__` that re-exports it (`pkg.speech`, not `pkg`).
+- `Symbol`: what runs the mode. A class whose call runs it (a pipeline's `__call__`): the
+  class, `DubPipeline`. A method that runs it: `Class.method`, `Speaker.generate`. A
+  module-level function: the function.
+- `[...]`: only when one entry point runs several modes, the argument that selects each:
+  `pkg.animate:Animator.generate[replace=True]`. Modes that one entry point runs
+  depending only on which inputs it is given are one row, with all those inputs listed.
+- A row found only in the fallback is named by the fallback's code the same way
+  (`lib.pipelines.edit.pipeline_edit:EditPipeline`).
+- What the mode is for goes in `description`. `extends` and `pick` use names, exactly.
+
+Before you stop, run
+`xe-forge-skill abilities check {{ answer }} --root {{ reference }} --root {{ target }} --python {{ python }}`
+and fix every name it reports: it checks the form, that the module is a file in these trees
+(or the framework's installed packages), that the symbol is defined there, and that no two
+rows share a name. A sweep whose names fail it is not used.
+
+`default_steps` is the mode's, not the family's: a mode that runs a different model -- a
+decoder that is a small diffusion model of its own, an upsampler -- has its own count, and a
+run told the main model's count profiles work nobody runs.
 
 Every entry point of the reference appears as a row, and so does every one of the fallback's
 that the reference lacks -- including the ones the target serves and the ones not worth

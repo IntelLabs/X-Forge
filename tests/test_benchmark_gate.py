@@ -871,3 +871,102 @@ def test_every_win_ports_and_an_integration_repo_widens_what_may_change(tmp_path
         < port_back.index("**serving-only**")
         < port_back.index("**none**")
     )
+
+
+@pytest.mark.parametrize(
+    "how, keeps",
+    [("at_each_call", False), ("replaced_at_load", False), ("kept_beside_at_first_call", True)],
+)
+def test_a_kernel_that_keeps_a_weight_copy_between_calls_fails_the_benchmark(
+    monkeypatch, how, keeps
+):
+    """Twice on LTX-2.5 (12-09) a winning kernel converted its weight at the first call and
+    kept the copy beside the original: faster in the benchmark, out of device memory in the
+    model under weight offload (26.4 GB and 20.3 GB), found hours later in the proof. The
+    benchmark now measures what the calls leave allocated. Converting at each call keeps
+    nothing; converting once at load (``__init__``) and replacing the weight keeps nothing
+    new; only the kept copy fails, with a message that says what to do instead.
+    """
+    import torch
+
+    from xe_forge.core import executor as ex
+
+    device_bytes = [0]  # a stand-in for the device allocator: bytes of live "device" tensors
+
+    class Weight:
+        def __init__(self, nbytes):
+            self.nbytes = nbytes
+            device_bytes[0] += nbytes
+
+        def __del__(self):
+            device_bytes[0] -= self.nbytes
+
+    monkeypatch.setattr(ex, "_allocated", lambda device: device_bytes[0])
+
+    def compile_module(self, code):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = Weight(64 << 20)
+                if code == "trial" and how == "replaced_at_load":
+                    self.weight = Weight(64 << 20)  # the converted one; the original is freed
+
+            def forward(self, values):
+                if code == "trial" and how == "at_each_call":
+                    scratch = Weight(64 << 20)  # noqa: F841 -- freed when the call returns
+                if code == "trial" and how == "kept_beside_at_first_call":
+                    if not hasattr(self, "packed"):
+                        self.packed = Weight(64 << 20)
+                return values + 1
+
+        return SimpleNamespace(Model=Model, get_inputs=lambda: [torch.ones(2)])
+
+    executor = ex.KernelBenchExecutor(device="cpu")
+    executor._compile_module = compile_module.__get__(executor)
+    executor.time = Mock(return_value=10.0)
+    result = executor.compare_reference_workload("reference", "baseline", "trial")
+    if keeps:
+        assert result.optimized_correct is False and result.speedup == 0.0
+        msg = result.feedback_message
+        assert msg.startswith("MEMORY: the optimized kernel keeps 64.0 MiB"), msg
+        assert "Convert it once in Model.__init__" in msg and "keep nothing between calls" in msg
+    else:
+        assert result.optimized_correct is not False, result.feedback_message
+        assert "MEMORY" not in result.feedback_message
+
+
+def test_retained_memory_is_measured_only_where_the_device_counts_it(monkeypatch):
+    """On a CPU there is no allocator count: nothing is measured and nothing fails."""
+    from xe_forge.core import executor as ex
+
+    calls = []
+    assert ex.retained_bytes(lambda: calls.append(1), (), "cpu") is None and not calls
+    assert ex.retained_problem(None, None) is None
+    assert ex.retained_problem(0, ex.RETAINED_SLACK_BYTES) is None  # allocator rounding
+    assert ex.retained_problem(5 << 20, 5 << 20) is None  # the baseline keeps as much
+    assert "MEMORY" in ex.retained_problem(0, 8 << 20)
+
+
+@pytest.mark.parametrize("dsl", ["sycl", "triton"])
+def test_the_optimizer_and_the_port_convert_a_weight_once_at_load_and_replace_it(tmp_path, dsl):
+    """The rule both agents need, for every DSL: convert at load and replace (``__init__``
+    here, the framework's load hook in the port), else at each call, never a copy kept
+    beside the original -- and the benchmark is what checks it."""
+    from xe_forge.claude.generator import generate_workspace
+    from xe_forge.config import Config
+
+    config = Config()
+    config.dsl = dsl
+    config.external.kernel_repo = str(tmp_path / "repo")
+    ws = tmp_path / "ws"
+    generate_workspace(ws, config, "k", "// kernel\n", reference_code="x = 1\n")
+    claude_md = " ".join((ws / "CLAUDE.md").read_text().split())
+    assert "convert once, at load, and replace" in claude_md
+    assert "in `Model.__init__` here, which is the load step" in claude_md
+    assert "`process_weights_after_loading`" in claude_md
+    assert "convert it at each call instead" in claude_md
+    assert "fails a trial that keeps more than the baseline (`MEMORY:`)" in claude_md
+    port_back = " ".join((ws / ".claude" / "agents" / "port-back.md").read_text().split())
+    assert "## A weight the winner converts" in port_back
+    assert "never a cache keyed by the tensor" in port_back
+    assert "port the conversion at each call" in port_back

@@ -1776,7 +1776,18 @@ def test_a_vision_prompt_is_the_captures_identity_and_reaches_its_agents():
     capture = render("frontend-capture.md.j2", **ctx)
     assert 'The prompt is "a cat"' in capture and '"prompt", "negative_prompt"' in capture
     assert "the negative prompt" not in capture  # none given
+    # None given is an empty one, never the pipeline's own default (SGLang LTX-2.5 has a long
+    # one; the capture recorded it and was refused after 2.5 h, 12-09).
+    flat = " ".join(capture.split())
+    assert 'there is no negative prompt: pass an empty one (`""`)' in flat
+    assert "not the pipeline's own default" in flat
     assert '"no blur"' in render("frontend-capture.md.j2", **{**ctx, "negative_prompt": "no blur"})
+    # What the steps repeat is named when the mode said, and never assumed to be a transformer.
+    assert "over the same\ndenoising model" in capture and "transformer" not in capture.split(
+        "This workload repeats")[1][:120]  # fmt: skip
+    of = render("frontend-capture.md.j2", **{**ctx, "steps_of": "diffusion decoder"})
+    assert "4 denoising steps of the diffusion decoder." in of
+    assert "over the same\ndiffusion decoder" in of
     assert 'with the prompt "a cat"' in render("frontend-patch.md.j2", **ctx, missing="op")
 
 
@@ -2134,7 +2145,7 @@ def test_vision_run_reaches_its_first_check(tmp_path):
         capture_output=True, text=True, timeout=600,
     )  # fmt: skip
     assert "AttributeError" not in out.stderr, out.stderr[-600:]
-    assert "no such input image" in out.stderr
+    assert "no such input file" in out.stderr
     assert out.returncode == 1
 
 
@@ -2202,6 +2213,8 @@ def test_the_abilities_agent_is_told_names_fail_in_both_directions():
         target="TARGET", reference="REFERENCE", reference_repo=None, repos="REPOS",
         filter="", mode="both", previous="PREV.json",
     )  # fmt: skip
+    # The one tool it is told to run is the gate on its names; nothing else of ours.
+    neutral = neutral.replace("xe-forge-skill abilities check", "")
     for name in ("LTX", "SGLang", "vllm", "sglang", "Lightricks", "xe-forge", "Xe-Forge"):
         assert name not in neutral, name
 
@@ -2340,17 +2353,22 @@ def test_both_checks_the_list_it_just_swept_and_writes_the_joined_file(tmp_path,
         seen.append((context["mode"], context["previous"], str(cwd)))
         cwd.mkdir(parents=True, exist_ok=True)
         if context["mode"] == "sweep":
-            out = {"pick": "A", "abilities": [{"name": "A", "state": "absent", "rank": 1,
-                                               "kind": "mode", "evidence": "r.py:1"}]}  # fmt: skip
+            out = {"pick": "pkg.a:A", "abilities": [{"name": "pkg.a:A", "state": "absent",
+                   "rank": 1, "kind": "mode", "evidence": "r.py:1"}]}  # fmt: skip
         else:
-            out = {"checked": [{"name": "A", "verdict": "corrected", "was": "absent",
+            out = {"checked": [{"name": "pkg.a:A", "verdict": "corrected", "was": "absent",
                                 "is": "served at t.py:9", "cited_ok": False}]}  # fmt: skip
         (cwd / answer).write_text(json.dumps(out))
         return out
 
     monkeypatch.setattr(cli, "_agent", fake_agent)
+    (tmp_path / "r" / "pkg").mkdir(parents=True)
+    (tmp_path / "r" / "pkg" / "a.py").write_text(
+        "class A:\n    def __call__(self):\n        pass\n"
+    )
     rc = cli.main(["abilities", "-o", str(tmp_path / "run"), "--model", "m", "--framework", "f",
-                   "--framework-python", "py", "--target", "t", "--reference", "r"])  # fmt: skip
+                   "--framework-python", "py", "--target", "t",
+                   "--reference", str(tmp_path / "r")])  # fmt: skip
     assert rc == 0
     modes = [m for m, _, _ in seen]
     assert modes == ["sweep", "verify"], "both is two sessions, sweep first"
@@ -2416,8 +2434,9 @@ def test_an_ability_is_ported_before_the_capture_and_judged_by_withholding_its_i
     assert cli.workload(SimpleNamespace(**{**vars(a), "input_audio": []}))["input_audios"] is None
 
 
-def test_the_port_refuses_an_ability_the_answer_calls_served(tmp_path):
-    """Porting what is already there would patch a framework that needs no patch."""
+def test_a_named_mode_the_answer_calls_served_is_captured_without_a_port(tmp_path):
+    """Porting what is already there would patch a framework that needs no patch; the mode is
+    named by hand, so the run goes on and captures it as it is."""
     from xe_forge.frontend import cli
 
     answer = tmp_path / "abilities.json"
@@ -2428,7 +2447,7 @@ def test_the_port_refuses_an_ability_the_answer_calls_served(tmp_path):
                         input_image=[], input_audio=[], prompt="p",
                         negative_prompt=None)  # fmt: skip
     code, python = cli.port(a, "py", tmp_path, 10, tmp_path / "repos")
-    assert code == 1 and python == "py"
+    assert code == 0 and python == "py" and a.ability_served
     # And an ability the answer does not hold at all is named as such, not ported blind.
     code, _ = cli.port(SimpleNamespace(**{**vars(a), "ability": "Nope"}), "py", tmp_path, 10,
                        tmp_path / "repos")  # fmt: skip
@@ -2490,6 +2509,200 @@ def test_audio_is_the_third_output_kind_and_a_wrong_rate_cannot_pass(tmp_path):
     assert rate_metrics["psnr"] < 0
 
 
+def test_audio_is_judged_by_its_spectrum_too_so_a_phase_shift_is_not_another_sound(tmp_path):
+    """A waveform PSNR measures the samples, and one sound with another phase scores like noise
+    against itself -- the SGLang A2V framework sat 15 dB from the model's own code. The log-mel
+    view drops the phase: a shifted tone passes it while the waveform fails, and another tone
+    fails both.
+    """
+    import numpy as np
+
+    from xe_forge.frontend import quality
+
+    t = np.linspace(0, 1, 48000, endpoint=False)
+
+    def stereo(x):
+        return np.repeat(x[:, None], 2, axis=1).ravel()
+
+    arms = {
+        "same": stereo(0.4 * np.sin(2 * np.pi * 440 * t)),
+        "phase": stereo(0.4 * np.sin(2 * np.pi * 440 * t + np.pi / 2)),
+        "other": stereo(0.4 * np.sin(2 * np.pi * 1760 * t)),
+    }
+    for name, data in arms.items():
+        _wav_file(tmp_path / name / "output.wav", data)
+
+    def verdicts(arm):
+        a, b = [tmp_path / "same"], [tmp_path / arm]
+        got = quality.quality(tmp_path, {"A": a, "B": b}, {"A": a, "B": b})
+        return {s["stage"]: s["verdict"] for s in got["stages"] if s["stage"].startswith("audio")}
+
+    assert verdicts("same") == {"audio": "identical", "audio_mel": "identical"}
+    assert verdicts("phase") == {"audio": "fail", "audio_mel": "pass"}
+    assert verdicts("other") == {"audio": "fail", "audio_mel": "fail"}
+
+
+def test_two_silent_arms_do_not_pass_as_identical(tmp_path):
+    """Every compare is A against B, so a port and a reference that are both silent were
+    byte-identical and passed. The sound is now judged on its own as well: silence, an empty
+    clip, a rate no player uses fail in the compare and in the patch check.
+    """
+    import numpy as np
+
+    from xe_forge.frontend import quality
+    from xe_forge.skills import patch
+
+    for name in ("a", "b"):
+        _wav_file(tmp_path / name / "output.wav", np.zeros(96000))
+    got = quality.quality(tmp_path, {"A": [tmp_path / "a"], "B": [tmp_path / "b"]})
+    audio = next(s for s in got["stages"] if s["stage"] == "audio")
+    assert audio["verdict"] == "fail" and "silent" in audio["why"]
+    assert got["verdict"] == "fail"
+
+    record: dict = {}
+    found = patch._sound_problems(tmp_path / "b", record)
+    assert found and "silent" in found[0] and record["sound"]["seconds"] == 1.0
+    _wav_file(tmp_path / "c" / "output.wav", 0.3 * np.ones(96000), rate=4000)
+    facts = quality.audio_sanity(tmp_path / "c" / "output.wav")
+    assert any("not an audio rate" in p for p in facts["problems"])
+    assert facts["clipped"] == 0.0 and facts["channels"] == 2
+    assert patch._sound_problems(tmp_path / "nothing", {}) == []
+
+
+def test_an_ability_port_is_native_and_a_route_to_the_fallback_cannot_judge_itself():
+    """The VACE port registered WanVACEPipeline in SGLang's diffusers fallback and was judged
+    by that same fallback: "identical", validated, and nothing of SGLang ran (12-09). The
+    writer is told to add the framework's own path; the judge, that an arm on the patch's own
+    code path is no arm.
+    """
+    from xe_forge.claude.generator import render
+    from xe_forge.frontend import cli
+
+    a = SimpleNamespace(workload="vision", batch=1, steps=4, height=64, width=64, frames=17,
+                        input_image=[], prompt="p", negative_prompt=None)  # fmt: skip
+    ctx = dict(model="m", framework="fw", python="py", cache="/c", inputs={}, precision="auto",
+               quantization="auto", kv_cache="auto", refused=[], answer="a.json",
+               framework_notes=[], workload="vision", runtime_keys=cli.WORKLOADS["vision"],
+               repos="/r", what="x", reason="y", ability=None, reference=None,
+               ability_fallback="diffusers.WanVACEPipeline", abilities=None,
+               missing="ability", **cli.workload(a))  # fmt: skip
+    write = " ".join(render("frontend-patch.md.j2", **ctx, phase="write").split())
+    assert "The patch is the framework's own path for this mode" in write
+    assert "says `diffusers.WanVACEPipeline` does" in write
+    assert "Registering the mode so that requests reach that fallback is not a port" in write
+    judge = " ".join(render("frontend-port-validate.md.j2", **ctx, handoff="{}", repo="fw",
+                            base="abc", outputs=["video"], baseline_mode=None).split())  # fmt: skip
+    assert "another code path than the patch's" in judge
+    assert "the patch is not native" in judge
+    # An op or model patch is not told this: there the fallback is the reference by design.
+    assert "own path for this mode" not in render(
+        "frontend-patch.md.j2", **{**ctx, "missing": "op"}
+    )
+
+
+def test_every_agent_that_loads_a_model_checks_host_and_card_memory_first():
+    """Out of card memory is an error the agent reads; out of host memory kills the job and the
+    agent with it. Animate's checkpoint is 82 GB (an fp32 transformer) on a 96 GB node, and the
+    only rule was the capture's "does it fit the device" -- while the port and judge agents
+    load the model hours earlier. So all three get one check, for any model, before the first
+    load: file sizes and headers against `free -g` and the card.
+    """
+    from xe_forge.claude.generator import render
+    from xe_forge.frontend import cli
+
+    a = SimpleNamespace(workload="vision", batch=1, steps=4, height=64, width=64, frames=1,
+                        input_image=[], prompt="p", negative_prompt=None)  # fmt: skip
+    ctx = dict(model="m", framework="fw", python="py", cache="/c", inputs={}, precision="auto",
+               quantization="auto", kv_cache="auto", refused=[], answer="a.json",
+               framework_notes=[], workload="vision", runtime_keys=cli.WORKLOADS["vision"],
+               repos="/r", what="x", reason="y", ability=None, reference=None,
+               ability_fallback=None, abilities=None, **cli.workload(a))  # fmt: skip
+    texts = {"capture": render("frontend-capture.md.j2", **ctx),
+             "judge": render("frontend-port-validate.md.j2", **ctx, missing="ability",
+                             handoff="{}", repo="fw", base="abc", outputs=["video"],
+                             baseline_mode=None)}  # fmt: skip
+    for missing in ("op", "model", "ability"):
+        texts[f"patch {missing}"] = render("frontend-patch.md.j2", **ctx, missing=missing)
+    texts["port write"] = render("frontend-patch.md.j2", **ctx, missing="ability", phase="write")
+    for name, text in texts.items():
+        flat = " ".join(text.split())
+        assert "MEMORY, BEFORE THE FIRST LOAD -- of any model" in flat, name
+        assert "`free -g`" in flat and "the card's memory" in flat, name
+        assert "out of host memory kills the whole job" in flat, name
+        assert "loads nothing" in flat, name
+    # The capture's own fit question names the host too, and is not only for large models.
+    assert "the device's memory, the host's memory," in " ".join(texts["capture"].split())
+    assert "running anything large" not in texts["capture"]
+
+
+def test_a_mask_is_its_own_input_kind_so_masked_editing_is_chosen_by_kinds(tmp_path):
+    """A mask is an image or a video file, so its suffix says nothing about its role. VACE was
+    handed a control video and a mask video, both read as "video", and two modes tied --
+    control-to-video and masked editing -- so the run refused and the mode was named by hand
+    (12-09). With a mask kind the inputs choose the mode, and every agent is told which file
+    is which.
+    """
+    from xe_forge.claude.generator import render
+    from xe_forge.frontend import cli
+    from xe_forge.frontend.abilities import select
+
+    a = SimpleNamespace(workload="vision", batch=1, steps=4, height=64, width=64, frames=17,
+                        input_image=[], input_audio=[], input_video=[], input_mask=[],
+                        input_any=["ref.png", "ctrl.mp4", "mask:m.mp4"], prompt="p",
+                        negative_prompt=None)  # fmt: skip
+    cli.sort_inputs(a)
+    assert a.input_video == ["ctrl.mp4"] and a.input_mask == ["m.mp4"]
+    assert cli.input_modalities(a) == ["image", "video", "mask"]
+    got = cli.workload(a)
+    assert got["input_masks"] == [str(Path("m.mp4").resolve())]
+    # A different mask is a different workload; the same one given another way is not.
+    assert not cli._same_workload(got, {**got, "input_masks": [str(tmp_path / "o.mp4")]})
+    assert cli._same_workload(got, {**got, "input_masks": 1})
+
+    answer = {"abilities": [
+        {"name": "V2V control", "kind": "mode", "state": "absent", "rank": 1,
+         "inputs": ["text", "video", "image"], "required_inputs": ["video"], "outputs": ["video"]},
+        {"name": "MV2V masked edit", "kind": "mode", "state": "absent", "rank": 2,
+         "inputs": ["text", "video", "image", "mask"], "required_inputs": ["video", "mask"],
+         "outputs": ["video"]},
+    ]}  # fmt: skip
+    row, why = select(answer, cli.input_modalities(a), ["video"])
+    assert row and row["name"] == "MV2V masked edit", why
+    # Without the mask the two still tie on kinds, as before -- the mask is what decides.
+    row, why = select(answer, ["image", "video"], ["video"])
+    assert row is None or row["name"] == "V2V control", why
+
+    ctx = dict(model="m", framework="fw", python="py", cache="/c", inputs={}, precision="auto",
+               quantization="auto", kv_cache="auto", refused=[], answer="a.json",
+               framework_notes=[], workload="vision", runtime_keys=cli.WORKLOADS["vision"],
+               repos="/r", what="x", reason="y", ability=None, reference=None,
+               ability_fallback=None, abilities=None, missing="ability", phase="write", **got)  # fmt: skip
+    for template in ("frontend-patch.md.j2", "frontend-port-validate.md.j2"):
+        text = render(
+            template,
+            **{
+                **ctx,
+                "handoff": "{}",
+                "repo": "fw",
+                "base": "abc",
+                "outputs": ["video"],
+                "baseline_mode": None,
+            },
+        )
+        assert f" - mask: {got['input_masks'][0]}" in text, template
+        assert f" - video: {got['input_videos'][0]}" in text, template
+        assert "reads **every one** of them" in text, template
+    capture = render("frontend-capture.md.j2", **ctx)
+    assert "mask(s): " + got["input_masks"][0] in capture and "input video(s)" in capture
+    # No inputs, no block.
+    bare = {**ctx, **dict.fromkeys(cli.INPUT_FIELDS)}
+    assert "by kind" not in render("frontend-patch.md.j2", **bare)
+    sweep = render("frontend-abilities.md.j2", mode="sweep", previous=None, model="M",
+                   framework="FW", python="PY", answer="A.json", target="T", repos="R",
+                   filter="fam", reference="REF", reference_repo=None)  # fmt: skip
+    assert "audio, mask" in sweep.split('"inputs"')[1][:200]
+
+
 def test_one_input_flag_sorts_by_kind_and_the_kind_stays_in_the_workload():
     """A flag per kind does not scale -- video and EXR are next -- but the kind must survive.
 
@@ -2544,13 +2757,23 @@ def test_the_ability_is_chosen_by_the_kinds_a_run_gives_and_expects():
          "inputs": ["text", "video"], "outputs": ["video", "audio"]},
     ]}  # fmt: skip
     row, why = select(answer, ["audio"], ["video"])
-    assert row["name"] == "A2Vid" and "only absent ability" in why
+    assert row["name"] == "A2Vid" and "only absent mode" in why
     # A prompt is not a distinguishing kind: every mode here takes one.
     assert select(answer, [], ["video"])[0] is None
     assert "already serves" in select(answer, [], ["video"])[1]
     assert select(answer, ["video"], ["video"])[0] is None
     assert "name the one you mean" in select(answer, ["video"], ["video"])[1]
     assert select(answer, ["audio"], ["image"])[0] is None
+    # Declared kinds are what the run delivers: audio alone is not served by a mode that also
+    # makes a video (SGLang T2A, 12-09: "T2V already serves nothing -> audio").
+    t2a = {"abilities": answer["abilities"] + [
+        {"name": "T2A", "state": "absent", "inputs": ["text"], "required_inputs": ["text"],
+         "outputs": ["audio"]}]}  # fmt: skip
+    assert "already serves" in select(t2a, [], ["audio"])[1], "derived: at least"
+    row, why = select(t2a, [], ["audio"], exact_outputs=True)
+    assert row["name"] == "T2A", why
+    assert select(t2a, ["audio"], ["video", "audio"], exact_outputs=True)[0]["name"] == "A2Vid"
+    assert select(t2a, ["audio"], ["video"], exact_outputs=True)[0] is None
     # The picture side is derived from the frame count; sound has to be declared.
     assert output_kinds(SimpleNamespace(workload="vision", frames=1)) == ["image"]
     assert output_kinds(SimpleNamespace(workload="vision", frames=97)) == ["video"]
@@ -2669,9 +2892,14 @@ def test_a_vision_run_with_a_target_sweeps_before_it_ports(tmp_path, monkeypatch
         out = Path(argv[argv.index("-o") + 1])
         out.mkdir(parents=True, exist_ok=True)
         (out / "abilities.json").write_text(json.dumps({"abilities": [
-            {"name": "Upscale a video", "state": "absent", "rank": 1, "kind": "scale",
+            {"name": "up.scale:Upscale", "state": "absent", "rank": 1, "kind": "scale",
              "inputs": ["video"], "outputs": ["video"], "found_in": "fallback"}]}))  # fmt: skip
         return 0
+
+    (tmp_path / "tree" / "up").mkdir(parents=True)
+    (tmp_path / "tree" / "up" / "scale.py").write_text(
+        "class Upscale:\n    def __call__(self, video):\n        pass\n"
+    )
 
     monkeypatch.setattr(cli, "main", fake_main)
     monkeypatch.setattr(cli, "CACHE", tmp_path / "cache")
@@ -2691,7 +2919,15 @@ def test_a_vision_run_with_a_target_sweeps_before_it_ports(tmp_path, monkeypatch
     from xe_forge.frontend.abilities import select
 
     row, why = select(json.loads(Path(a.abilities).read_text()), ["video"], ["video"])
-    assert row["name"] == "Upscale a video", why
+    assert row["name"] == "up.scale:Upscale", why
+    # A cached answer from before the naming rule is swept again, not used.
+    cached = Path(a.abilities)
+    cached.write_text(json.dumps({"abilities": [
+        {"name": "Upscale a video", "state": "absent", "kind": "scale"}]}))  # fmt: skip
+    c = SimpleNamespace(**{**vars(a), "abilities": None})
+    seen.clear()
+    assert cli.swept_abilities(c, tmp_path / "run", 10) == 0
+    assert seen and cached.with_suffix(".unnamed.json").is_file()
 
 
 def test_the_run_declares_every_argument_its_ability_path_reads():
@@ -2709,9 +2945,10 @@ def test_the_run_declares_every_argument_its_ability_path_reads():
     with contextlib.redirect_stdout(out), pytest.raises(SystemExit):
         main(["run", "--help"])
     helptext = out.getvalue()
-    for flag in ("--target", "--reference", "--reference-repo", "--ability", "--abilities",
+    for flag in ("--target", "--reference", "--reference-repo", "--mode", "--abilities",
                  "--input", "--output-kind"):  # fmt: skip
         assert flag in helptext, flag
+    assert "--ability " not in helptext and "--ability," not in helptext  # one name: --mode
 
 
 def test_port_builds_its_agent_context_and_hands_on_a_patched_stack(tmp_path, monkeypatch):
@@ -2743,7 +2980,7 @@ def test_port_builds_its_agent_context_and_hands_on_a_patched_stack(tmp_path, mo
 
     monkeypatch.setattr(cli, "_agent", fake_agent)
     monkeypatch.setattr(cli, "_tool", lambda *a, **k: 0)
-    a = SimpleNamespace(ability="Upscale", abilities=answer, model="M", framework="FW",
+    a = SimpleNamespace(ability="Upscale a video", abilities=answer, model="M", framework="FW",
                         workload="vision", batch=1, steps=4, height=64, width=64, frames=1,
                         input_image=[], input_audio=[], input_video=["clip.mp4"], prompt="p",
                         negative_prompt=None, inputs={}, precision="auto",
@@ -2885,6 +3122,11 @@ def test_a_port_is_written_by_one_session_and_judged_by_a_second_that_starts_sma
                         inputs={}, precision="auto", quantization="auto", kv_cache="auto",
                         framework_note=[])  # fmt: skip
     run = tmp_path / "run"
+    # No mode named: the run lists what fits and stops; it never chooses one itself.
+    code, python = cli.port(a, "py", run, 10, tmp_path / "repos")
+    assert code == 2 and not calls
+    assert "Audio to video [absent]" in (run / "modes.txt").read_text()
+    a.ability = "Audio to video"
     code, python = cli.port(a, "py", run, 10, tmp_path / "repos")
     assert code == 0 and python == "/patched/python"
     assert [c[:3] for c in calls] == [
@@ -2902,8 +3144,7 @@ def test_a_port_is_written_by_one_session_and_judged_by_a_second_that_starts_sma
     (work / "validated.json").unlink()
     (run / "stack.json").unlink()
     calls.clear()
-    code, _ = cli.port(SimpleNamespace(**{**vars(a), "ability": None}), "py", run, 10,
-                       tmp_path / "repos")  # fmt: skip
+    code, _ = cli.port(SimpleNamespace(**vars(a)), "py", run, 10, tmp_path / "repos")
     assert code == 0 and [c[0] for c in calls] == ["port-validate"]
     # And one fully done is not redone.
     calls.clear()
@@ -2918,7 +3159,952 @@ def test_a_port_is_written_by_one_session_and_judged_by_a_second_that_starts_sma
     assert "XE_FORGE_CONDITION=0" in write and "handoff" in write
     assert "xe-forge-skill patch check ." not in write and "3. **nothing**" not in write
     judge = render("frontend-port-validate.md.j2", **ctx, answer="validated.json",
-                   handoff="{}", repo="fw-a2v", base="abc")  # fmt: skip
+                   handoff="{}", repo="fw-a2v", base="abc",
+                   outputs=["video", "audio"], baseline_mode="LTX2TwoStagePipeline")  # fmt: skip
+    # The baseline: generate.sh offers the served mode, and the check is told which one.
+    assert "XE_FORGE_BASELINE=1" in judge and '--baseline-mode "LTX2TwoStagePipeline"' in judge
+    assert "never under the patch" in judge
+    # The validator runs the check exactly as port() will, so the later call cannot record
+    # less than it did; and it names its arm, so the record can.
+    assert "--missing ability --outputs video audio" in judge
+    assert "--reference-arm" in judge and '"reference_arm"' in judge
     for must in ("XE_FORGE_NATIVE=1", "3. **nothing**", "reference_unavailable",
                  "xe-forge-skill patch check .", "fix it in /r/fw-a2v"):  # fmt: skip
         assert must in judge, must
+
+
+def test_a_mode_matches_when_it_requires_what_was_given_and_accepts_the_rest():
+    """The first clean end-to-end run stopped at the mode choice, handed only a sound file.
+
+    Audio-to-video lists {text, audio, image}: it also accepts a first-frame image. Exact
+    equality matched nothing. Superset matching would match too much -- re-dubbing and
+    retaking accept audio as well, and require a video. So a row says what it requires, and
+    the match that requires most of what was given wins: a chunking option accepts a sound
+    because the mode it modifies does, and is not what a run asks for.
+    """
+    from xe_forge.frontend.abilities import select
+
+    answer = {"abilities": [
+        {"name": "A2Vid", "state": "absent", "kind": "mode", "inputs": ["text", "audio", "image"],
+         "required_inputs": ["audio"], "outputs": ["video", "audio"]},
+        {"name": "Retake", "state": "absent", "kind": "mode", "inputs": ["video", "audio", "text"],
+         "required_inputs": ["video"], "outputs": ["video", "audio"]},
+        {"name": "DubIt", "state": "absent", "kind": "mode", "inputs": ["text", "video", "audio"],
+         "required_inputs": ["video"], "outputs": ["video", "audio"]},
+        {"name": "chunked", "state": "absent", "kind": "scale", "inputs": ["text", "image", "audio"],
+         "required_inputs": [], "outputs": ["video", "audio"]},
+        {"name": "T2V", "state": "served", "kind": "mode", "inputs": ["text", "image"],
+         "required_inputs": [], "outputs": ["video", "audio"]},
+    ]}  # fmt: skip
+    for given in (["audio"], ["audio", "image"]):
+        row, why = select(answer, given, ["video", "audio"])
+        assert row and row["name"] == "A2Vid", why
+    # Two modes require a video and accept audio: refused, not settled by rank.
+    row, why = select(answer, ["video", "audio"], ["video", "audio"])
+    assert row is None and "name the one you mean" in why
+    # Nothing handed in is the plain mode, which is already served.
+    row, why = select(answer, [], ["video"])
+    assert row is None and "already serves" in why
+    # A row that does not say what it requires is read exactly, and the reason says why.
+    bare = {"abilities": [{**r, "required_inputs": None} for r in answer["abilities"]]}
+    bare["abilities"] = [{k: v for k, v in r.items() if v is not None} for r in bare["abilities"]]
+    row, why = select(bare, ["audio"], ["video", "audio"])
+    assert row is None and "required_inputs" in why
+
+
+def test_u5_the_mode_that_requires_an_input_wins_for_every_input_kind():
+    """U5: a mode that *needs* what was handed in beats one that only *accepts* it.
+
+    The rule was first proven with audio only, because audio is what broke the clean run.
+    The same rule must hold for an image and for a video, or a run handed a still or a clip
+    picks an option of the plain mode instead of the mode it asked for.
+    """
+    from xe_forge.frontend.abilities import select
+
+    def row(name, inputs, required, outputs, state="absent", kind="mode"):
+        return {"name": name, "state": state, "kind": kind, "inputs": ["text", *inputs],
+                "required_inputs": required, "outputs": outputs}  # fmt: skip
+
+    answer = {"abilities": [
+        # accepts an image and a video, requires neither: an option of the plain mode
+        row("chunked long output", ["image", "video", "audio"], [], ["video"], kind="scale"),
+        # requires an image: it is what a run handing in a still asks for
+        row("keyframe interpolation", ["image"], ["image"], ["video"], kind="conditioning"),
+        # requires a video: what a run handing in a clip asks for
+        row("upscale a clip", ["video"], ["video"], ["video"], kind="scale"),
+        # served plain mode: takes an optional image, requires nothing
+        row("text/image to video", ["image"], [], ["video"], state="served"),
+    ]}  # fmt: skip
+
+    # A still, and a served mode accepts one: nothing to port. Keyframes also require a
+    # still, but porting them would build what the run did not need; naming it overrides.
+    got, why = select(answer, ["image"], ["video"])
+    assert got is None and "already serves" in why, why
+    # The same still, where nothing served accepts an image: the mode that requires it.
+    unserved = {"abilities": [r for r in answer["abilities"] if r["state"] != "served"]}
+    got, why = select(unserved, ["image"], ["video"])
+    assert got and got["name"] == "keyframe interpolation", why
+    # A clip: the mode that requires one, not the option that only accepts it.
+    got, why = select(answer, ["video"], ["video"])
+    assert got and got["name"] == "upscale a clip", why
+    # Nothing handed in: the served plain mode, not the option that accepts everything.
+    got, why = select(answer, [], ["video"])
+    assert got is None and "already serves" in why, why
+    # A still and a clip: no mode takes both, and the option that accepts everything but
+    # requires nothing must not be picked -- it was, before this test.
+    got, why = select(answer, ["image", "video"], ["video"])
+    assert got is None and "no ability takes" in why, why
+
+
+def test_u6_a_port_nothing_could_judge_still_hands_the_capture_a_stack(tmp_path, monkeypatch):
+    """U6: an unjudged port is recorded as such, and the run goes on to capture.
+
+    The record half was tested; the flow half was not. A port whose reference cannot run on
+    the card is still worth having, so the reason must reach `patch check` as
+    --reference-unavailable, and port() must still write stack.json for the capture.
+    """
+    from xe_forge.frontend import cli
+
+    answer = tmp_path / "abilities.json"
+    answer.write_text(json.dumps({"abilities": [
+        {"name": "Big mode", "state": "absent", "kind": "mode", "inputs": ["audio"],
+         "required_inputs": ["audio"], "outputs": ["video"]}]}))  # fmt: skip
+
+    def fake_agent(step, template, context, cwd, ans, python, turns):
+        cwd.mkdir(parents=True, exist_ok=True)
+        if ans == "patched.json":
+            got = {"phase": "write", "handoff": {"note": "written"}}
+        else:
+            got = {"reference_unavailable": "needs 114 GiB; the card has 32"}
+        (cwd / ans).write_text(json.dumps(got))
+        (cwd / "patch.json").write_text(json.dumps({"python": "/patched/python"}))
+        return got
+
+    tool_calls = []
+    monkeypatch.setattr(cli, "_agent", fake_agent)
+    monkeypatch.setattr(cli, "_tool", lambda *a, **k: tool_calls.append(a) or 0)
+    a = SimpleNamespace(ability="Big mode", abilities=answer, model="M", framework="FW",
+                        workload="vision", batch=1, steps=4, height=64, width=64, frames=1,
+                        input_image=[], input_audio=["a.wav"], input_video=[], prompt="p",
+                        negative_prompt=None, inputs={}, precision="auto",
+                        quantization="auto", kv_cache="auto", framework_note=[])  # fmt: skip
+    code, python = cli.port(a, "py", tmp_path / "run", 10, tmp_path / "repos")
+    assert code == 0 and python == "/patched/python"
+    check = [list(c) for c in tool_calls if "check" in c]
+    assert check, "patch check must still run"
+    argv = check[0]
+    assert "--reference-unavailable" in argv
+    assert argv[argv.index("--reference-unavailable") + 1] == "needs 114 GiB; the card has 32"
+    stack = json.loads((tmp_path / "run" / "stack.json").read_text())
+    assert stack["python"] == "/patched/python", "the capture continues on the patched stack"
+
+
+def _fake_generate(work: Path, *, reuse: bool, cond_changes: bool = True, audio: bool = True):
+    """A generate.sh that writes the artifacts a vision check reads, with numpy, in seconds.
+
+    The patched run writes a latent and frames; XE_FORGE_CONDITION=0 writes the same with a
+    different latent (the input is read) unless ``cond_changes`` is false; XE_FORGE_NATIVE=1
+    writes the patched run's artifacts exactly (the reference agrees). With ``reuse`` it also
+    writes the withheld run into XE_FORGE_CONDITION_OUT from the same process, and counts its
+    own invocations so the test can see whether a second load happened.
+    """
+    script = work / "gen.py"
+    script.write_text(f"""
+import os, sys, wave
+import numpy as np
+from pathlib import Path
+calls = Path(sys.argv[1]) / "calls"
+calls.write_text(str(int(calls.read_text()) + 1) if calls.exists() else "1")
+
+def write(out, cond=True):
+    out = Path(out); (out / "frames").mkdir(parents=True, exist_ok=True)
+    lat = np.full((4, 8), 1.0 if cond or not {cond_changes} else 2.0, dtype=np.float32)
+    np.save(out / "latent_step1.npy", lat); np.save(out / "latent_final.npy", lat)
+    np.save(out / "frames" / "f0000.npy", np.zeros((8, 8, 3), np.float32) + lat.mean())
+    if {audio}:
+        with wave.open(str(out / "output.wav"), "wb") as f:
+            f.setnchannels(2); f.setsampwidth(2); f.setframerate(48000)
+            t = np.arange(12000) / 48000  # 0.25 s of a quiet tone: silence fails on its own
+            f.writeframes(np.repeat(3000 * np.sin(2 * np.pi * 440 * t), 2).astype("<i2").tobytes())
+
+out = os.environ["OUT"]
+cond = os.environ.get("XE_FORGE_CONDITION", "1") != "0"
+write(out, cond)
+if {reuse} and os.environ.get("XE_FORGE_CONDITION_OUT"):
+    write(os.environ["XE_FORGE_CONDITION_OUT"], cond=False)
+""")
+    (work / "generate.sh").write_text(f'exec "$FRAMEWORK_PYTHON" {script} {work}\n')
+
+
+def _ability_args(work, **kw):
+    base = {
+        "dir": str(work),
+        "missing": "ability",
+        "outputs": ["video", "audio"],
+        "reference_arm": None,
+        "reference_unavailable": None,
+        "no_reference": False,
+    }
+    return SimpleNamespace(**{**base, **kw})
+
+
+def test_the_withheld_run_reuses_the_loaded_model_when_generate_sh_offers_it(tmp_path):
+    """Loading the model is most of a short check run: the second A2V load was 127 s and 220 s.
+
+    A generate.sh that honours XE_FORGE_CONDITION_OUT writes both runs from one process, and
+    the check must then not start a second one. One that does not still gets the old,
+    separate XE_FORGE_CONDITION=0 run.
+    """
+    import sys as _sys
+
+    from xe_forge.skills import patch
+
+    for reuse, calls_expected, how in ((True, 1, "same process"), (False, 2, "a separate run")):
+        work = tmp_path / f"reuse-{reuse}"
+        work.mkdir()
+        _fake_generate(work, reuse=reuse)
+        out, cond = work / "out", work / "cond"
+        out.mkdir()
+        cond.mkdir()
+        env = {**patch._env(), "FRAMEWORK_PYTHON": _sys.executable, "OUT": str(out),
+               "XE_FORGE_CONDITION_OUT": str(cond)}  # fmt: skip
+        subprocess.run(["bash", str(work / "generate.sh")], cwd=work, env=env, check=True)
+        record: dict = {}
+        found = patch._ability(_ability_args(work), work, _sys.executable, out, cond, record)
+        assert found == [], found
+        assert int((work / "calls").read_text()) == calls_expected
+        assert record["conditioning"]["withheld"].startswith(how)
+
+
+def test_both_checks_are_recorded_and_an_asked_for_output_must_exist(tmp_path):
+    """The strong check was run and then erased by a second, weak-only check.
+
+    Now one check records both, each under its own name; and a port asked for sound that
+    writes only frames fails, instead of passing every comparison that skipped the stage.
+    """
+    import sys as _sys
+
+    from xe_forge.skills import patch
+
+    def run(work, **kw):
+        out, cond = work / "out", work / "cond"
+        out.mkdir()
+        cond.mkdir()
+        env = {**patch._env(), "FRAMEWORK_PYTHON": _sys.executable, "OUT": str(out),
+               "XE_FORGE_CONDITION_OUT": str(cond)}  # fmt: skip
+        subprocess.run(["bash", str(work / "generate.sh")], cwd=work, env=env, check=True)
+        record: dict = {}
+        found = patch._ability(_ability_args(work, **kw), work, _sys.executable, out, cond,
+                               record)  # fmt: skip
+        return found, record
+
+    work = tmp_path / "both"
+    work.mkdir()
+    _fake_generate(work, reuse=True)
+    found, record = run(work, reference_arm="the official A2Vid at abc123")
+    assert found == [], found
+    assert record["official"]["arm"] == "the official A2Vid at abc123"
+    assert record["official"]["verdict"] in ("pass", "identical")
+    assert record["conditioning"]["verdict"] not in ("pass", "identical"), "the input is read"
+    assert record["validated"] is True
+    assert "official A2Vid" in record["reference"] and "withheld" in record["reference"]
+
+    # No arm: the weak check alone, and the record does not claim a strong one.
+    work = tmp_path / "weak"
+    work.mkdir()
+    _fake_generate(work, reuse=True)
+    found, record = run(work)
+    assert found == [] and "official" not in record
+
+    # Asked for audio, wrote none: a failure, named.
+    work = tmp_path / "silent"
+    work.mkdir()
+    _fake_generate(work, reuse=True, audio=False)
+    found, record = run(work)
+    assert record["outputs"]["missing"] == ["audio"]
+    assert any("wrote no audio" in p for p in found), found
+
+    # The input changes nothing: the weak check fails, whatever else holds.
+    work = tmp_path / "ignored"
+    work.mkdir()
+    _fake_generate(work, reuse=True, cond_changes=False)
+    found, record = run(work)
+    assert any("changed nothing" in p for p in found), found
+
+
+def _fake_baseline_generate(
+    work: Path, *, port_gap: float, framework_gap: float, honours_baseline: bool = True
+) -> None:
+    """A generate.sh whose distance from the reference is set by the test.
+
+    No flag: the port, ``port_gap`` from the reference. XE_FORGE_NATIVE=1: the reference.
+    XE_FORGE_BASELINE=1: the framework before the port running the served mode,
+    ``framework_gap`` from the reference; with NATIVE too, the reference of that mode.
+    XE_FORGE_CONDITION=0: far from everything (the input is read). It logs which Python
+    each run was started with, so the test can see the baseline used the pre-port stack.
+    """
+    script = work / "gen.py"
+    script.write_text(f"""
+import os
+import numpy as np
+from pathlib import Path
+out = Path(os.environ["OUT"]); (out / "frames").mkdir(parents=True, exist_ok=True)
+native = os.environ.get("XE_FORGE_NATIVE") == "1"
+base = os.environ.get("XE_FORGE_BASELINE") == "1"
+cond = os.environ.get("XE_FORGE_CONDITION", "1") != "0"
+if base and not {honours_baseline}:
+    raise SystemExit("XE_FORGE_BASELINE is not implemented")
+with open(Path("{work}") / "pythons.log", "a") as f:
+    f.write(("baseline " if base else "") + ("native " if native else "") + os.environ["FRAMEWORK_PYTHON"] + "\\n")
+gap = 0.0 if native else ({framework_gap} if base else {port_gap})
+value = 1.0 + gap if cond else 5.0
+lat = np.full((4, 8), value, dtype=np.float32)
+for n in ("latent_step1.npy", "latent_final.npy"):
+    np.save(out / n, lat)
+np.save(out / "frames" / "f0000.npy", np.full((8, 8, 3), value / 10, np.float32))
+""")
+    (work / "generate.sh").write_text(f'exec "$FRAMEWORK_PYTHON" {script}\n')
+
+
+def test_the_port_is_judged_against_how_far_the_framework_already_was(tmp_path):
+    """The strong check alone cannot tell a port defect from a gap the framework already had.
+
+    LTX-2.5's stage 2 sits 0.099 off the official step with or without the audio-to-video
+    port; the agent's own control ran the *patched* pipeline with the sound off, which
+    measures the patch against itself. So the check runs the served mode under the framework
+    as it was before the port, and the reference on that mode, and holds the port to that.
+    """
+    import sys as _sys
+
+    from xe_forge.skills import patch
+
+    pre = tmp_path / "pre_python"
+    pre.write_text(f'#!/bin/bash\nexec {_sys.executable} "$@"\n')
+    pre.chmod(0o755)
+
+    def run(name, **kw):
+        work = tmp_path / name
+        work.mkdir()
+        honours = kw.pop("honours_baseline", True)
+        mode = kw.pop("mode", "plain text-to-video")
+        _fake_baseline_generate(work, honours_baseline=honours, **kw)
+        out, cond = work / "out", work / "cond"
+        out.mkdir()
+        cond.mkdir()
+        env = {**patch._env(), "FRAMEWORK_PYTHON": _sys.executable, "OUT": str(out)}
+        subprocess.run(["bash", str(work / "generate.sh")], cwd=work, env=env, check=True)
+        args = _ability_args(work, outputs=["video"], reference_arm="the official code",
+                             baseline_mode=mode, framework_python=str(pre))  # fmt: skip
+        record: dict = {}
+        found = patch._ability(args, work, _sys.executable, out, cond, record)
+        return found, record, (work / "pythons.log").read_text()
+
+    # The framework was already as far off as the port: the strong check's failure is excused.
+    found, record, log = run("same-gap", port_gap=0.5, framework_gap=0.5)
+    assert found == [], found
+    assert record["baseline"]["verdict"] == "no worse than the framework"
+    assert record["baseline"]["excused"], "what the strong check flagged is kept on record"
+    assert f"baseline {pre}" in log, "the framework's baseline runs on the stack before the port"
+
+    # The framework was close and the port is not: the port added the gap. A failure.
+    found, record, _ = run("port-worse", port_gap=0.5, framework_gap=0.0)
+    assert found and any("worse by more than the margin" in p for p in found), found
+    assert record["baseline"]["verdict"] == "worse"
+
+    # Both close: a plain pass, nothing to excuse.
+    found, record, _ = run("both-close", port_gap=0.0, framework_gap=0.0)
+    assert found == [] and not record["baseline"].get("excused")
+
+    # The framework all but exact, the port further off but well inside the stage's pass
+    # limit (Dub-It: 9.5e-7 against 4.8e-7, limit 1e-3): the pass limit is the floor, so no
+    # failure -- "no worse than the framework" is not a demand for the framework's last digit.
+    found, record, _ = run("both-inside-limit", port_gap=0.005, framework_gap=0.0001)
+    assert found == [], found
+    step1 = record["baseline"]["stages"]["step1"]
+    assert step1["port"] > step1["framework"] * 1.1 and step1["allowed"] == 1e-3
+    assert step1["worse"] is False
+
+    # No served mode named: no baseline, said so, and the strong check stands on its own.
+    found, record, _ = run("no-mode", port_gap=0.5, framework_gap=0.5, mode=None)
+    assert record["baseline"]["ran"] is False and found, "nothing excuses the strong failure"
+
+    # generate.sh does not offer the baseline: recorded, and nothing is excused.
+    found, record, _ = run("no-baseline", port_gap=0.5, framework_gap=0.5, honours_baseline=False)
+    assert record["baseline"]["ran"] is False and "failed" in record["baseline"]["why"]
+    assert found, "a missing baseline must not excuse a strong-check failure"
+
+
+def test_the_step_count_comes_from_the_mode_not_the_launcher():
+    """A standalone decoder is a 1-step diffusion model of its own. Run at a launcher's 30
+    (written for the transformer of another mode) its profile was 105 GB and could not be
+    loaded, and nothing in the run said the count was wrong.
+    """
+    from xe_forge.frontend import cli
+
+    row = {"default_steps": 1, "steps_of": "diffusion decoder",
+           "steps_source": "diffusion_decoder/config.json:3"}  # fmt: skip
+    # Not given: the mode's own count, and where it was read.
+    a = SimpleNamespace(steps=None)
+    note = cli.resolve_steps(a, row)
+    assert a.steps == 1 and a.steps_of == "diffusion decoder"
+    assert "own default" in note and "config.json:3" in note
+    # Given and different: used, but said out loud.
+    a = SimpleNamespace(steps=30)
+    note = cli.resolve_steps(a, row)
+    assert a.steps == 30 and "WARNING" in note and "is 1" in note
+    # Given and the same: nothing to say.
+    assert cli.resolve_steps(SimpleNamespace(steps=1), row) is None
+    # Nothing says: Xe-Forge's own number, and the report says that is what it is.
+    a = SimpleNamespace(steps=None)
+    assert "Xe-Forge's default" in cli.resolve_steps(a, {"default_steps": None})
+    assert a.steps == cli.DEFAULT_STEPS
+    # A sweep's value is prose an agent wrote: a non-number or zero is no default.
+    for bad in ("1", 0, -3, True, 1.5):
+        a = SimpleNamespace(steps=None)
+        cli.resolve_steps(a, {"default_steps": bad})
+        assert a.steps == cli.DEFAULT_STEPS, bad
+    # --steps no longer has a fixed default, or "not given" could not be told apart.
+    p = __import__("argparse").ArgumentParser()
+    cli._add_workload_args(p)
+    assert p.parse_args([]).steps is None
+
+
+def test_the_port_runs_the_mode_at_its_own_step_count_and_keeps_it(tmp_path, monkeypatch):
+    """The port's context and its later capture use the row's count; a re-run of the same
+    directory, past the port, keeps it instead of falling back to the fixed default."""
+    from xe_forge.frontend import cli
+
+    answer = tmp_path / "abilities.json"
+    answer.write_text(json.dumps({"abilities": [
+        {"name": "Standalone decode", "state": "absent", "default_steps": 1,
+         "steps_of": "decoder", "steps_source": "config.json:3"}]}))  # fmt: skip
+    seen = []
+
+    def fake_agent(step, template, context, *rest):
+        seen.append((step, context.get("steps"), context.get("steps_of")))
+        return None  # stop after the first session: only the context is under test
+
+    monkeypatch.setattr(cli, "_agent", fake_agent)
+    a = SimpleNamespace(ability="Standalone decode", abilities=answer, model="m",
+                        framework="fw", batch=1, workload="vision", steps=None, height=64,
+                        width=64, frames=1, input_image=[], input_audio=[], prompt="p",
+                        negative_prompt=None)  # fmt: skip
+    code, _ = cli.port(a, "py", tmp_path, 10, tmp_path / "repos")
+    assert code == 1  # the fake session wrote nothing
+    assert seen == [("port", 1, "decoder")]
+    kept = json.loads((tmp_path / "port" / "steps.json").read_text())
+    assert kept == {"default_steps": 1, "steps_of": "decoder", "steps_source": "config.json:3"}
+    # A directory already ported: no session, the same count.
+    (tmp_path / "port" / "patch.json").write_text(json.dumps({"python": "patched-py"}))
+    (tmp_path / "port" / "check.json").write_text(json.dumps({"pass": True}))
+    (tmp_path / "stack.json").write_text(
+        json.dumps({"python": "patched-py", "patches": [str(tmp_path / "port")]})
+    )
+    b = SimpleNamespace(**{**vars(a), "steps": None, "steps_of": None})
+    code, python = cli.port(b, "py", tmp_path, 10, tmp_path / "repos")
+    assert (code, python, b.steps, b.steps_of) == (0, "patched-py", 1, "decoder")
+
+
+def test_the_sweep_asks_for_each_modes_step_count_and_the_capture_names_what_repeats():
+    from xe_forge.claude.generator import render
+    from xe_forge.frontend.abilities import digest
+
+    sweep = render("frontend-abilities.md.j2", framework="FW", model="M", python="py",
+                   reference="/ref", reference_repo=None, target="/t", filter=None,
+                   mode="sweep", previous=None, answer="a.json", repos="/r")  # fmt: skip
+    for field in ('"default_steps"', '"steps_of"', '"steps_source"'):
+        assert field in sweep, field
+    assert "the mode's, not the family's" in sweep
+    # The verify pass checks the count against its line, like any other claim.
+    got = digest({"abilities": [{"name": "x", "default_steps": 1, "steps_source": "c:3"}]})
+    assert got["rows"][0]["default_steps"] == 1 and got["rows"][0]["steps_source"] == "c:3"
+
+
+def test_a_kernel_the_patch_writes_goes_behind_a_named_op():
+    """A port's own Triton kernel, launched straight from Python, was 69% of the device time
+    and was never optimized: the profiler records argument shapes only for ops, so analyze
+    had no shapes to write a spec from ("launched outside any op"). Every kind of patch --
+    a missing model, a missing op, an ability -- may write a kernel, so all three say it."""
+    from xe_forge.claude.generator import render
+    from xe_forge.frontend import cli
+
+    ctx = {"model": "M", "framework": "FW", "python": "py", "cache": "/c", "inputs": {},
+           "precision": "auto", "quantization": "auto", "kv_cache": "auto", "refused": [],
+           "answer": "a.json", "framework_notes": [], "workload": "vision", "repos": "/r",
+           "what": "x", "reason": "y", "batch": 1, "steps": 4, "height": 64, "width": 64,
+           "frames": 1, "input_image": [], "prompt": "p", "negative_prompt": None,
+           "reference": None, "ability_fallback": None, "abilities": None,
+           "runtime_keys": cli.WORKLOADS["vision"]}  # fmt: skip
+    for missing in ("model", "op", "ability"):
+        text = " ".join(render("frontend-patch.md.j2", **ctx, missing=missing).split())
+        assert "goes behind a named op" in text, missing
+        assert "torch.library.custom_op" in text and "register_fake" in text, missing
+        assert "framework's own op registry" in text, missing
+        assert "records argument shapes only for ops" in text, missing
+
+
+def test_the_baseline_record_is_json_whatever_the_compare_returns():
+    """quality.py returns numpy scalars; a comparison of two is a numpy bool, which json cannot
+    write. check.json then failed after the whole port was paid for (SGLang A2V, 12-09)."""
+    import numpy as np
+
+    from xe_forge.skills import patch
+
+    judged = {"stages": [
+        {"stage": "step1", "metric": "rel", "verdict": "warn",
+         "b": [{"ab": {"rel": np.float32(6.3e-7)}}, {"ab": {"rel": np.float64(6.6e-7)}}]},
+        {"stage": "frames", "metric": "psnr", "verdict": "pass",
+         "b": [{"ab": {"psnr": np.float32(43.0)}}]},
+        {"stage": "same", "metric": "rel", "verdict": "identical", "b": []}]}  # fmt: skip
+    got = patch._stage_values(judged)
+    assert all(type(v) is float for _, v in got.values()), got
+    assert got["step1"] == ("rel", float(np.float64(6.6e-7)))
+    json.dumps(got)
+
+
+def test_a_port_whose_check_never_passed_is_checked_again_not_ported_again(tmp_path, monkeypatch):
+    """A port written and judged whose check died writing its record (SGLang A2V, 12-09) was
+    passed straight to capture on a re-run: patch.json existed, and that was all port() asked.
+    Now the re-run runs the check only -- no session is paid for twice -- and goes on only
+    when it passes."""
+    from xe_forge.frontend import cli
+
+    answer = tmp_path / "abilities.json"
+    answer.write_text(json.dumps({"abilities": [
+        {"name": "A2V", "state": "absent", "extends": "T2V",
+         "required_inputs": ["audio"], "inputs": ["audio"], "outputs": ["video"]}]}))  # fmt: skip
+    work = tmp_path / "port"
+    work.mkdir()
+    (work / "patch.json").write_text(json.dumps({"python": "patched-py"}))
+    (work / "patched.json").write_text(json.dumps({"phase": "write"}))
+    (work / "validated.json").write_text(json.dumps({"reference_arm": "official"}))
+    sessions, checks = [], []
+    monkeypatch.setattr(cli, "_agent", lambda step, *r: sessions.append(step))
+    verdicts = iter([1, 0])
+    monkeypatch.setattr(cli, "_tool", lambda py, *argv, **k: checks.append(argv) or next(verdicts))
+    a = SimpleNamespace(ability="A2V", abilities=answer, model="m", framework="fw", batch=1,
+                        workload="vision", steps=4, height=64, width=64, frames=1,
+                        input_image=[], input_audio=["x.wav"], input_video=[], prompt="p",
+                        negative_prompt=None, output_kind=["video"])  # fmt: skip
+    # The check fails again: no session ran, nothing was stacked.
+    code, _ = cli.port(a, "py", tmp_path, 10, tmp_path / "repos")
+    assert code == 1 and sessions == [] and not (tmp_path / "stack.json").exists()
+    assert checks[0][:2] == ("patch", "check") and "--reference-arm" in checks[0]
+    assert checks[0][checks[0].index("--baseline-mode") + 1] == "T2V"
+    # It passes: stacked, and the run goes on under the patched interpreter.
+    code, python = cli.port(a, "py", tmp_path, 10, tmp_path / "repos")
+    assert (code, python, sessions) == (0, "patched-py", [])
+    assert json.loads((tmp_path / "stack.json").read_text())["patches"] == [str(work)]
+    # A third run, its check now on record as passed: nothing runs at all.
+    (work / "check.json").write_text(json.dumps({"pass": True}))
+    assert cli.port(a, "py", tmp_path, 10, tmp_path / "repos") == (0, "patched-py")
+    assert len(checks) == 2
+
+
+def test_every_input_kind_is_also_an_output_kind_with_its_own_artifact_and_compare(tmp_path):
+    """One list of kinds for both sides: a mode's output is another's input -- a segmentation
+    mode returns the mask an inpainting mode takes, a captioner the text a generator takes. So
+    text and mask are outputs too, each with an artifact the check requires and a stage that
+    compares it.
+    """
+    import numpy as np
+
+    from xe_forge.frontend import cli, quality
+    from xe_forge.frontend.abilities import KINDS, checked_outputs, kind_of, select
+    from xe_forge.skills.patch import OUTPUT_ARTIFACTS, _missing_outputs
+
+    assert KINDS == ("text", "image", "video", "audio", "mask")
+    assert set(OUTPUT_ARTIFACTS) == set(KINDS)
+    p = __import__("argparse").ArgumentParser()
+    cli._add_workload_args(p)
+    for k in KINDS:
+        assert p.parse_args(["--output-kind", k]).output_kind == [k]
+
+    # The check requires every declared kind; a derived "text" (not a vision run) it does not.
+    assert checked_outputs(SimpleNamespace(output_kind=["video", "mask"])) == ["video", "mask"]
+    assert checked_outputs(SimpleNamespace(output_kind=[], workload="llm")) == []
+    (tmp_path / "output.txt").write_text("a fox")
+    assert _missing_outputs(tmp_path, ["text", "mask"]) == ["mask"]
+    (tmp_path / "mask").mkdir()
+    np.save(tmp_path / "mask" / "m0000.npy", np.zeros((4, 4), np.float32))
+    assert _missing_outputs(tmp_path, ["text", "mask"]) == []
+
+    # A mode that returns a mask, or text, is chosen by that output.
+    answer = {"abilities": [
+        {"name": "edit", "kind": "mode", "state": "absent", "inputs": ["video", "text"],
+         "required_inputs": ["video"], "outputs": ["video"]},
+        {"name": "segment", "kind": "mode", "state": "absent", "inputs": ["video", "text"],
+         "required_inputs": ["video"], "outputs": ["Mask"]},
+        {"name": "caption", "kind": "mode", "state": "absent", "inputs": ["video (any clip)"],
+         "required_inputs": ["video"], "outputs": ["text"]},
+    ]}  # fmt: skip
+    for out, name in ((["mask"], "segment"), (["text"], "caption"), (["video"], "edit")):
+        row, why = select(answer, ["video"], out, exact_outputs=True)
+        assert row and row["name"] == name, why
+    # A note in brackets is a role, not a kind; a word that is no kind is named, not dropped
+    # in silence.
+    assert kind_of("video (pose render)") == "video" and kind_of("hologram") is None
+    row, why = select({"abilities": [{"name": "h", "kind": "mode", "state": "absent",
+                                      "inputs": ["hologram"], "outputs": ["video"]}]},
+                      ["image"], ["video"])  # fmt: skip
+    assert row is None and "hologram" in why
+
+    # Each is compared: text by the share of characters that differ, a mask as a picture.
+    arms = {}
+    for arm, words, m in (("A", "a red fox runs", 1.0), ("B", "a red fox walks", 0.0)):
+        d = tmp_path / arm
+        d.mkdir()
+        (d / "output.txt").write_text(words)
+        (d / "mask").mkdir()
+        np.save(d / "mask" / "m0000.npy", np.full((8, 8), m, np.float32))
+        arms[arm] = [d]
+    stages = {s["stage"]: s for s in quality.quality(tmp_path / "prove", arms)["stages"]}
+    text = stages["text"]
+    assert 0 < text["ab_worst"] < 0.5 and text["verdict"] == "warn", text
+    assert stages["mask"]["verdict"] == "fail", stages["mask"]
+
+
+def test_a_run_writes_what_was_missing_and_what_was_ported_at_every_exit(tmp_path, monkeypatch):
+    """OUTCOME.md says, for every run, which kind of thing the framework lacked -- a mode of a
+    model it implements, the model itself, or an op -- and whether each was ported. It is
+    written at every exit, also when the run stops to have a mode named."""
+    from xe_forge.frontend import cli, outcome
+
+    run = tmp_path / "run"
+    (run / "port").mkdir(parents=True)
+    (run / "mode.json").write_text(json.dumps({"mode": "A2V", "row": {"state": "absent"}}))
+    (run / "port" / "missing.json").write_text(json.dumps(
+        {"kind": "mode", "what": "A2V", "reason": "the reference serves it"}))  # fmt: skip
+    (run / "port" / "patch.json").write_text("{}")
+    (run / "port" / "check.json").write_text(json.dumps(
+        {"pass": True, "validated": True, "url": "https://x/fw.git", "base": "abc", "files": ["a"],
+         "conditioning": {"verdict": "fail"}, "quality": {"verdict": "warn"},
+         "reference": "the official pipeline"}))  # fmt: skip
+    (run / "patch-1").mkdir()
+    (run / "patch-1" / "missing.json").write_text(json.dumps({"kind": "op", "what": "fp8 mm"}))
+    rec = outcome.collect(run, SimpleNamespace(model="M", framework="FW", ability="A2V"), 1)
+    assert [m["kind"] for m in rec["missing"]] == ["mode", "op"]
+    assert rec["ported"][0]["status"] == "PORTED and checked"
+    assert rec["ported"][0]["input_is_read"] is True
+    assert rec["ported"][1]["status"].startswith("NOT PORTED")
+    text = outcome.write(run, SimpleNamespace(model="M", framework="FW", ability="A2V"), 1)
+    md = text.read_text()
+    assert "missing mode -- the framework implements the model, but not this mode: **A2V**" in md
+    assert "missing op" in md and "stopped (exit 1)" in md
+
+    # The CLI writes it on its own, here at the stop for a mode name.
+    answer = tmp_path / "abilities.json"
+    answer.write_text(json.dumps({"abilities": [
+        {"name": "Re-dub", "state": "absent", "inputs": ["video", "audio"],
+         "required_inputs": ["video"], "outputs": ["video", "audio"]},
+        {"name": "Extend", "state": "absent", "inputs": ["video"], "required_inputs": ["video"],
+         "outputs": ["video", "audio"]}]}))  # fmt: skip
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"0")
+    out = tmp_path / "run2"
+    monkeypatch.setattr(cli, "swept_abilities", lambda a, d, t: 0)
+    code = cli.main(["run", "-o", str(out), "--framework", "fw", "--model", "m",
+                     "--framework-python", sys.executable, "--workload", "vision",
+                     "--abilities", str(answer), "--input-video", str(clip),
+                     "--output-kind", "video", "--output-kind", "audio"])  # fmt: skip
+    assert code == 2
+    listed = (out / "modes.txt").read_text()
+    assert "Re-dub [absent]" in listed and "Extend [absent]" in listed and "--mode" in listed
+    assert "modes.txt" in (out / "OUTCOME.md").read_text()
+
+
+def test_a_mode_is_named_by_its_entry_point_so_a_run_can_name_it_before_any_sweep(tmp_path):
+    """Two sweeps of one tree named the Wan S2V mode "s2v-14B speech-to-video (...)" and
+    "s2v-14B: WanS2V.generate (...)", so a test that named it failed on the next sweep
+    (12-11). A name that is the entry point in code is the same in every sweep; what the mode
+    is for goes in "description". The check holds the sweep to it."""
+    from xe_forge.claude.generator import render
+    from xe_forge.frontend.abilities import name_problems, parse_name
+
+    tree = tmp_path / "ref" / "packages" / "p" / "src" / "pkg"
+    tree.mkdir(parents=True)
+    (tree / "__init__.py").write_text("from pkg.speech import Speaker\n")
+    (tree / "speech.py").write_text(
+        "class Speaker:\n    def generate(self, image, audio, replace=False):\n        pass\n"
+        "\n\nclass DubPipeline:\n    def __call__(self, video):\n        pass\n")  # fmt: skip
+    roots = [str(tmp_path / "ref")]
+    good = {"abilities": [
+        {"name": "pkg.speech:Speaker.generate[replace=False]", "kind": "mode"},
+        {"name": "pkg.speech:Speaker.generate[replace=True]", "kind": "mode",
+         "extends": "pkg.speech:Speaker.generate[replace=False]"},
+        {"name": "pkg.speech:DubPipeline", "kind": "mode", "description": "re-dub a video"},
+        {"name": "offload knob", "kind": "control"},  # not nameable by a run: free
+    ]}  # fmt: skip
+    assert name_problems(good, roots) == []
+    assert parse_name("pkg.speech:Speaker.generate[replace=True]") == (
+        "pkg.speech",
+        "Speaker.generate",
+        {"replace": "True"},
+    )
+    for bad, says in (
+        ("speech-to-video (Speaker.generate)", "not <module>:<Symbol>"),
+        ("pkg:Speaker.generate", "not defined in"),  # a re-export, not the defining file
+        ("pkg.speech:Speaker", "no __call__"),  # the method runs it, not the class
+        ("pkg.nowhere:Speaker.generate", "no file for module"),
+        ("pkg.speech:Speaker.generate[mode=x]", "selecting argument mode"),
+    ):
+        got = name_problems({"abilities": [{"name": bad, "kind": "mode"}]}, roots)
+        assert got and says in got[0], (bad, got)
+    twice = {"abilities": [{"name": "pkg.speech:DubPipeline", "kind": "mode"}] * 2}
+    assert "two rows have this name" in name_problems(twice, roots)[0]
+    dangling = {"abilities": [{"name": "pkg.speech:DubPipeline", "kind": "mode", "extends": "x"}]}
+    assert "which is no row's name" in name_problems(dangling, roots)[0]
+
+    text = render("frontend-abilities.md.j2", model="M", framework="F", python="PY",
+                  answer="A.json", target="T", reference="R", reference_repo=None,
+                  repos="R", filter="", mode="both", previous=None)  # fmt: skip
+    assert "<module>:<Symbol>[<arg>=<value>,...]" in text and '"description"' in text
+    assert "abilities check A.json --root R --root T --python PY" in text
+
+
+def test_a_port_is_timed_against_the_arm_that_judged_it_not_by_its_one_step_check(tmp_path):
+    """The check's wall times are 1-step runs that are mostly the load (Animate: 120 s for
+    diffusers, 427 s for the port, two generations in it), so they say nothing about speed.
+    After both checks pass, each arm runs at the mode's own step count with the load outside
+    the timed requests, and the port is compared with the reference and the served mode."""
+    from xe_forge.frontend import outcome
+    from xe_forge.skills import patch
+
+    work = tmp_path / "port"
+    work.mkdir()
+    (work / "generate.sh").write_text(
+        '#!/bin/bash\n[ "$XE_FORGE_TIMED" = 1 ] || exit 3\n'
+        's=10; [ "$XE_FORGE_NATIVE" = 1 ] && s=25; [ "$XE_FORGE_BASELINE" = 1 ] && s=8\n'
+        'echo "{\\"load_s\\": 60, \\"requests_s\\": [$s, $s], \\"steps\\": '
+        '$XE_FORGE_TIMED_STEPS, \\"settings\\": \\"arm $s\\"}" > "$OUT/timing.json"\n')  # fmt: skip
+    args = SimpleNamespace(timed_steps=20, timed_repeat=2, reference_arm="official",
+                           baseline_mode="t2v", framework_python=sys.executable)  # fmt: skip
+    record = {}
+    patch._timing(args, work, sys.executable, record)
+    t = record["timing"]
+    assert t["arms"]["port"]["median_s"] == 10 and t["arms"]["port"]["steps"] == 20
+    assert t["port_vs_reference"] == 2.5 and t["port_vs_served_mode"] == 0.8
+    # Not asked: no timing. An arm that cannot run is recorded with why, not dropped.
+    rec2 = {}
+    patch._timing(SimpleNamespace(timed_steps=None), work, sys.executable, rec2)
+    assert "timing" not in rec2
+    (work / "generate.sh").write_text("#!/bin/bash\nexit 0\n")
+    patch._timing(SimpleNamespace(timed_steps=5, timed_repeat=1, reference_arm=None,
+                                  baseline_mode=None), work, sys.executable, rec2)  # fmt: skip
+    assert rec2["timing"]["arms"]["port"] == {"ok": False, "wall_s": rec2["timing"]["arms"]["port"]["wall_s"],
+                                              "why": "generate.sh wrote no timing.json"}  # fmt: skip
+
+    lines = outcome._speed_lines({"kind": "mode", "timing": t})
+    text = "\n".join(lines)
+    assert "port vs reference: 2.50x" in text and "model load not counted" in text
+    assert "not measured" in outcome._speed_lines({"kind": "mode"})[0]
+    assert outcome._speed_lines({"kind": "op", "timing": t}) == []
+
+
+def test_port_time_times_a_port_checked_before_timing_existed(tmp_path):
+    """The decoder port (12-08) was checked and optimized before the timed runs existed.
+    `xe-forge port-time` times its arms afterwards -- the port, the reference, and the port
+    with the optimized kernel under it -- and writes them where a timed check would have."""
+    from xe_forge.frontend import cli
+
+    run = tmp_path / "run"
+    work = run / "port"
+    work.mkdir(parents=True)
+    (work / "check.json").write_text(json.dumps({
+        "pass": True, "validated": True, "official": {"arm": "diffusers decode", "verdict": "pass"},
+        "baseline": {"ran": True, "mode": "t2v"}}))  # fmt: skip
+    (work / "patch.json").write_text(json.dumps({"python": sys.executable}))
+    (work / "steps.json").write_text(json.dumps({"default_steps": 1}))
+    fast = tmp_path / "fast.sh"
+    fast.write_text('#!/bin/bash\nexport FAST=1\nexec python3 "$@"\n')
+    fast.chmod(0o755)
+    (work / "generate.sh").write_text(
+        '#!/bin/bash\n[ "$XE_FORGE_TIMED" = 1 ] || exit 3\n'
+        '[ "$XE_FORGE_BASELINE" = 1 ] && exit 9\n'
+        's=4; [ "$XE_FORGE_NATIVE" = 1 ] && s=6; case "$FRAMEWORK_PYTHON" in *fast.sh) s=2;; esac\n'
+        'echo "{\\"requests_s\\": [$s], \\"steps\\": $XE_FORGE_TIMED_STEPS}" > "$OUT/timing.json"\n')  # fmt: skip
+    code = cli.main(["port-time", str(run), "--framework-python", sys.executable,
+                     "--arm", f"optimized={fast}", "--no-served-mode", "--repeat", "1"])  # fmt: skip
+    assert code == 0
+    t = json.loads((work / "check.json").read_text())["timing"]
+    assert set(t["arms"]) == {"port", "reference", "optimized"}  # served mode skipped
+    assert t["port_vs_reference"] == 1.5 and t["vs_reference"]["optimized"] == 3.0
+    md = (run / "OUTCOME.md").read_text()
+    assert "optimized vs reference: 3.00x" in md and "port vs reference: 1.50x" in md
+    # A run older than the outcome files says so; it is not "stopped (exit None)".
+    assert "status not recorded" in md and "stopped (exit None)" not in md
+    # A port checked before the strong check existed names no reference arm in check.json;
+    # --reference-arm says what its XE_FORGE_NATIVE=1 arm runs, and that arm is timed.
+    (work / "check.json").write_text(json.dumps({"pass": True}))
+    code = cli.main(["port-time", str(run), "--framework-python", sys.executable,
+                     "--reference-arm", "the official code", "--repeat", "1"])  # fmt: skip
+    assert code == 0
+    t = json.loads((work / "check.json").read_text())["timing"]
+    assert set(t["arms"]) == {"port", "reference"} and t["port_vs_reference"] == 1.5
+    # A port with no passed check is not timed.
+    (work / "check.json").write_text(json.dumps({"pass": False}))
+    assert cli.main(["port-time", str(run), "--framework-python", sys.executable]) == 1
+
+
+def test_the_settings_the_user_gave_are_checked_on_the_ports_own_output(tmp_path):
+    """The A2V mode takes num_frames, but the port left it out: the mode derived 9 frames from
+    the 0.69 s sound file, the check passed, and the capture was refused two hours later for
+    not being the 17 frames asked for. So the check reads the frames and size of the port's
+    output and fails a setting that was dropped; a rounding to the model's grid is not one.
+    """
+    import numpy as np
+
+    from xe_forge.skills.patch import _made_shape, _settings_problems
+
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    for i in range(9):
+        np.save(frames / f"f{i:04d}.npy", np.zeros((512, 768, 3), np.float32))
+    asked = SimpleNamespace(frames=17, height=512, width=768)
+    record: dict = {}
+    problems = _settings_problems(asked, tmp_path, record)
+    assert len(problems) == 1 and "frames: asked for 17, the port made 9" in problems[0]
+    assert record["settings"]["made"]["frames"] == 9
+    # 9 asked is what was made; a 1-frame rounding (16 asked, 17 made) is not a dropped setting.
+    assert _settings_problems(SimpleNamespace(frames=9, height=512, width=768), tmp_path, {}) == []
+    r: dict = {}
+    assert _settings_problems(SimpleNamespace(frames=10, height=500, width=768), tmp_path, r) == []
+    assert r["settings"]["rounded"] == ["frames 10 -> 9", "height 500 -> 512"]
+    # A size that was dropped fails the same way.
+    assert "width: asked for 1024" in _settings_problems(
+        SimpleNamespace(frames=9, height=512, width=1024), tmp_path, {})[0]  # fmt: skip
+    # A still image: its size from the PNG header, no frame count to judge.
+    still = tmp_path / "still"
+    still.mkdir()
+    head = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
+    (still / "output.png").write_bytes(head + (640).to_bytes(4, "big") + (480).to_bytes(4, "big"))
+    assert _made_shape(still) == {"height": 480, "width": 640, "from": "output.png"}
+    assert _settings_problems(SimpleNamespace(frames=1, height=480, width=640), still, {}) == []
+    # Nothing readable (an .mp4 only) and nothing asked: nothing judged.
+    assert _settings_problems(SimpleNamespace(frames=17, height=512, width=768),
+                              tmp_path / "none", {}) == []  # fmt: skip
+    assert _settings_problems(SimpleNamespace(), tmp_path, {}) == []
+
+
+def test_port_judge_and_capture_are_told_to_pass_the_settings_given():
+    """The capture prompt used to say a sound file's duration decides the frame count, and
+    both A2V runs then dropped num_frames. Each prompt that runs the mode now says: pass the
+    frames and size asked for when the mode takes them, never let the mode derive them.
+    """
+    from xe_forge.claude.generator import render
+    from xe_forge.frontend import cli
+
+    a = SimpleNamespace(workload="vision", batch=1, steps=4, height=512, width=768, frames=17,
+                        input_image=[], input_audio=["/x/clip.wav"], prompt="p",
+                        negative_prompt=None)  # fmt: skip
+    ctx = dict(model="m", framework="fw", python="py", cache="/c", inputs={}, precision="auto",
+               quantization="auto", kv_cache="auto", refused=[], answer="a.json",
+               framework_notes=[], workload="vision", runtime_keys=cli.WORKLOADS["vision"],
+               repos="/r", what="x", reason="y", ability="A2V", reference=None,
+               ability_fallback=None, abilities=None, **cli.workload(a))  # fmt: skip
+    texts = {"capture": render("frontend-capture.md.j2", **ctx),
+             "judge": render("frontend-port-validate.md.j2", **ctx, missing="ability",
+                             handoff="{}", repo="fw", base="abc", outputs=["video"],
+                             baseline_mode=None),
+             "port write": render("frontend-patch.md.j2", **ctx, missing="ability",
+                                  phase="write")}  # fmt: skip
+    for name, text in texts.items():
+        flat = " ".join(text.split())
+        assert "The settings the user gave: 17 frames, 768x512." in flat, name
+        assert "do not let the mode derive it from an input" in flat, name
+    assert "duration decides how many frames" not in " ".join(texts["capture"].split())
+    still = render("frontend-capture.md.j2", **{**ctx, "frames": 1})
+    assert "The settings the user gave: 768x512." in " ".join(still.split())
+
+
+def test_the_noise_of_repeated_runs_widens_what_the_port_may_differ_by():
+    """One run of each arm cannot tell noise from a defect: Dub-It's sound was "port worse" in
+    the judge's run and "port better" in the next. So each reference arm runs several times,
+    its own spread is the noise, and the allowance is the framework's gap times the margin
+    plus that noise -- added as squared errors, so a PSNR goes through its linear form.
+    """
+    import math
+
+    from xe_forge.skills.patch import _allowance, _noise
+
+    assert _allowance("rel", 1e-4, 1.1, None) == pytest.approx(1.1e-4)
+    assert _allowance("rel", 1e-4, 1.1, 5e-4) == pytest.approx(6.1e-4)
+    # PSNR: no noise is the old rule, theirs - 10 log10(1.1).
+    assert _allowance("psnr", 50.0, 1.1, None) == pytest.approx(50 - 10 * math.log10(1.1))
+    # 50 dB framework gap plus 50 dB of noise: twice the squared error, 3 dB less, then the margin.
+    assert _allowance("psnr", 50.0, 1.0, 50.0) == pytest.approx(50 - 10 * math.log10(2))
+    assert _allowance("psnr", float("inf"), 1.1, None) == float("inf")
+    a = {
+        "stages": [
+            {"stage": "step1", "metric": "rel", "a_spread_ab": 2e-4},
+            {"stage": "audio_mel", "metric": "psnr", "a_spread_ab": 45.0},
+            {"stage": "image", "metric": "psnr", "a_spread_ab": float("inf")},
+        ]
+    }
+    b = {
+        "stages": [
+            {"stage": "step1", "metric": "rel", "a_spread_ab": 5e-4},
+            {"stage": "audio_mel", "metric": "psnr", "a_spread_ab": 41.0},
+        ]
+    }
+    # The widest of the two references; an exact one (inf dB) has no noise.
+    assert _noise(a, b) == {"step1": 5e-4, "audio_mel": 41.0}
+
+
+def test_the_sound_is_gated_by_its_spectrum_and_its_waveform_only_recorded(tmp_path):
+    """A waveform compare fails two runs that sound the same with another phase. The spectrum
+    gates; the waveform is measured and written down, and can no longer fail a port alone.
+    """
+    from xe_forge.frontend import quality
+
+    roles = {s[0]: s[1] for s in quality._STAGES}
+    assert roles["audio"] == "record" and roles["audio_mel"] == "gate"
+    stages = [
+        {"stage": "audio", "role": "record", "verdict": "fail"},
+        {"stage": "audio_mel", "role": "gate", "verdict": "pass"},
+    ]
+    fails = [s for s in stages if s["verdict"] == "fail" and s["role"] != "record"]
+    assert fails == []
+    assert "record" in (quality.__doc__ or "") and "spectrum" in (quality.__doc__ or "")
+
+
+def test_the_port_check_runs_each_arm_several_times(tmp_path):
+    """--check-repeat N: the reference and the port of the mode, and the framework's served mode
+    and its reference, each N times; the baseline record says how many."""
+    import sys as _sys
+
+    from xe_forge.skills import patch
+
+    work = tmp_path / "w"
+    work.mkdir()
+    _fake_baseline_generate(work, port_gap=0.5, framework_gap=0.5)
+    out, cond = work / "out", work / "cond"
+    out.mkdir()
+    cond.mkdir()
+    env = {**patch._env(), "FRAMEWORK_PYTHON": _sys.executable, "OUT": str(out)}
+    subprocess.run(["bash", str(work / "generate.sh")], cwd=work, env=env, check=True)
+    args = _ability_args(work, outputs=["video"], reference_arm="the official code",
+                         baseline_mode="t2v", framework_python=_sys.executable,
+                         check_repeat=3)  # fmt: skip
+    record: dict = {}
+    patch._ability(args, work, _sys.executable, out, cond, record)
+    log = (work / "pythons.log").read_text().splitlines()
+    assert sum(1 for x in log if x.startswith("baseline native ")) == 3
+    assert sum(1 for x in log if x.startswith("baseline ") and "native" not in x) == 3
+    assert sum(1 for x in log if x.startswith("native ")) == 3
+    assert record["baseline"]["repeat"] == 3
+
+
+def test_a_capture_s_measured_times_do_not_make_it_other_work():
+    """Dub-It's launcher kept load_s, warmup_s, measured_s and card_peak_GiB in the runtime; they
+    differ on every capture, and prove refused its own six good captures as "different work".
+    The settings still decide; the measurements do not."""
+    from xe_forge.frontend.compare import _settings
+
+    a = {"steps": 8, "frames": 17, "load_s": 97.4, "warmup_s": 12.1, "measured_s": 8.2,
+         "card_peak_GiB": 14.45, "stage_init_timeout": 1800, "timings_s": [1, 2]}  # fmt: skip
+    b = {**a, "load_s": 101.0, "warmup_s": 11.7, "measured_s": 8.4, "card_peak_GiB": 14.5,
+         "timings_s": [3]}  # fmt: skip
+    assert _settings(a) == _settings(b)
+    assert ("stage_init_timeout", "1800") in _settings(a), "a timeout is a setting, not a time"
+    assert _settings(a) != _settings({**a, "steps": 30})

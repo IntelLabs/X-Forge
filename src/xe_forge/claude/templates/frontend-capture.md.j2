@@ -49,16 +49,18 @@ source and is worth more doubt.
 
 {% if workload == "vision" -%}
 The workload: {{ batch }} x {% if frames > 1 %}{{ frames }} frames{% else %}one image{% endif %} of
-{{ width }}x{{ height }} over {{ steps }} denoising steps.
-{% if ability %}The workload is the model's **{{ ability }}** mode, which this framework did not serve until
-the patch this run is measuring. So the request has to select that mode and carry its input:
+{{ width }}x{{ height }} over {{ steps }} denoising steps{% if steps_of | default(none) %} of the {{ steps_of }}{% endif %}.
+{% if ability %}The workload is the model's **{{ ability }}** mode, {% if ability_served | default(false) %}which this framework serves as it is
+(nothing was patched for it){% else %}which this framework did not serve until
+the patch this run is measuring{% endif %}. So the request has to select that mode and carry its input:
 a launcher that falls back to the mode the framework always served would run, succeed, and
 measure the wrong workload. If you cannot find how to ask for it on the patched stack, that
 is `{"error": ...}` -- not a reason to capture something else.
 {% endif %}
+{% include "_settings.md.j2" %}
 {% if input_audios %}The model is given {{ input_audios | length }} input sound file(s): {{ input_audios | join(", ") }}.
-Their duration decides how many frames the model runs, so pass them as the mode expects
-rather than resampling or trimming them here.
+Pass them as the mode expects rather than resampling or trimming them here. Their length
+does not set the frame count when the mode takes one: pass the frames asked for.
 {% endif %}
 {% if input_images %}The model is given {{ input_images | length }} input image(s), the ones to edit or to
 condition on, and this is the model's input, not a reference to compare against:
@@ -68,9 +70,17 @@ condition on, and this is the model's input, not a reference to compare against:
 Use them as the framework's own entry point takes them. A model that derives the output
 size from its input may ignore the width and height above -- if it does, record the size it
 actually produced in meta.json's runtime, not the size asked for, and say so in "notes".
+{% endif %}{% if input_videos | default(none) %}The model is given {{ input_videos | length }} input video(s): {{ input_videos | join(", ") }}.
+{% endif %}{% if input_masks | default(none) %}The model is given {{ input_masks | length }} mask(s): {{ input_masks | join(", ") }} --
+which region to generate (white) and which to keep (black); pass each as the mode's mask, not
+as a video or an image to condition on.
 {% endif %} The prompt is {{ prompt | tojson }}{% if negative_prompt %}, the negative prompt
 {{ negative_prompt | tojson }} -- a pipeline that takes none cannot run this workload: say so
-in {"error": ...}{% endif %}; record both in meta.json's runtime exactly as given here. Fix
+in {"error": ...}{% else %}, and there is no negative prompt: pass an empty one (`""`) where the
+entry point takes one, not the pipeline's own default -- a default is each framework's choice,
+so two frameworks would run different work under one workload, and the run refuses a capture
+that records a negative prompt it was not given{% endif %}; record both in meta.json's runtime
+exactly as given here. Fix
 everything else that makes a run differ from the next one: one fixed seed, the scheduler and
 guidance the framework uses by default. Do not vary the prompt between the warm-up and the
 measured run.
@@ -95,11 +105,13 @@ the framework's own tool, under {{ cache }}/models/). Run eagerly: no graph
 capture or compilation, no prefix caching, nothing cached between requests; a warm-up run
 first, outside what is measured.
 
-Before downloading or running anything large, decide whether this fits the device: the
-model's config (hub metadata, no weights), the device's memory, and how the framework runs
+Before downloading or running anything, decide whether this fits the device: the
+model's config (hub metadata, no weights), the device's memory, the host's memory, and how the framework runs
 it at this workload. If it cannot run here -- it does not fit, or it is not a
 {% if workload == "vision" %}model that generates an image from a text prompt{% else %}text decoder that runs on token ids{% endif %} --
 write {"fits": false, "reason": "<one line>"} as {{ answer }} and stop.
+
+{% include "_memory-check.md.j2" %}
 
 Memory is the usual reason it does not fit, and there are two different answers to it.
 Weight offloading you may turn on yourself: it moves weights between host and device and
@@ -183,7 +195,7 @@ unitrace, which only names the kernels and reads the counters. For the second it
 **XE_FORGE_TRACE_STEPS**, and your launcher has to read it.
 
 This workload repeats one thing many times -- {% if workload == "vision" %}{{ steps }} denoising steps over the same
-transformer{% else %}{{ output_len }} decode steps over the same layers{% endif %}. When XE_FORGE_TRACE_STEPS is in the environment, do that many
+{{ steps_of | default(none) or "denoising model" }}{% else %}{{ output_len }} decode steps over the same layers{% endif %}. When XE_FORGE_TRACE_STEPS is in the environment, do that many
 repetitions instead, and change nothing else: same prompt, same seed, {% if workload == "vision" %}same size{% else %}same prompt length{% endif %},
 same number of repeats of the whole workload. Record what you actually ran in meta.json's
 runtime -- `capture run` compares the two passes' runtime to tell whether you read the
@@ -203,8 +215,9 @@ Do not shorten anything that runs once -- the prompt encode, the decode of the i
 prefill. Those are a share of the time too, and cutting them would hide kernels.
 
 {% if workload == "vision" %}Save what the model produced into $RAW_DIR, beside the trace: an image as
-`output.png`, a video as `output.mp4`, its audio as `output.wav` if it has any. Write the
-frames at the frame rate the model used, not as separate files.
+`output.png`, a video as `output.mp4`, its audio as `output.wav` if it has any, a mask it
+returns as `mask.png` (one frame) or `mask/m0000.npy`... (several), text it returns as
+`output.txt`. Write the frames at the frame rate the model used, not as separate files.
 
 This is not optional and it is not for the measurement. Nothing downstream can tell whether
 a replaced kernel still makes an acceptable picture -- a kernel is kept on a numeric

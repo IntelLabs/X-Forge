@@ -11,13 +11,27 @@ from pathlib import Path
 
 from xe_forge.frontend import ir
 
+# What a run measured, not what it was asked to run: wall times and memory peaks differ on every
+# capture of the same work. Dub-It's launcher kept load_s, warmup_s, measured_s and card_peak_GiB
+# in the runtime, and prove refused its own six good captures as "different work" (12-17).
+_MEASURED_SUFFIXES = ("_s", "_ms", "_us", "_GiB", "_GB", "_MiB", "_MB")
+
+
+def _measured(key: str) -> bool:
+    return key.endswith(_MEASURED_SUFFIXES) or key.startswith("timing")
+
+
+def _settings(runtime: dict | None) -> tuple:
+    """The runtime as the work it names: every setting, none of the measurements."""
+    return tuple(sorted((k, str(v)) for k, v in (runtime or {}).items() if not _measured(k)))
+
 
 def _arm(paths: list[Path]) -> tuple[list[ir.CaptureRun], dict]:
     caps = [ir.load(p) for p in paths]
     key = lambda c: (  # noqa: E731
         c.run.get("framework"),
         (c.run.get("model") or {}).get("name"),
-        tuple(sorted((k, str(v)) for k, v in (c.run.get("runtime") or {}).items())),
+        _settings(c.run.get("runtime")),
     )
     if len({key(c) for c in caps}) != 1:
         raise SystemExit(

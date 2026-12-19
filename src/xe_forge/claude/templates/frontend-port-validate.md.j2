@@ -2,6 +2,10 @@
 {{ reason }}. A previous session in this directory wrote the patch that adds it. This session
 judges that patch: is the new input read **correctly**, against what this machine can run of
 the mode as it was meant? The framework's interpreter is {{ python }}.
+{% include "_given-inputs.md.j2" %}
+{% include "_settings.md.j2" %}
+
+{% include "_memory-check.md.j2" %}
 
 What the previous session handed you is below. Start from it; read code only where a step
 needs it, not to re-derive what it already says.
@@ -24,7 +28,10 @@ for this ability names the reference lines. Check what it cites rather than adop
         library it depends on, which is the framework's choice and is named in its own code.
         It runs the model, but that is not enough: it has to run *this mode*. Check that
         before relying on it{% if ability_fallback %}; an earlier read says `{{ ability_fallback }}`
-        covers it, which is a claim to confirm, not a fact{% endif %}.
+        covers it, which is a claim to confirm, not a fact{% endif %}. And it has to be
+        **another code path than the patch's**: a patch that only routes the request to the
+        fallback is compared with itself there -- identical, and nothing judged. Then the
+        fallback is no arm; take the next one, and say in "notes" that the patch is not native.
      2. **the model's own implementation**{% if reference %}, at `{{ reference }}`{% endif %} -- correct by definition, and
         commonly too large for this card or needing weights that are not published. Use its
         own documented way of running small: the quantization, the offloading and the
@@ -41,6 +48,19 @@ for this ability names the reference lines. Check what it cites rather than adop
         is not published. The check records it and marks the patch unvalidated, so the flow
         continues and nobody later reads it as judged. An empty reason is the one thing that
         is not allowed here: it turns "nothing could check this" into "this was skipped".
+{% if baseline_mode %} - Make generate.sh honour **`XE_FORGE_BASELINE=1`**: run **{{ baseline_mode }}** -- the
+   mode the framework already served, which this ability extends -- the same in every other
+   way: same weights, seed, size, steps, precision. With `XE_FORGE_NATIVE=1` as well, run
+   that same mode on the reference arm you took. The check runs the first under the
+   framework as it was before this port (`--framework-python`), never under the patch: the
+   framework often already differs from the reference, and the port is judged by whether it
+   is further off than that. Do not run this control yourself with the patched pipeline and
+   the new input switched off -- that measures the patch against itself.
+{% endif %} - Make generate.sh honour **`XE_FORGE_TIMED=1`** -- the speed run -- in every arm above: alone
+   (the patch), with `XE_FORGE_NATIVE=1` (the arm you took){% if baseline_mode %}, with `XE_FORGE_BASELINE=1` (the served mode){% endif %}. The check runs
+   it after both checks pass, to measure how fast the port runs this mode against what runs it
+   without the port; the correctness runs cannot say that, being one step and mostly loading.
+{% include '_timed-run.md.j2' %}
  - Compare the patch against that arm stage by stage, at every seam the handoff names: where
    the reference's own output can be reproduced here, compare against it and say how; where
    it cannot, say that plainly in "notes" rather than claiming a parity you did not measure.
@@ -51,18 +71,27 @@ for this ability names the reference lines. Check what it cites rather than adop
    touches, and compare again. Never change the check or the comparison to make it pass.
  - Then run
      xe-forge-skill patch check . --repos {{ repos }} --framework-python {{ python }} \
-       --model {{ model }} --batch {{ batch }}
+       --model {{ model }} --batch {{ batch }} --missing ability --outputs {{ outputs | join(" ") }} \
+       --reference-arm "<the arm you took>"{% if baseline_mode %} --baseline-mode "{{ baseline_mode }}"{% endif %}
+   (leave out `--reference-arm` and pass `--reference-unavailable "<the number>"` when
+   nothing could run this mode). Run it exactly so: the run calls the same command after
+   you, and a check run any other way records something else -- it used to record only the
+   weak check, over yours.
    It diffs base..HEAD itself, applies that to a fresh clone, checks the import, runs
-   generate.sh and compares it against generate.sh with `XE_FORGE_NATIVE=1`, stage by stage
-   (`quality.json`): the earliest stage present is the gate, because the later ones have
-   amplified the difference. A FAIL there is the patch's: fix it, never the check.
+   generate.sh, checks that every output kind asked for left its artifact, and records two
+   checks separately: the **weak** one (the input withheld -- the outputs must differ) and,
+   with `--reference-arm`, the **strong** one (generate.sh with `XE_FORGE_NATIVE=1`, stage by
+   stage, the earliest stage present being the gate, because the later ones have amplified
+   the difference). A FAIL in either is the patch's: fix it, never the check.
    A WORD ON THE TWO WALL TIMES the check records from this pair. They come from the
    correctness run, which is `XE_FORGE_CHECK_STEPS` steps (default 1) and includes loading
-   the model, so they measure the load and nothing else. Do not quote them as a speed.
+   the model, so they measure the load and nothing else. Do not quote them as a speed: the
+   speed is the `XE_FORGE_TIMED=1` runs the check makes after you, recorded as `timing`.
  - Complete PR.md's test sections with what you ran and what it showed, and its "left to the
    owner" with what is still open. Write no timing or accuracy number yourself: the check
    appends the measured ones.
 
 Write {{ answer }} once the check has run: {"notes": "<which arm judged it, how, and what it
-showed>"}, plus "reference_unavailable" when nothing could, and "commits": <how many you
-added>; or {"error": "<why>", "next_step": "<what a person would do>"}.
+showed>", "reference_arm": "<the arm you took, as passed to --reference-arm>"}, or
+"reference_unavailable" instead of "reference_arm" when nothing could, and "commits": <how
+many you added>; or {"error": "<why>", "next_step": "<what a person would do>"}.

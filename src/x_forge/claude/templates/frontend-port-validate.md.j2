@@ -96,7 +96,7 @@ for this ability names the reference lines. Check what it cites rather than adop
  - Then run
      x-forge-skill patch check . --repos {{ repos }} --framework-python {{ python }} \
        --model {{ model }} --batch {{ batch }} --missing ability --outputs {{ outputs | join(" ") }} \
-       --reference-arm "<the arm you took>"{% for m in baseline_modes | default([baseline_mode] if baseline_mode else []) %} --baseline-mode "{{ m }}"{% endfor %}
+       --reference-arm "<the arm you took>"{% for m in baseline_modes | default([baseline_mode] if baseline_mode else []) %} --baseline-mode "{{ m }}"{% endfor %}{% if check_settings | default("") %} {{ check_settings }}{% endif %}
    (leave out `--reference-arm` and pass `--reference-unavailable "<the number>"` when
    nothing could run this mode). Run it exactly so: the run calls the same command after
    you, and a check run any other way records something else -- it used to record only the

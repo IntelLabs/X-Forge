@@ -91,6 +91,9 @@ _STAGES = (
     ("text", "report", "timed", ("output.txt", "raw/output.txt"), "rel", 0.05, 0.5),
 )  # fmt: skip
 MARGIN = 0.1  # how much worse than A's worst run B's worst run may be, against the reference
+# Gate stages of another output than the picture chain (prompt, latents, picture): they gate
+# beside the earliest picture-chain stage and never stop a later one being promoted.
+_SEPARATE_GATES = ("audio_mel",)
 
 
 def _find(d: Path, patterns: tuple[str, ...]) -> Path | None:
@@ -458,14 +461,20 @@ def quality(
         stages.append(_judge(st, metric, warn, hard, margin))
     # The step-1 latent gates. Without it the guard decides, and without that the image does;
     # a promoted stage says so, because it is a blunter view of the same question.
+    # The sound gates beside that chain, never in place of it: a run that saved a WAV but no
+    # step-1 artifact still promotes its latent or picture, or a picture that fails against
+    # the reference would be hidden behind a sound that passes.
+    beside = [s for s in stages if s["stage"] in _SEPARATE_GATES and s["verdict"] != "absent"]
     gates: list[dict] = []
     for role in ("gate", "guard", "report"):
-        gates = [s for s in stages if s["role"] == role and s["verdict"] != "absent"]
+        gates = [s for s in stages if s["role"] == role and s["verdict"] != "absent"
+                 and s["stage"] not in _SEPARATE_GATES]  # fmt: skip
         if gates:
             if role != "gate":
                 for s in gates:
                     s["role"] = f"{role}, promoted to gate: no earlier artifact"
             break
+    gates += beside
     # Several gate stages: the worst of them decides, so a clean prompt embedding cannot cover a
     # bad latent. A guard or report stage fails the whole thing only on a catastrophe.
     rank = ("fail", "inconclusive", "warn", "pass", "identical")

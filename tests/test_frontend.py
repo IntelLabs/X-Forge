@@ -6422,7 +6422,7 @@ def test_a_run_writes_what_was_missing_and_what_was_ported_at_every_exit(tmp_pat
     clip = tmp_path / "c.mp4"
     clip.write_bytes(b"0")
     out = tmp_path / "run2"
-    monkeypatch.setattr(cli, "swept_abilities", lambda a, d, t: 0)
+    monkeypatch.setattr(cli, "swept_abilities", lambda a, d, t, *rest: 0)
     code = cli.main(["run", "-o", str(out), "--framework", "fw", "--model", "m",
                      "--framework-python", sys.executable, "--workload", "vision",
                      "--abilities", str(answer), "--input-video", str(clip),
@@ -7222,7 +7222,6 @@ def test_a_port_the_diagnosis_accepts_is_timed_too(tmp_path, monkeypatch):
     work.mkdir()
     (work / "check.json").write_text(json.dumps(
         {"pass": False, "diagnosable": True, "official": {"arm": "ref"}}))  # fmt: skip
-    (work / "fp32.json").write_text("{}")
 
     def agent(name, template, ctx, wd, answer, python, turns):
         got = _diagnosis(wd)

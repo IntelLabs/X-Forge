@@ -223,6 +223,7 @@ class ExecutionResult(BaseModel):
     output_correct: bool | None = None
     error_message: str | None = None
     error_traceback: str | None = None
-    # Device memory the calls left allocated, outputs freed: what the kernel keeps between
-    # calls. None where the device has no allocator count (CPU).
+    # What one more layer (the same kernel with its own weights) costs on the device, outputs
+    # freed, and one layer's weight bytes. None where the device has no allocator count (CPU).
     retained_bytes: int | None = None
+    layer_weight_bytes: int = 0

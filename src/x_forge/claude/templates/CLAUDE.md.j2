@@ -663,8 +663,10 @@ The model runs with its weights offloaded, layer by layer, when they do not fit 
 and a kept copy is never offloaded; twice a winner like this filled the card in the whole
 model (26.4 GB and 20.3 GB) after it had won here. Where the weight cannot be replaced —
 another reader needs the original layout, or the framework has no load hook for this
-layer — convert it at each call instead. `benchmark` measures the device memory the calls
-leave allocated and fails a trial that keeps more than the baseline (`MEMORY:`).
+layer — convert it at each call instead. `benchmark` builds each arm twice, as two layers
+with their own weights, and fails a trial for which one more layer costs more device memory
+than it costs the baseline (`MEMORY:`); a buffer shared by every call (a split-K scratch, a
+workspace) is paid once and passes.
 
 ## CRITICAL CORRECTNESS CONSTRAINTS
 {% if dsl in ("triton", "gluon") %}

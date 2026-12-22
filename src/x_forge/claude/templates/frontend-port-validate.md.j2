@@ -1,0 +1,126 @@
+{{ framework }} already runs {{ model }}, but had no path for an ability of it: {{ what }} --
+{{ reason }}. A previous session in this directory wrote the patch that adds it. This session
+judges that patch: is the new input read **correctly**, against what this machine can run of
+the mode as it was meant? The framework's interpreter is {{ python }}.
+{% include "_given-inputs.md.j2" %}
+{% include "_settings.md.j2" %}
+
+{% include "_memory-check.md.j2" %}
+
+{% if redo | default(none) %}YOU HAVE JUDGED THIS PORT BEFORE, and its check still fails. A diagnose session measured
+why, and found a defect (its diagnosis: {{ diagnosis }}):
+{% for p in redo %}  - {{ p }}
+{% endfor %}Fix the port where the diagnosis says, as a commit on its branch, and run the check again
+exactly as below. The arms in generate.sh are already wired; change them only if the
+diagnosis shows an arm is wrong. Never change the check or its limits.
+
+{% endif %}What the previous session handed you is below. Start from it; read code only where a step
+needs it, not to re-derive what it already says.
+
+```json
+{{ handoff }}
+```
+
+The patch is the commits base..HEAD in {{ repos }}/{{ repo }} (`git -C {{ repos }}/{{ repo }} diff
+--stat {{ base }}..HEAD` for its shape, then only the hunks you need). patch.json, generate.sh
+and PR.md are in this directory; generate.sh already honours `X_FORGE_CONDITION=0`.
+{% if abilities %}`{{ abilities }}` is the reading of the model's modes this ability was chosen from; its row
+for this ability names the reference lines. Check what it cites rather than adopting it.
+{% endif %}
+ - Make generate.sh honour **`X_FORGE_NATIVE=1`**: the same run, on what can run **this
+   mode** without the patch. Nothing else changes: same weights, same seed, same precision,
+   the same `X_FORGE_CHECK_STEPS`. Take the first of these that holds, and say in "notes"
+   which one you took and why the ones above it did not:
+     1. **the framework's own fallback** for a mode it has no native path for -- the general
+        library it depends on, which is the framework's choice and is named in its own code.
+        It runs the model, but that is not enough: it has to run *this mode*. Check that
+        before relying on it{% if ability_fallback %}; an earlier read says `{{ ability_fallback }}`
+        covers it, which is a claim to confirm, not a fact{% endif %}. And it has to be
+        **another code path than the patch's**: a patch that only routes the request to the
+        fallback is compared with itself there -- identical, and nothing judged. Then the
+        fallback is no arm; take the next one, and say in "notes" that the patch is not native.
+     2. **the model's own implementation**{% if reference %}, at `{{ reference }}`{% endif %} -- correct by definition, and
+        commonly too large for this card or needing weights that are not published. Use its
+        own documented ways of running small, **in this order**: first those that keep the
+        precision the port runs at -- its offloading, the smallest shape it supports -- and
+        a lower precision of its own only when none of those fits, since a reference at
+        another precision differs from the port by that precision's error and judges the
+        port less sharply. Use the weights its own loader wants, which are often packed
+        differently from the ones the target loads. Several attempts are fine; what is
+        not is inventing a way to make it fit that the project does not have -- a quantization
+        of your own, a resharding, a hand-written offload. One exception, to try before a
+        lower precision: its own offload fails on this device only on a device check or a
+        device name it does not know (it was written for another accelerator). Then a small
+        change that lets that same offload run here is allowed -- in the reference's copy,
+        never in the patch -- and said in "notes" (the file, the line, the change). "It does not fit" is then a
+        result, recorded with the number that stopped it (what it asked for against what this
+        card has), not a failure. If it does run, record the exact command: the next ability
+        judged this way starts from it instead of finding out again.
+     3. **nothing** -- then there is no arm, `X_FORGE_NATIVE=1` has nothing to name, and you
+        must not invent one. Put in {{ answer }} `"reference_unavailable": "<the number that
+        stopped it>"` -- the memory the reference needs against this card's, the weight that
+        is not published. The check records it and marks the patch unvalidated, so the flow
+        continues and nobody later reads it as judged. An empty reason is the one thing that
+        is not allowed here: it turns "nothing could check this" into "this was skipped".
+{% if baseline_mode %} - Make generate.sh honour **`X_FORGE_BASELINE=1`**: run the served mode named by
+   **`X_FORGE_BASELINE_MODE`** -- a mode the framework already served, which this ability
+   extends -- the same in every other way: same weights, seed, size, steps, precision. With
+   `X_FORGE_NATIVE=1` as well, run that same mode on the reference arm you took. The check
+   names these modes in turn, best first, and takes the first that runs on both arms:
+{% for m in baseline_modes | default([baseline_mode]) %}     - `{{ m }}`
+{% endfor %}   Wire each of them, in this order; one that cannot run here (it fails on this card, or
+   needs what is not installed) exits non-zero and the check moves on. The check runs the
+   framework side under the framework as it was before this port (`--framework-python`),
+   never under the patch: the framework often already differs from the reference, and the
+   port is judged by whether it is further off than that. Do not run this control yourself
+   with the patched pipeline and the new input switched off -- that measures the patch
+   against itself. When no mode runs, the fixed limits alone judge the port.
+{% endif %} - In every arm (the patch, `X_FORGE_NATIVE=1`, `X_FORGE_BASELINE=1`), also write
+   **`$OUT/arm.json`**: `{"precision": "<the float type the model computed in>", "weights":
+   "<the type its weights were held in while it ran>"}`, as this run actually ran them, read
+   from the loaded model rather than from a flag. The check compares the arms' records and
+   says so when the reference ran at another precision than the port.
+ - Make generate.sh honour **`X_FORGE_TIMED=1`** -- the speed run -- in every arm above: alone
+   (the patch), with `X_FORGE_NATIVE=1` (the arm you took){% if baseline_mode %}, with `X_FORGE_BASELINE=1` (the served mode){% endif %}. The check runs
+   it after both checks pass, to measure how fast the port runs this mode against what runs it
+   without the port; the correctness runs cannot say that, being one step and mostly loading.
+{% include '_timed-run.md.j2' %}
+ - Compare the patch against that arm stage by stage, at every seam the handoff names: where
+   the reference's own output can be reproduced here, compare against it and say how; where
+   it cannot, say that plainly in "notes" rather than claiming a parity you did not measure.
+   An ability that runs, answers, and ignores its input looks identical to a working one in
+   every structural check, so an unmeasured claim is worse than an admitted gap.
+ - A defect the comparison finds is the patch's: fix it in {{ repos }}/{{ repo }} as a commit on
+   its branch (the repository's lint and format configuration still apply), rebuild what it
+   touches, and compare again. Never change the check or the comparison to make it pass.
+ - Then run
+     x-forge-skill patch check . --repos {{ repos }} --framework-python {{ python }} \
+       --model {{ model }} --batch {{ batch }} --missing ability --outputs {{ outputs | join(" ") }} \
+       --reference-arm "<the arm you took>"{% for m in baseline_modes | default([baseline_mode] if baseline_mode else []) %} --baseline-mode "{{ m }}"{% endfor %}
+   (leave out `--reference-arm` and pass `--reference-unavailable "<the number>"` when
+   nothing could run this mode). Run it exactly so: the run calls the same command after
+   you, and a check run any other way records something else -- it used to record only the
+   weak check, over yours.
+   It diffs base..HEAD itself, applies that to a fresh clone, checks the import, runs
+   generate.sh, checks that every output kind asked for left its artifact, and records two
+   checks separately: the **weak** one (the input withheld -- the outputs must differ) and,
+   with `--reference-arm`, the **strong** one (generate.sh with `X_FORGE_NATIVE=1`, stage by
+   stage, the earliest stage present being the gate, because the later ones have amplified
+   the difference). A FAIL in either is the patch's: fix it, never the check.
+   WHEN TO STOP FIXING. A check that fails, or warns, only on a distance (every output
+   there, the settings kept, the input read) may be rounding, not a defect. If two fix
+   attempts do not close it, stop: write {{ answer }} with the check as it stands (not as an
+   "error") and say in "notes" what you tried and what you measured. The next step is made
+   for this: it measures the cause and, if it is a defect, sends you back with where.
+   A WORD ON THE TWO WALL TIMES the check records from this pair. They come from the
+   correctness run, which is `X_FORGE_CHECK_STEPS` steps (default 1) and includes loading
+   the model, so they measure the load and nothing else. Do not quote them as a speed: the
+   speed is the `X_FORGE_TIMED=1` runs the check makes after you, recorded as `timing`.
+ - Complete PR.md's test sections with what you ran and what it showed, and its "left to the
+   owner" with what is still open. Write no timing or accuracy number yourself: the check
+   appends the measured ones.
+
+Write {{ answer }} once the check has run: {"notes": "<which arm judged it, how, and what it
+showed>", "reference_arm": "<the arm you took, as passed to --reference-arm>"}, or
+"reference_unavailable" instead of "reference_arm" when nothing could, and "commits": <how
+many you added>; or {"error": "<why>", "next_step": "<what a person would do>"}.

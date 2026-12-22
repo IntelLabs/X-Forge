@@ -223,3 +223,6 @@ class ExecutionResult(BaseModel):
     output_correct: bool | None = None
     error_message: str | None = None
     error_traceback: str | None = None
+    # Device memory the calls left allocated, outputs freed: what the kernel keeps between
+    # calls. None where the device has no allocator count (CPU).
+    retained_bytes: int | None = None

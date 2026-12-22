@@ -1,0 +1,15 @@
+{#- The X_FORGE_TIMED=1 contract of generate.sh. Included by the port judge and port-time. -#}
+   With it set, the arm:
+     - runs `X_FORGE_TIMED_STEPS` denoising steps (the mode's own count) instead of
+       `X_FORGE_CHECK_STEPS`, on the same inputs, seed, size and precision as every other arm;
+     - loads the model once, runs one warm-up request, then `X_FORGE_TIMED_REPEAT` timed
+       requests (default 2), synchronizing the device before each clock read, so the load and
+       the first-call compilation are outside the timed requests;
+     - writes `$OUT/timing.json`: `{"load_s": <s>, "requests_s": [<s per timed request>],
+       "steps": <n that ran>, "frames": <n>, "height": <px>, "width": <px>, "precision": "<dtype>",
+       "settings": "<offload, residency, attention backend: what this arm ran with>"}`.
+   Each arm runs the way its own project runs it on this card, at its fastest settings that
+   fit -- not slowed to flatter the port, and not given an offload it does not need. When the
+   arms fit differently (one needs offload, the other not), that difference is part of the
+   result: say it in "settings". Check only that timing.json is written, once, with
+   `X_FORGE_TIMED_STEPS=1 X_FORGE_TIMED_REPEAT=1`; the full timed runs are the check's.

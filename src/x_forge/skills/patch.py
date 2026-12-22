@@ -39,6 +39,7 @@ Exit 0 passes.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -94,6 +95,539 @@ def _native(work: Path, python: str, out: Path) -> tuple[subprocess.CompletedPro
     return run, time.perf_counter() - t0
 
 
+def _withheld(work: Path, python: str, out: Path) -> tuple[subprocess.CompletedProcess, float]:
+    """generate.sh again, with the ability's new input withheld.
+
+    An ability the framework never served has no path that could run it before the patch, so
+    ``X_FORGE_NATIVE=1`` has nothing to name and there is no reference run to compare
+    against. What can still be established is that the new input reaches the model:
+    ``X_FORGE_CONDITION=0`` asks generate.sh for the same run without it, and the artifacts
+    must then differ. They differ for any patch that reads the input at all -- so this
+    catches an input that is accepted and dropped, which is the failure that otherwise passes
+    every structural check, and it does NOT establish that the input is read *correctly*.
+    """
+    t0 = time.perf_counter()
+    run = subprocess.run(["bash", str(work / "generate.sh")], cwd=work, capture_output=True,
+                         text=True, env=_env(FRAMEWORK_PYTHON=python, OUT=str(out),
+                                             X_FORGE_CONDITION="0"))  # fmt: skip
+    return run, time.perf_counter() - t0
+
+
+# What each output kind leaves in $OUT. A port asked for audio and video that writes only
+# frames passes every other check -- the comparisons skip a stage whose artifact is absent --
+# so the kinds asked for are checked as present, before anything is compared.
+OUTPUT_ARTIFACTS = {
+    "image": ("output.png", "raw_image.png", "raw/output.png"),
+    "video": ("frames/*.npy", "raw/frames/*.npy", "output.mp4", "raw/output.mp4"),
+    "audio": ("output.wav", "raw/output.wav"),
+    "text": ("output.txt", "raw/output.txt"),
+    "mask": ("mask.png", "raw/mask.png", "mask/*.npy", "raw/mask/*.npy"),
+}
+
+
+def _missing_outputs(out: Path, kinds: list[str]) -> list[str]:
+    """The kinds asked for that ``out`` holds no artifact of."""
+    gone = []
+    for kind in kinds:
+        patterns = OUTPUT_ARTIFACTS.get(kind)
+        if patterns and not any(any(out.glob(p)) for p in patterns):
+            gone.append(kind)
+    return gone
+
+
+def _png_size(p: Path) -> tuple[int, int] | None:
+    """(height, width) from a PNG's header, without an image library."""
+    head = p.read_bytes()[:24]
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    return int.from_bytes(head[20:24], "big"), int.from_bytes(head[16:20], "big")
+
+
+def _made_shape(out: Path) -> dict:
+    """What the run made: frames (video), height and width, read from its own artifacts.
+
+    Only what can be read without new libraries: frames/*.npy (one (H, W, C) array per frame)
+    and a PNG header. An output that is only an .mp4 gives nothing here, and is not judged.
+    """
+    import numpy as np
+
+    for pattern in ("frames/*.npy", "raw/frames/*.npy"):
+        files = sorted(out.glob(pattern))
+        if files:
+            a = np.load(files[0], mmap_mode="r")
+            shape = a.shape[-3:-1] if a.ndim >= 3 and a.shape[-1] in (1, 3, 4) else a.shape[-2:]
+            return {"frames": len(files), "height": int(shape[0]), "width": int(shape[1]),
+                    "from": pattern}  # fmt: skip
+    for name in OUTPUT_ARTIFACTS["image"]:
+        if (out / name).is_file() and (out / name).suffix == ".png":
+            hw = _png_size(out / name)
+            if hw:
+                return {"height": hw[0], "width": hw[1], "from": name}
+    return {}
+
+
+# A model may round a setting to its own grid -- LTX wants 8k+1 frames, Wan 4k+1, sizes a
+# multiple of 16 or 32 -- so a difference below one grid step is a rounding, not a dropped
+# setting. 17 asked and 9 made is a whole step: the setting was never passed.
+_ROUNDING = {"frames": 8, "height": 32, "width": 32}
+
+
+def _settings_problems(args, out: Path, record: dict) -> list[str]:
+    """The workload the user set (frames, height, width) against what the port made.
+
+    A mode that can take the frame count, but is not given it, picks its own: the A2V port
+    left num_frames out, the mode derived 9 frames from the audio length, and the run found
+    out only after a two-hour capture, which then did not match the 17 asked for. The check
+    run already wrote the output, so the setting is checked there, before anything else.
+    """
+    asked = {k: getattr(args, k, None) for k in ("frames", "height", "width")}
+    asked = {k: v for k, v in asked.items() if v}
+    if not asked:
+        return []
+    made = _made_shape(out)
+    if "frames" not in made:
+        asked.pop("frames", None)  # a still image or an .mp4 only: no frame count to read
+    record["settings"] = {"asked": asked, "made": made}
+    problems, rounded = [], []
+    for k, want in asked.items():
+        got = made.get(k)
+        if got is None or got == want:
+            continue
+        if abs(got - want) < _ROUNDING[k]:
+            rounded.append(f"{k} {want} -> {got}")
+            continue
+        problems.append(
+            f"{k}: asked for {want}, the port made {got} ({made.get('from')}). generate.sh must "
+            f"pass every setting the user gave to the mode, when the mode takes it -- not leave "
+            f"it to the mode's default or let the mode derive it from an input"
+        )
+    record["settings"]["problems"] = problems
+    if rounded:
+        record["settings"]["rounded"] = rounded
+    return problems
+
+
+def _settings_the_mode_explains(record: dict, reference: dict) -> list[str]:
+    """The setting problems that still stand once the reference's own output is known.
+
+    A setting the port did not keep, where the reference made exactly what the port made,
+    is the mode's own rule, not a port that dropped the setting: recorded, not failed."""
+    rec = record.get("settings") or {}
+    kept, explained = [], []
+    for k, want in (rec.get("asked") or {}).items():
+        got = (rec.get("made") or {}).get(k)
+        if got is None or got == want or abs(got - want) < _ROUNDING[k]:
+            continue
+        if reference.get(k) == got:
+            explained.append(f"{k}: asked {want}, the mode makes {got} (the reference too)")
+        else:
+            kept.append(k)
+    if explained:
+        rec["explained_by_the_mode"] = explained
+    return [p for p in rec.get("problems") or [] if p.split(":", 1)[0] in kept]
+
+
+def _sound_problems(out: Path, record: dict) -> list[str]:
+    """What is wrong with the port's sound on its own, before any compare.
+
+    Every compare is one run against another, so a port whose sound is silent passes beside
+    a reference or a withheld run that is silent too -- and in the weak check a silent port
+    beside a sounding withheld run even reads as "the input is read". So the sound is judged
+    once by itself: a real rate, one or two channels, some length, not silent.
+    """
+    from x_forge.frontend import quality
+
+    wav = next((out / p for p in OUTPUT_ARTIFACTS["audio"] if (out / p).is_file()), None)
+    if wav is None:
+        return []
+    facts = quality.audio_sanity(wav)
+    record["sound"] = facts
+    return [f"the port's sound ({wav.name}): {p}" for p in facts["problems"]]
+
+
+def _by_conditioning(work: Path, python: str, patched: Path, record: dict,
+                     same_process: Path | None = None) -> list[str]:  # fmt: skip
+    """Judge an ability patch by whether withholding its input changes the output.
+
+    ``same_process``: where the patched run already wrote the withheld run, from the model it
+    had loaded (X_FORGE_CONDITION_OUT). Loading the model is most of a short check run --
+    the second load was 127 s and 220 s of the two A2V checks -- so a generate.sh that does
+    both in one process saves it. One that does not gets the separate run, as before.
+    """
+    from x_forge.frontend import quality
+
+    with tempfile.TemporaryDirectory() as tmp:
+        off = Path(tmp)
+        if same_process is not None and any(same_process.iterdir()):
+            off = same_process
+            record["withheld"] = "same process as the patched run (the model loaded once)"
+        else:
+            withheld, withheld_s = _withheld(work, python, off)
+            record["withheld_s"] = round(withheld_s, 1)
+            record["withheld"] = (
+                "a separate run (generate.sh does not honour X_FORGE_CONDITION_OUT)"
+            )
+            if withheld.returncode != 0:
+                return [
+                    "the run with the ability's input withheld (X_FORGE_CONDITION=0) failed, "
+                    f"so nothing establishes that the input is read: "
+                    f"{withheld.stderr.strip()[-400:]}. generate.sh must honour "
+                    "X_FORGE_CONDITION=0 by running the same workload without the new input"
+                ]
+        judged = quality.quality(work, {"A": [off], "B": [patched]},
+                                 {"A": [off], "B": [patched]})  # fmt: skip
+        record["quality"] = judged
+        if judged["verdict"] == "absent":
+            return [
+                "generate.sh saved nothing the check can compare. Write the prompt embedding, "
+                "the step-1 and final latents and the picture (or the frames) into $OUT, with "
+                "the names the patch prompt lists"
+            ]
+        # Here a *match* is the failure: the ability's input made no difference to the model,
+        # so the patch accepts it and drops it. The sense of the comparison is inverted
+        # against every other arm, which is why this is its own function and not a flag.
+        # "identical" is the strongest form of the failure -- the input reached nothing at
+        # all -- and was let through: only "pass" (equal within rounding) failed, so a port
+        # that dropped its input completely passed and one that dropped it nearly was caught.
+        if judged["verdict"] in ("pass", "identical"):
+            record["reference"] = "the same run with the input withheld (unchanged: FAIL)"
+            return [
+                "withholding the ability's input (X_FORGE_CONDITION=0) changed nothing in the "
+                "artifacts, stage for stage: the patch takes the input and does not condition "
+                "on it. Check that it reaches the model, not only the request"
+            ]
+        record["reference"] = (
+            "the same run with the input withheld (differs, as it must: the input is read; "
+            "whether it is read correctly is not established here)"
+        )
+        return []
+
+
+def _stage_values(judged: dict) -> dict[str, tuple[str, float]]:
+    """{stage: (metric, worst value)} of one compare: how far B sits from A at each stage."""
+    out = {}
+    for st in (judged or {}).get("stages") or []:
+        metric = st.get("metric")
+        if st.get("verdict") == "identical":
+            out[st["stage"]] = (metric, 0.0 if metric == "rel" else float("inf"))
+            continue
+        vals = [r["ab"][metric] for r in st.get("b") or []
+                if r.get("ab", {}).get(metric) is not None]  # fmt: skip
+        if vals:
+            # float(): the compare's values are numpy scalars, and a numpy bool made from them
+            # is not JSON -- check.json failed to write after a 2.5 h SGLang A2V port.
+            out[st["stage"]] = (metric, float(max(vals) if metric == "rel" else min(vals)))
+    return out
+
+
+def _noise(*judged: dict) -> dict[str, float]:
+    """{stage: the widest run-to-run spread of a reference arm}, over the compares given.
+
+    Each compare's A side is a reference run several times (same code, same seed); its spread
+    is how far the later runs sit from the first. "rel": the largest; "psnr": the lowest. A
+    stage whose runs were all identical has no entry: it has no noise.
+    """
+    out: dict[str, float] = {}
+    for record in judged:
+        for st in (record or {}).get("stages") or []:
+            v = st.get("a_spread_ab")
+            if v is None or (st.get("metric") == "psnr" and v == float("inf")):
+                continue
+            v, name = float(v), st["stage"]
+            if name not in out:
+                out[name] = v
+            else:
+                out[name] = max(out[name], v) if st.get("metric") == "rel" else min(out[name], v)
+    return out
+
+
+def _allowance(metric: str, theirs: float, slack: float, noise: float | None) -> float:
+    """How far the port may sit from its reference: the framework's own gap times the margin,
+    plus the measured noise. Errors add as squared errors, so a PSNR goes through its linear
+    form: 10^(-dB/10) is the squared error over the squared peak."""
+    if metric == "rel":
+        return theirs * slack + (noise or 0.0)
+    lin = 10 ** (-theirs / 10) * slack if theirs != float("inf") else 0.0
+    lin += 10 ** (-noise / 10) if noise is not None else 0.0
+    return float("inf") if lin == 0.0 else -10 * math.log10(lin)
+
+
+def _baseline_modes(args) -> list[str]:
+    """``--baseline-mode`` as a list, best first, each once (one string still accepted)."""
+    given = getattr(args, "baseline_mode", None) or []
+    given = [given] if isinstance(given, str) else list(given)
+    return list(dict.fromkeys(str(m) for m in given if m))
+
+
+def _baseline_runs(work: Path, root: Path, mode: str, pre: str, python: str,
+                   repeat: int) -> dict:  # fmt: skip
+    """``mode`` on the framework before the port and on the reference, ``repeat`` times each:
+    {"dirs": {arm: [out dirs]}, "run_s": {arm: first run's seconds}}, or {"why": ...}."""
+    dirs: dict[str, list[Path]] = {"framework": [], "reference": []}
+    runs: dict[str, float] = {}
+    for name, py, extra in (("framework", pre, {}),
+                            ("reference", python, {"X_FORGE_NATIVE": "1"})):  # fmt: skip
+        for i in range(repeat):
+            out = root / f"{name}{i}"
+            out.mkdir(parents=True)
+            t0 = time.perf_counter()
+            done = subprocess.run(["bash", str(work / "generate.sh")], cwd=work,
+                                  capture_output=True, text=True,
+                                  env=_env(FRAMEWORK_PYTHON=py, OUT=str(out), X_FORGE_BASELINE="1",
+                                           X_FORGE_BASELINE_MODE=mode, **extra))  # fmt: skip
+            runs.setdefault(name, round(time.perf_counter() - t0, 1))
+            if done.returncode != 0:
+                return {"why": f"the {name} run failed: {done.stderr.strip()[-300:]}"}
+            dirs[name].append(out)
+    return {"dirs": dirs, "run_s": runs}
+
+
+def _baseline(args, work: Path, python: str, port_vs_ref: dict, record: dict) -> list[str]:
+    """Is the port further from the reference than the framework already was?
+
+    The strong check compares the port with the model's own code. But the framework itself
+    often differs from that code before any port -- another fp8, another stage -- and then
+    every such gap looks like a port defect, or is waved through as "pre-existing" on an
+    agent's word. LTX-2.5's two-stage pipeline is the case that showed it: stage 2 sits 0.099
+    off the official step of 0.193 with or without the audio-to-video port, and the
+    validator's own control used the *patched* pipeline with the sound off, so it could not
+    have told the two apart.
+
+    So the framework as it stood before this port (``--framework-python``: the stack the port
+    was built on, which may hold earlier patches of the same run) runs the nearest mode it
+    already serves (X_FORGE_BASELINE=1), and the reference runs that same mode
+    (X_FORGE_BASELINE=1 X_FORGE_NATIVE=1). The rule, stage by stage: the port may sit no
+    further from its reference than the framework sits from its own, plus the compare's usual
+    margin -- or the stage's own pass limit, where that allows more. Returns the stages where
+    it is worse; an empty list excuses what the strong check
+    flagged, because the framework already had it.
+    """
+    from x_forge.frontend import quality
+
+    modes = _baseline_modes(args)
+    if not modes:
+        record["baseline"] = {"ran": False, "why": "no served mode this ability extends was named"}
+        return []
+    pre = getattr(args, "framework_python", None) or python
+    repeat = max(1, int(getattr(args, "check_repeat", 1) or 1))
+    # Each candidate in turn, best first: a served mode the sweep could name may still not run
+    # on this card (LTX-2.5's distilled pipeline: its vocoder fails under XPU autocast), and
+    # one that cannot run says nothing about the port. The first that runs on both arms is the
+    # baseline; the ones before it are recorded with why they did not run.
+    tried: list[dict] = []
+    with tempfile.TemporaryDirectory() as root:
+        for mode in modes:
+            got = _baseline_runs(work, Path(root) / f"m{len(tried)}", mode, pre, python, repeat)
+            if "why" in got:
+                tried.append({"mode": mode, "why": got["why"]})
+                continue
+            pair = {"A": got["dirs"]["reference"], "B": got["dirs"]["framework"]}
+            base = quality.quality(work, pair, pair)
+            runs = got["run_s"]
+            break
+        else:
+            record["baseline"] = {
+                "ran": False, "mode": modes[0], "tried": tried,
+                "why": "no served mode ran on both arms: "
+                + "; ".join(f"{t['mode']}: {t['why']}" for t in tried),
+            }  # fmt: skip
+            return []
+    have, ours = _stage_values(base), _stage_values(port_vs_ref)
+    # The run-to-run noise: how far each reference strays from its own first run, same code and
+    # seed (0 where the arm is exact). Dub-It's sound moved 1-2 dB between two judge runs; a
+    # fixed 10% cannot tell that from a defect, the spread measured here can.
+    noise = _noise(base, port_vs_ref)
+    roles = {st["stage"]: st.get("role", "") for st in (port_vs_ref or {}).get("stages") or []}
+    slack = 1 + quality.MARGIN
+    # The stage's own pass limit is a floor under the allowance. A framework that is all but
+    # exact (Dub-It's served mode sat 4.8e-7 off the official step) leaves a port that is
+    # 9.5e-7 off -- a thousand times inside the pass limit -- no room at all; "no worse than
+    # the framework" is for a framework that is already off, not a demand for its last digit.
+    passing = {st[0]: st[5] for st in quality._STAGES}
+    worse, compared = [], {}
+    for stage, (metric, mine) in ours.items():
+        if stage not in have:
+            continue
+        theirs = have[stage][1]
+        allowed = _allowance(metric, theirs, slack, noise.get(stage))
+        if stage in passing:
+            limit = passing[stage]
+            allowed = max(allowed, limit) if metric == "rel" else min(allowed, limit)
+        bad = bool(mine > allowed if metric == "rel" else mine < allowed)
+        compared[stage] = {"metric": metric, "port": mine, "framework": theirs,
+                           "noise": noise.get(stage), "allowed": allowed, "worse": bad}  # fmt: skip
+        if roles.get(stage) == "record":
+            continue  # written down (the audio waveform), never a reason to fail
+        if bad:
+            worse.append(f"{stage}: the port is {mine:.4g} {metric} from the reference, the "
+                         f"framework already {theirs:.4g} -- worse by more than the margin, and "
+                         f"outside the stage's pass limit (allowed {allowed:.4g})")  # fmt: skip
+    record["baseline"] = {"ran": True, "mode": mode, "framework_python": pre, "tried": tried,
+                          "stages": compared, "run_s": runs, "repeat": repeat,
+                          "verdict": "worse" if worse else "no worse than the framework"}  # fmt: skip
+    return worse
+
+
+def _timed(work: Path, py: str, steps: int, repeat: int, **arm_env) -> dict:
+    """One arm's speed run (generate.sh with X_FORGE_TIMED=1): its timing.json, or why not."""
+    import statistics
+
+    with tempfile.TemporaryDirectory() as out:
+        t0 = time.perf_counter()
+        done = subprocess.run(["bash", str(work / "generate.sh")], cwd=work,
+                              capture_output=True, text=True,
+                              env=_env(FRAMEWORK_PYTHON=py, OUT=out, X_FORGE_TIMED="1",
+                                       X_FORGE_TIMED_STEPS=str(steps),
+                                       X_FORGE_TIMED_REPEAT=str(repeat), **arm_env))  # fmt: skip
+        wall = round(time.perf_counter() - t0, 1)
+        if done.returncode != 0:
+            return {"ok": False, "wall_s": wall,
+                    "why": f"exit {done.returncode}: {done.stderr.strip()[-300:]}"}  # fmt: skip
+        try:
+            got = json.loads((Path(out) / "timing.json").read_text())
+        except (OSError, ValueError):
+            return {"ok": False, "wall_s": wall, "why": "generate.sh wrote no timing.json"}
+    reqs = [float(x) for x in got.get("requests_s") or [] if isinstance(x, (int, float))]
+    if not reqs:
+        return {"ok": False, "wall_s": wall, "why": "timing.json holds no timed request"}
+    return {"ok": True, "wall_s": wall, "median_s": round(statistics.median(reqs), 3),
+            "requests_s": reqs, "load_s": got.get("load_s"), "steps": got.get("steps"),
+            "settings": got.get("settings"),
+            "shape": {k: got.get(k) for k in ("frames", "height", "width", "precision")}}  # fmt: skip
+
+
+def _timing(args, work: Path, python: str, record: dict, extra: dict | None = None) -> None:
+    """How fast the port runs the mode, against what could run it without the port.
+
+    The check runs are 1 step and load-dominated, so their wall times say nothing about speed.
+    This runs each arm at the mode's own step count, the model loaded once, a warm-up first,
+    and compares the median timed request: the port against the reference arm (the model's
+    own code or the fallback -- what a user runs today for this mode), and against the
+    served mode it extends under the framework before the port (what the new mode costs
+    beside the one already there). Report only: a slow port is still a correct one.
+    """
+    steps = getattr(args, "timed_steps", None)
+    if not steps:
+        return
+    repeat = max(1, int(getattr(args, "timed_repeat", 2) or 2))
+    arms = {"port": _timed(work, python, steps, repeat)}
+    if getattr(args, "reference_arm", None):
+        arms["reference"] = _timed(work, python, steps, repeat, X_FORGE_NATIVE="1")
+    # The served mode that was the baseline (the first that ran), else the first named.
+    base = record.get("baseline") or {}
+    served = base.get("mode") if base.get("ran") else None
+    served = served or next(iter(_baseline_modes(args)), None)
+    if served:
+        pre = getattr(args, "framework_python", None) or python
+        arms["served_mode"] = _timed(work, pre, steps, repeat, X_FORGE_BASELINE="1",
+                                     X_FORGE_BASELINE_MODE=served)  # fmt: skip
+    # Further builds of the same port (``extra``: name -> interpreter), e.g. the port with an
+    # optimized kernel under it: each timed on the port's own path, like "port".
+    for name, py in (extra or {}).items():
+        arms[name] = _timed(work, py, steps, repeat)
+    out = {"steps": steps, "repeat": repeat, "arms": arms}
+    port = arms["port"].get("median_s")
+    for name, key in (("reference", "port_vs_reference"), ("served_mode", "port_vs_served_mode")):
+        other = arms.get(name, {}).get("median_s")
+        if port and other:
+            out[key] = round(other / port, 3)  # >1: the port is faster
+    ref = arms.get("reference", {}).get("median_s")
+    vs = {n: round(ref / a["median_s"], 3) for n, a in arms.items()
+          if n not in ("reference", "served_mode") and ref and a.get("median_s")}  # fmt: skip
+    if vs:
+        out["vs_reference"] = vs  # every build of the port against the reference, >1 faster
+    record["timing"] = out
+
+
+def _ability(args, work: Path, python: str, out: Path, cond: Path, record: dict) -> list[str]:
+    """Both checks of an ability port, each recorded under its own name.
+
+    The weak check (withhold the input, the output must change) runs on every port: it is
+    the only one always possible, and it alone catches a port that takes its input and
+    drops it. The strong one -- the same run on what can already run this mode, the
+    model's own implementation or the framework's fallback -- runs when the port says such
+    an arm exists. Both used to be written to the same ``check.json`` by two calls, and the
+    second, weak-only call erased the first: the A2V port was compared with the official
+    code and its record said only "the input is read".
+    """
+    problems = []
+    want = [k for k in (getattr(args, "outputs", None) or []) if k]
+    gone = _missing_outputs(out, want)
+    record["outputs"] = {"asked": want, "missing": gone}
+    if gone:
+        problems.append(
+            f"asked for {', '.join(want)} and generate.sh wrote no {', '.join(gone)}: "
+            + "; ".join(f"{k} is one of {', '.join(OUTPUT_ARTIFACTS[k])}" for k in gone)
+        )
+    settings = _settings_problems(args, out, record)
+    problems += settings
+    problems += _sound_problems(out, record)
+
+    weak = {}
+    problems += _by_conditioning(work, python, out, weak, cond)
+    record["conditioning"] = {
+        "verdict": (weak.get("quality") or {}).get("verdict"),
+        "reference": weak.get("reference"), "withheld": weak.get("withheld"),
+        "withheld_s": weak.get("withheld_s"),
+    }  # fmt: skip
+    record["quality"] = weak.get("quality")
+    record["reference"] = weak.get("reference")
+
+    arm = getattr(args, "reference_arm", None)
+    if not arm:
+        if getattr(args, "reference_unavailable", None):
+            _unvalidated(args, record, "no arm could run this mode")
+        if not problems:
+            _timing(args, work, python, record)  # the port alone, and the served mode if any
+        return problems
+    strong = {"patched_s": record.get("patched_s")}
+    found = _by_native(work, python, out, strong, getattr(args, "margin", None), missing="ability",
+                       repeat=max(1, int(getattr(args, "check_repeat", 1) or 1)))  # fmt: skip
+    # A mode that makes its own count from the one asked (an upsampler in time: 17 frames in,
+    # 33 out) is not a port that ignored the setting, when the reference made the same count.
+    kept = _settings_the_mode_explains(record, strong.get("reference_made") or {})
+    problems = [p for p in problems if p not in settings or p in kept]
+    # The baseline only excuses: a gap the strong check flags passes when the framework's own
+    # served mode is as far from the reference. It never fails a port the strong check
+    # passed -- a framework that is all but exact is no reason to fail a port inside the
+    # limits. A strong failure that nothing excuses (no baseline ran, or the port is worse
+    # than the framework) is the one the numbers alone cannot judge: rounding or a defect.
+    # The run hands that to the diagnose step ("diagnosable").
+    worse = _baseline(args, work, python, strong.get("quality") or {}, record)
+    if found and record.get("baseline", {}).get("ran") and not worse:
+        record["baseline"]["excused"] = found
+        found = []
+    elif found:
+        found = found + worse
+    elif worse:
+        record["baseline"]["ignored"] = (
+            "the strong check passed: the baseline can excuse a gap, never fail a port"
+        )
+    # The diagnose step takes what the fixed limits cannot settle: a strong failure, or a
+    # warn, that no baseline excuses. Not a reference that did not run (no distance: the
+    # judge fixes the arm), not an exact failure (an output missing, a setting ignored).
+    warned = (strong.get("quality") or {}).get("verdict") == "warn"
+    excused = bool(record.get("baseline", {}).get("excused")) or (
+        warned and record.get("baseline", {}).get("ran") and not worse)  # fmt: skip
+    record["reference_failed"] = bool(strong.get("reference_failed"))
+    record["diagnosable"] = (bool(found) or (warned and not excused)) and not problems and (
+        not record["reference_failed"])  # fmt: skip
+    record["needs_diagnosis"] = record["diagnosable"] and not found
+    record["official"] = {
+        "arm": arm, "verdict": (strong.get("quality") or {}).get("verdict"),
+        "native_s": strong.get("native_s"), "quality": strong.get("quality"),
+        "problems": found, "precision": strong.get("precision"),
+        "inspect": strong.get("inspect"),
+    }  # fmt: skip
+    record["native_s"] = strong.get("native_s")
+    record["validated"] = not found
+    record["reference"] = (f"{arm} ({record['official']['verdict']}); and the same run with "
+                           f"the input withheld ({record['conditioning']['verdict']})")  # fmt: skip
+    if not problems and not found:
+        _timing(args, work, python, record)
+    return problems + found
+
+
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
 
@@ -105,33 +639,93 @@ def _env(**extra) -> dict:
     return {**env, **extra}
 
 
+def _arm_precision(out: Path) -> dict | None:
+    """What an arm says it ran at ($OUT/arm.json: precision, weights), or None."""
+    try:
+        got = json.loads((Path(out) / "arm.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(got, dict):
+        return None
+    return {k: str(got[k]) for k in ("precision", "weights") if got.get(k) is not None} or None
+
+
+def _precision_record(port: Path, ref: Path) -> dict:
+    """The port's and the reference's precision, as each arm recorded it, and whether they
+    match. A reference at another precision differs from the port by that precision's error
+    as well, so a reader of the verdict has to know; "match" is None when an arm said
+    nothing."""
+    mine, theirs = _arm_precision(port), _arm_precision(ref)
+    match = None if mine is None or theirs is None else mine == theirs
+    return {"port": mine, "reference": theirs, "match": match}
+
+
 def _by_native(work: Path, python: str, patched: Path, record: dict,
-               margin: float | None = None, into: Path | None = None) -> list[str]:  # fmt: skip
-    """Judge an image or video patch against the framework's own torch path for the same op.
+               margin: float | None = None, into: Path | None = None, missing: str = "op",
+               repeat: int = 1) -> list[str]:  # fmt: skip
+    """Judge an image or video patch against what could already run the model.
 
     Writes ``quality.json`` into ``into``, else beside the patch: the artifacts generate.sh saved (the prompt
     embedding, the step-1 and final latents, the picture or the frames), stage by stage. The
     gate is the earliest stage present, since the sampling loop amplifies a difference the
-    further down you look. ``op_gain`` is the whole pipeline, native over patched.
+    further down you look. ``check_ratio`` is the two wall times of that pair -- load-dominated, not a speed figure.
     """
     from x_forge.frontend import quality
 
-    with tempfile.TemporaryDirectory() as nat:
+    with tempfile.TemporaryDirectory() as nat, tempfile.TemporaryDirectory() as more:
         native, native_s = _native(work, python, Path(nat))
         record["native_s"] = round(native_s, 1)
         if native.returncode != 0:
+            # The reference did not run: no distance was measured, so this goes back to the
+            # judge that built the arm, not to the diagnose step.
+            record["reference_failed"] = True
             return [
-                "the native run (X_FORGE_NATIVE=1: the framework's plain-torch path for this "
-                f"op) failed, so the patch has no reference: {native.stderr.strip()[-400:]}. "
+                "the native run (X_FORGE_NATIVE=1: what could already run this model) "
+                f"failed, so the patch has no reference: {native.stderr.strip()[-400:]}. "
                 "generate.sh must honour X_FORGE_NATIVE"
             ]
+        # Repeats: the reference again, which gives its run-to-run spread (the noise floor the
+        # compare and the baseline rule allow), and the port again, whose worst run is judged.
+        nats, ports = [Path(nat)], [patched]
+        for i in range(1, max(1, repeat)):
+            for arm, env, runs in (("reference", {"X_FORGE_NATIVE": "1"}, nats),
+                                   ("port", {}, ports)):  # fmt: skip
+                d = Path(more) / f"{arm}{i}"
+                d.mkdir()
+                again = subprocess.run(["bash", str(work / "generate.sh")], cwd=work,
+                                       capture_output=True, text=True,
+                                       env=_env(FRAMEWORK_PYTHON=python, OUT=str(d), **env))  # fmt: skip
+                if again.returncode != 0:
+                    record["reference_failed"] = arm == "reference"
+                    return [f"repeat {i + 1} of the {arm} run failed: "
+                            f"{again.stderr.strip()[-400:]}"]  # fmt: skip
+                runs.append(d)
+        record["repeat"] = len(nats)
+        record["precision"] = _precision_record(patched, Path(nat))
+        record["reference_made"] = _made_shape(Path(nat))
+        # NOT an op gain, and no longer reported as one. Both wall times come from the
+        # correctness run, which is X_FORGE_CHECK_STEPS steps (default 1) and includes
+        # loading the model, so for a model that loads for 30 s and computes for 5 s the
+        # ratio measures the load. Three runs reported such ratios as the patch's worth and
+        # all three were meaningless: sglang-pixart-sigma 0.945, sglang-ltx23-distilled
+        # 0.96, sglang-cogvideox-2b 1.038. A speed figure has to be a warm one at the
+        # measured workload, which is what --prove does later, per workload.
         if record.get("patched_s"):
-            record["op_gain"] = round(native_s / record["patched_s"], 3)
-        judged = quality.quality(into or work, {"A": [Path(nat)], "B": [patched]},
-                                 {"A": [Path(nat)], "B": [patched]},
+            record["check_ratio"] = round(native_s / record["patched_s"], 3)
+        judged = quality.quality(into or work, {"A": nats, "B": ports}, {"A": nats, "B": ports},
                                  margin=quality.MARGIN if margin is None else margin)  # fmt: skip
-        record["reference"] = f"the framework's plain-torch path ({judged['verdict']})"
+        # What X_FORGE_NATIVE=1 actually ran depends on what was missing, so the record has
+        # to say which: a patch that adds a whole architecture is referenced against the
+        # framework's generic diffusers backend, not against a plain-torch path for an op
+        # it does not have. Calling both "the plain-torch path" mislabelled the arm.
+        arm = {"model": "the framework's diffusers backend",
+               "ability": "the arm X_FORGE_NATIVE=1 runs (the model's own code or the fallback)"
+               }.get(missing, "the framework's plain-torch path")  # fmt: skip
+        record["reference"] = f"{arm} ({judged['verdict']})"
         record["quality"] = judged
+        if judged["verdict"] not in ("pass", "identical", "absent"):
+            # While both arms' outputs exist: what the diagnose step starts from.
+            record["inspect"] = _inspect(ports, nats, (into or work) / "inspect", judged)
         if judged["verdict"] == "absent":
             return [
                 "generate.sh saved nothing the check can compare. Write the prompt embedding, "
@@ -140,7 +734,7 @@ def _by_native(work: Path, python: str, patched: Path, record: dict,
             ]
         if judged["verdict"] in ("fail", "inconclusive"):
             return [
-                "the patched output does not match the framework's own torch path: "
+                f"the patched output does not match {arm}: "
                 + "; ".join(
                     f"{s['stage']} {s['verdict']} ({s['why']})"
                     for s in judged["stages"]
@@ -148,6 +742,23 @@ def _by_native(work: Path, python: str, patched: Path, record: dict,
                 )
             ]
     return []
+
+
+def _inspect(ports: list[Path], nats: list[Path], into: Path, judged: dict) -> str | None:
+    """inspect/ for a compare that did not pass: per output, where the gap is and its shape
+    (summary.json, sheets, README.md). None when it could not be written -- the check's
+    verdict never depends on it."""
+    import shutil
+
+    shutil.rmtree(into, ignore_errors=True)  # an earlier check's inspect/ is not this one's
+    try:
+        from x_forge.frontend import inspect_arms
+
+        inspect_arms.inspect(ports, nats, into, judged.get("stages"))
+    except Exception as exc:  # a helper for the diagnosis, not a gate
+        print(f"patch check: no inspect/ ({type(exc).__name__}: {exc})", file=sys.stderr)
+        return None
+    return str(into)
 
 
 def _quantized(work: Path, python: str, quant: str, prompt: str, n: int, args, score) -> dict:
@@ -277,6 +888,22 @@ def _build_problems(work: Path, meta: dict, repo: Path) -> list[str]:
     return []
 
 
+def _unvalidated(args, record: dict, where: str) -> dict:
+    """Record a run nobody judged, with the reason, and mark it as unvalidated.
+
+    A patch whose reference could not run is a legitimate outcome: the model's own
+    implementation needs more memory than the card has, or weights that are not published.
+    What is not legitimate is a record that reads like a checked one. ``reference`` carries
+    the reason and ``validated`` is false, so a later reader -- a PR, a prove run, a person
+    -- cannot mistake "nothing judged this" for "this passed".
+    """
+    why = str(getattr(args, "reference_unavailable", "") or "").strip()
+    record["reference"] = f"not run ({where}): {why}" if why else f"not run ({where})"
+    record["validated"] = False
+    record["timing"] = "absent: a reference the check could not run has no pair to time"
+    return record
+
+
 def check(args) -> tuple[list[str], dict]:
     """(problems, record) of the patch in ``args.dir``."""
     work = Path(args.dir).resolve()
@@ -336,11 +963,13 @@ def score(work: Path, meta: dict, python: str, args, record: dict,
     problems: list[str] = []
     # The candidate first, then the reference: generate.sh never sees what it is checked against.
     n, tol, prompt = args.min_match, args.tolerance, str(args.prompt_file or PROMPT)
-    with tempfile.TemporaryDirectory() as out:
+    ability = getattr(args, "missing", "op") == "ability"
+    with tempfile.TemporaryDirectory() as out, tempfile.TemporaryDirectory() as cond:
         t0 = time.perf_counter()
+        extra = {"X_FORGE_CONDITION_OUT": cond} if ability else {}
         run = subprocess.run(["bash", str(work / "generate.sh")], cwd=work,
                              env=_env(FRAMEWORK_PYTHON=python, OUT=out, BATCH=str(args.batch),
-                                      OUTPUT_LEN=str(n), PROMPT_FILE=prompt,
+                                      OUTPUT_LEN=str(n), PROMPT_FILE=prompt, **extra,
                                       **({} if args.input_len is None
                                          else {"INPUT_LEN": str(args.input_len)})),
                              capture_output=True, text=True)  # fmt: skip
@@ -353,9 +982,12 @@ def score(work: Path, meta: dict, python: str, args, record: dict,
             # plain-torch path for the same op, not transformers -- there is nothing to
             # teacher-force, but there is something to compare, and the op gain to measure.
             if getattr(args, "no_reference", False):
-                record.update(reference="skipped (--no-reference)")
+                _unvalidated(args, record, "--no-reference")
                 return problems
-            return _by_native(work, python, Path(out), record, getattr(args, "margin", None), into)
+            if ability:
+                return _ability(args, work, python, Path(out), Path(cond), record)
+            return _by_native(work, python, Path(out), record, getattr(args, "margin", None), into,
+                              getattr(args, "missing", "op"))  # fmt: skip
         if args.input_len is None:  # tokens are scored on the prompt they continue
             return ["generate.sh wrote tokens.json: pass --input-len to score them"]
         got = json.loads(got_path.read_text())
@@ -367,7 +999,8 @@ def score(work: Path, meta: dict, python: str, args, record: dict,
             # transformers reference -- there is no token to score in an image or a video.
             # So this says the patch builds and the model runs with it, and says NOTHING
             # about whether the output is right. Judge that yourself.
-            record.update(output=got, reference="skipped (--no-reference)")
+            record["output"] = got
+            _unvalidated(args, record, "--no-reference")
             return problems
 
         # The model's own reference runner, when transformers cannot load it (patch.json).
@@ -434,6 +1067,19 @@ def score(work: Path, meta: dict, python: str, args, record: dict,
         problems.append(f"tokens fall more than {tol} nat below transformers' best within the "
                         f"first {n}: worst per sequence {worst} ({len(got)} of {args.batch})")  # fmt: skip
     return problems
+
+
+def _precision_fact(p: dict | None) -> str | None:
+    """One line for PR.md: each arm's precision, and a mismatch said in words."""
+    if not p or (p.get("port") is None and p.get("reference") is None):
+        return None
+
+    def one(x):
+        return ", ".join(f"{k} {v}" for k, v in x.items()) if x else "not recorded"
+
+    line = f"{one(p.get('port'))} / {one(p.get('reference'))}"
+    return line + (" -- DIFFERENT: the reference adds its own precision's error"
+                   if p.get("match") is False else "")  # fmt: skip
 
 
 def _steps_facts(s: dict | None) -> dict:
@@ -525,8 +1171,22 @@ def run(args) -> int:
         "tolerance (nat)": record.get("tolerance"), "tokens checked per sequence": record.get("required"),
         "worst gap per sequence (nat)": record.get("worst"), "judged in": record.get("judge"),
         "transformers": record.get("transformers"), "quality": quality.get("verdict"),
-        "patched run (s)": record.get("patched_s"), "native run (s)": record.get("native_s"),
-        "op gain (native / patched)": record.get("op_gain"),
+        "strong check (reference arm)": (record.get("official") or {}).get("arm"),
+        "strong check verdict": (record.get("official") or {}).get("verdict"),
+        "precision, port / reference": _precision_fact((record.get("official") or {}).get("precision")),
+        "weak check (input withheld)": (record.get("conditioning") or {}).get("verdict"),
+        "baseline (framework before the port)": (
+            f"{record['baseline'].get('mode')}: {record['baseline'].get('verdict')}"
+            if (record.get("baseline") or {}).get("ran")
+            else (record.get("baseline") or {}).get("why")),
+        "weak check run": (record.get("conditioning") or {}).get("withheld"),
+        "outputs asked / missing": (
+            f"{', '.join(record['outputs']['asked']) or '-'} / "
+            f"{', '.join(record['outputs']['missing']) or 'none'}"
+            if record.get("outputs") else None),
+        "check run, patched (s)": record.get("patched_s"),
+        "check run, reference (s)": record.get("native_s"),
+        "check ratio (load-dominated, not a speed figure)": record.get("check_ratio"),
         **_quantized_facts(record.get("quantized")),
         **_steps_facts(record.get("steps")),
         "check": "FAIL" if problems else "PASS",
@@ -534,7 +1194,12 @@ def run(args) -> int:
     if record.get("head") and not measured_pr(work / "PR.md", facts):
         problems.append("no PR.md: write the pull-request description beside patch.json")
     record["pass"] = not problems
-    (work / "check.json").write_text(json.dumps(record, indent=1) + "\n")
+    # A numpy scalar anywhere in the record (a compare's value, or a bool made from two) must
+    # not lose the record: this file is the verdict, written after the whole port is paid for.
+    (work / "check.json").write_text(
+        json.dumps(record, indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+        + "\n"
+    )
     for p in problems:
         print(f"patch check: FAIL {p}")
     if not problems:
@@ -544,9 +1209,7 @@ def run(args) -> int:
             how = (f"tokens within {record['tolerance']} nat of transformers "
                    f"(worst {max(record['worst'])})")  # fmt: skip
         elif record.get("quality"):
-            how = f"output matches {record['reference']}" + (
-                f"; op gain x{record['op_gain']}" if record.get("op_gain") else ""
-            )
+            how = f"output matches {record['reference']}"
         else:
             how = (
                 "the model runs under the patch; its output was NOT checked "

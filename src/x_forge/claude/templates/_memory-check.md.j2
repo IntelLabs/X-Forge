@@ -1,0 +1,11 @@
+{#- Before any model is loaded. Included by the port, judge and capture prompts. -#}
+MEMORY, BEFORE THE FIRST LOAD -- of any model, and of every other implementation you run
+beside it (a reference arm, a fallback). It takes a minute and loads nothing: add up the
+checkpoint part by part from its file sizes and the safetensors headers (the stored dtype),
+work out what each part is at the dtype it will run, and compare that with this node's free
+host memory (`free -g`) and the card's memory. Plan the load so neither is exceeded at its
+peak: a loader that reads a part at its stored dtype and then casts holds both copies at
+once, and an fp32 checkpoint run in bf16 is twice its running size on the way in. The two
+failures are not alike. Out of card memory is an error you can read and act on; out of
+host memory kills the whole job -- you included -- with nothing to read. Put the numbers in
+"notes".

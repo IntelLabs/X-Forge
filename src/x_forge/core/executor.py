@@ -79,6 +79,62 @@ def _host_call(fn: Callable, model, inputs) -> PreparedCall:
     return PreparedCall(fn, list(inputs))
 
 
+# What a call may leave allocated on the device and still count as keeping nothing. Not zero:
+# an allocator rounds, and a library may hold a small workspace it reuses.
+RETAINED_SLACK_BYTES = 1 << 20
+
+
+def _allocated(device: str) -> int | None:
+    """Bytes the framework's allocator holds in live tensors on *device*, or None (CPU)."""
+    kind = torch.device(device).type
+    backend = getattr(torch, kind, None)
+    if kind not in ("xpu", "cuda") or backend is None or not hasattr(backend, "memory_allocated"):
+        return None
+    backend.synchronize()
+    return int(backend.memory_allocated())
+
+
+def retained_bytes(fn: Callable, args: tuple, device: str, calls: int = 3) -> int | None:
+    """Device memory *calls* calls of *fn* leave allocated once their outputs are freed.
+
+    A kernel can win its benchmark by converting a weight at its first call and keeping the
+    converted copy beside the original: every later call is faster, and the model runs out
+    of memory. Twice on LTX-2.5 (12-09) such a copy, a bf16 or re-laid-out weight kept per
+    parameter, filled the card under weight offload -- 26.4 GB and 20.3 GB -- found only
+    when the whole model ran, hours later. Converting once at load (``Model.__init__`` here,
+    the framework's load hook in the port) and replacing the weight keeps nothing, and
+    neither does converting at each call; this measures which of those a kernel did.
+    """
+    import gc
+
+    before = _allocated(device)
+    if before is None:
+        return None
+    for _ in range(calls):
+        out = fn(*args)
+        del out
+    gc.collect()
+    after = _allocated(device)
+    return max(0, after - before)
+
+
+def retained_problem(original: int | None, optimized: int | None) -> str | None:
+    """Why the optimized arm keeps too much between calls, or None."""
+    if optimized is None:
+        return None
+    extra = optimized - (original or 0)
+    if extra <= RETAINED_SLACK_BYTES:
+        return None
+    return (
+        f"MEMORY: the optimized kernel keeps {extra / 2**20:.1f} MiB on the device between "
+        f"calls that the baseline does not ({optimized / 2**20:.1f} MiB against "
+        f"{(original or 0) / 2**20:.1f} MiB, outputs freed). A weight converted at the first "
+        "call and kept beside the original is a second copy of the model's weights: under "
+        "weight offload it fills the card. Convert it once in Model.__init__ (the load step) "
+        "and replace the original, or convert it at each call; keep nothing between calls."
+    )
+
+
 @dataclass
 class ComparisonResult:
     """Result of comparing original vs optimized kernel performance."""
@@ -521,8 +577,9 @@ class KernelBenchExecutor:
                 _host_call(fn, _model, inputs) if torch.device(self.device).type == "cpu" else None
             )
 
-            # Run once to check for errors
+            # Run once to check for errors, measuring what the calls keep allocated.
             try:
+                retained = retained_bytes(fn, tuple(inputs), self.device)
                 output = fn(*inputs)
             except Exception as e:
                 return ExecutionResult(
@@ -566,6 +623,7 @@ class KernelBenchExecutor:
                 execution_time_ms=time_us / 1000,  # Convert to ms
                 tflops=tflops,
                 output_correct=output_correct,
+                retained_bytes=retained,
             )
 
         except Exception as e:
@@ -819,6 +877,16 @@ class KernelBenchExecutor:
                 feedback_message=f"FAILURE: Optimized kernel failed: {optimized_result.error_message}",
             )
 
+        problem = retained_problem(original_result.retained_bytes, optimized_result.retained_bytes)
+        if problem:
+            return ComparisonResult(
+                original_time_us=original_result.execution_time_ms * 1000,
+                optimized_time_us=0.0,
+                speedup=0.0,
+                optimized_correct=False,
+                feedback_message=problem,
+            )
+
         # Calculate times and speedup
         original_time_us = original_result.execution_time_ms * 1000
         optimized_time_us = optimized_result.execution_time_ms * 1000
@@ -958,6 +1026,27 @@ class KernelBenchExecutor:
                     self.atol,
                     spec_workload,
                 )
+                # Before validate: its calls would fill a cache, and a full cache keeps nothing
+                # new. What each arm's own calls keep, from a fresh build.
+                kept = {}
+                for arm in ("original", "optimized") if _allocated(self.device) is not None else ():
+                    model = getattr(workload, arm)
+                    call = workload.prepare_call(model)
+                    try:
+                        kept[arm] = retained_bytes(call, tuple(call.inputs), self.device)
+                    finally:
+                        call.reset()  # validate compares the initial buffers
+                        model.cpu()
+                    del call
+                problem = retained_problem(kept.get("original"), kept.get("optimized"))
+                if problem:
+                    return ComparisonResult(
+                        original_time_us=0.0,
+                        optimized_time_us=0.0,
+                        speedup=0.0,
+                        optimized_correct=False,
+                        feedback_message=problem,
+                    )
                 workload.validate()
                 verdict, note = None, ""
                 interleaved = torch.device(self.device).type in ("xpu", "cuda", "cpu")

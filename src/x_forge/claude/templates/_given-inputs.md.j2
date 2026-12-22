@@ -1,0 +1,14 @@
+{#- The run's input files by kind. Included by the port, judge and capture prompts. -#}
+{%- set kinds = [("image", input_images | default(none)), ("sound file", input_audios | default(none)),
+                 ("video", input_videos | default(none)), ("mask", input_masks | default(none))] -%}
+{%- set given = kinds | rejectattr("1", "none") | rejectattr("1", "false") | list -%}
+{%- if given %}
+The run's input files, by kind -- one request, and the mode reads **every one** of them:
+{% for kind, paths in given %}{% for p in paths %}
+ - {{ kind }}: {{ p }}
+{%- endfor %}{% endfor %}
+{% if input_masks | default(none) %}A mask says which region to generate (white) and which to keep (black). It is its own
+input of the mode, not a video or an image to condition on.
+{% endif %}An input that reaches the request but changes nothing is dropped, not served: each one has
+to make a difference of its own.
+{% endif %}

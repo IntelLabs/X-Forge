@@ -1,2 +1,5 @@
-{{ answer }} is not written yet. Wait for the work you started -- check it is still running
+{% if over is defined and over %}This step has used its ${{ over }} limit. Start nothing new. Write {{ answer }} now, with
+what you have measured and what is still open, in the form the task asked for.
+{% else %}{{ answer }} is not written yet. Wait for the work you started -- check it is still running
 and restart it if it died -- and stop only once {{ answer }} is written.
+{% endif %}

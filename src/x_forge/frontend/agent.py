@@ -13,6 +13,20 @@ from pathlib import Path
 
 TIMEOUT = int(os.environ.get("X_FORGE_AGENT_TIMEOUT", 6 * 3600))
 RESUMES = int(os.environ.get("X_FORGE_AGENT_RESUMES", 5))
+LAST_TURNS = 15  # the one resume a step over its cost limit gets, to write its answer
+
+
+def _spent(text: str) -> float | None:
+    """The session's cost so far, from the last result line in ``text`` (claude prints
+    ``total_cost_usd``, summed over resumes); None when the backend prints none."""
+    cost = None
+    for line in text.splitlines():
+        if '"total_cost_usd"' in line:
+            try:
+                cost = float(json.loads(line)["total_cost_usd"])
+            except (ValueError, KeyError, TypeError):
+                pass
+    return cost
 
 
 class AgentTimeout(RuntimeError):
@@ -20,11 +34,17 @@ class AgentTimeout(RuntimeError):
 
 
 def run(template: str, context: dict, cwd: Path, answer: str, python: str, max_turns: int) -> dict:
-    """Run ``template`` as a session in ``cwd``; return the JSON it wrote to ``answer``."""
+    """Run ``template`` as a session in ``cwd``; return the JSON it wrote to ``answer``.
+
+    ``context["max_usd"]`` (a step's cost limit, never rendered into a prompt): past it, no more open-ended resumes -- one last short one, told to write
+    its answer with what it has. A judge once spent five hours and $46 searching alone for
+    a gap it could not close; the step after it is the one built to find such a cause."""
     from x_forge import agent_cli as agents
     from x_forge.claude.render import render
     from x_forge.config import get_config
 
+    context = dict(context)
+    max_usd = context.pop("max_usd", None)
     backend, config = agents.get(), get_config()
     backend.path()
     cwd.mkdir(parents=True, exist_ok=True)
@@ -47,8 +67,9 @@ def run(template: str, context: dict, cwd: Path, answer: str, python: str, max_t
     log_path, deadline = cwd / "session.log", time.monotonic() + TIMEOUT
     cmd = backend.start(prompt, max_turns, config, extra, agents.SESSION)
     groups: list[int] = []  # every session's process group, for the work it detached
+    last = False
     try:
-        for _ in range(1 + RESUMES):
+        for i in range(2 + RESUMES):  # one more for the last, short resume
             start = log_path.stat().st_size if log_path.is_file() else 0
             with open(log_path, "a") as log:
                 # Own process group, so the detached builds it started can be killed.
@@ -72,6 +93,16 @@ def run(template: str, context: dict, cwd: Path, answer: str, python: str, max_t
             session, failed, why = backend.parse(text, proc.returncode)
             if failed or not session:
                 raise RuntimeError(f"agent stopped: {why[:300]} (see {log_path})")
+            spent = _spent(log_path.read_text(errors="replace"))
+            if last:
+                raise RuntimeError(f"agent stopped: over its ${max_usd:g} limit, no {answer}")
+            if max_usd is not None and spent is not None and spent >= max_usd:
+                last = True
+                resume = render("frontend-resume.md.j2", answer=answer, over=max_usd)
+                cmd = backend.resume(session, resume, LAST_TURNS, config, extra, agents.SESSION)
+                continue
+            if i >= RESUMES:
+                break
             resume = render("frontend-resume.md.j2", answer=answer)
             cmd = backend.resume(session, resume, max_turns, config, extra, agents.SESSION)
     finally:

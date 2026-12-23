@@ -1202,50 +1202,82 @@ def test_a_command_given_an_empty_environment_gets_only_the_marker(monkeypatch):
     assert [n for n in names if n.startswith("X_FORGE_RUN_GROUP_")]
 
 
+class _DeviceBytes:
+    """A stand-in for the device allocator: bytes of live fake "device" buffers."""
+
+    def __init__(self):
+        self.held = 0
+        me = self
+
+        class Buffer:
+            """Held on the device from its making; a copy of a module is made on the host and
+            held once the module is moved (``Module.to``)."""
+
+            def __init__(self, nbytes, held=True):
+                self.nbytes, self.held = nbytes, False
+                if held:
+                    self.place()
+
+            def place(self):
+                if not self.held:
+                    self.held, me.held = True, me.held + self.nbytes
+
+            def __deepcopy__(self, memo):
+                return Buffer(self.nbytes, held=False)
+
+            def __del__(self):
+                if self.held:
+                    me.held -= self.nbytes
+
+        self.Buffer = Buffer
+
+
 @pytest.mark.parametrize(
-    "how, keeps",
-    [("at_each_call", False), ("replaced_at_load", False), ("kept_beside_at_first_call", True)],
+    "how, fails",
+    [
+        ("kept_beside_at_first_call", True),
+        ("kept_beside_at_load", True),
+        ("replaced_at_load", False),
+        ("at_each_call", False),
+        ("shared_scratch", False),
+    ],
 )
-def test_a_kernel_that_keeps_a_weight_copy_between_calls_fails_the_benchmark(
-    monkeypatch, how, keeps
-):
-    """Twice on LTX-2.5 (12-09) a winning kernel converted its weight at the first call and
-    kept the copy beside the original: faster in the benchmark, out of device memory in the
-    model under weight offload (26.4 GB and 20.3 GB), found hours later in the proof. The
-    benchmark now measures what the calls leave allocated. Converting at each call keeps
-    nothing; converting once at load (``__init__``) and replacing the weight keeps nothing
-    new; only the kept copy fails, with a message that says what to do instead.
-    """
+def test_what_one_more_layer_costs_the_trial_decides_the_memory_check(monkeypatch, how, fails):
+    """What belongs to a layer (its weight, or a copy the kernel keeps of it) is paid again
+    for every layer, and weight offload never frees a kept copy; a buffer shared by every call
+    is paid once. The benchmark builds each arm twice, as two layers with their own weights,
+    and compares what the second costs: only a copy kept per weight fails."""
     import torch
 
     from x_forge.core import executor as ex
 
-    device_bytes = [0]  # a stand-in for the device allocator: bytes of live "device" tensors
-
-    class Weight:
-        def __init__(self, nbytes):
-            self.nbytes = nbytes
-            device_bytes[0] += nbytes
-
-        def __del__(self):
-            device_bytes[0] -= self.nbytes
-
-    monkeypatch.setattr(ex, "_allocated", lambda device: device_bytes[0])
+    dev = _DeviceBytes()
+    monkeypatch.setattr(ex, "_allocated", lambda device: dev.held)
+    shared = {}
 
     def compile_module(self, code):
         class Model(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.weight = Weight(64 << 20)
+                self.weight = dev.Buffer(64 << 20)
                 if code == "trial" and how == "replaced_at_load":
-                    self.weight = Weight(64 << 20)  # the converted one; the original is freed
+                    self.weight = dev.Buffer(32 << 20)  # converted, the original freed
+                if code == "trial" and how == "kept_beside_at_load":
+                    self.packed = dev.Buffer(64 << 20)
+
+            def to(self, *args, **kwargs):
+                for v in vars(self).values():
+                    if isinstance(v, dev.Buffer):
+                        v.place()
+                return super().to(*args, **kwargs)
 
             def forward(self, values):
                 if code == "trial" and how == "at_each_call":
-                    scratch = Weight(64 << 20)  # noqa: F841 -- freed when the call returns
-                if code == "trial" and how == "kept_beside_at_first_call":
-                    if not hasattr(self, "packed"):
-                        self.packed = Weight(64 << 20)
+                    scratch = dev.Buffer(64 << 20)  # noqa: F841 -- freed when the call returns
+                if code == "trial" and how == "kept_beside_at_first_call" and not hasattr(self, "packed"):
+                    self.packed = dev.Buffer(64 << 20)
+                if code == "trial" and how == "shared_scratch" and "scratch" not in shared:
+                    shared["scratch"] = dev.Buffer(256 << 20)  # one for every layer
                 return values + 1
 
         return SimpleNamespace(Model=Model, get_inputs=lambda: [torch.ones(2)])
@@ -1254,26 +1286,57 @@ def test_a_kernel_that_keeps_a_weight_copy_between_calls_fails_the_benchmark(
     executor._compile_module = compile_module.__get__(executor)
     executor.time = Mock(return_value=10.0)
     result = executor.compare_reference_workload("reference", "baseline", "trial")
-    if keeps:
+    if fails:
         assert result.optimized_correct is False and result.speedup == 0.0
         msg = result.feedback_message
-        assert msg.startswith("MEMORY: the optimized kernel keeps 64.0 MiB"), msg
-        assert "Convert it once in Model.__init__" in msg and "keep nothing between calls" in msg
+        assert msg.startswith("MEMORY: one more layer costs the optimized kernel 64.0 MiB more"), msg
+        assert "Convert once in Model.__init__" in msg and "split-K scratch" in msg
     else:
         assert result.optimized_correct is not False, result.feedback_message
         assert "MEMORY" not in result.feedback_message
 
 
-def test_retained_memory_is_measured_only_where_the_device_counts_it(monkeypatch):
+@pytest.mark.parametrize("keeps", [False, True])
+def test_a_plain_function_kernel_is_given_a_second_layer_as_copied_inputs(monkeypatch, keeps):
+    """A kernel file with no Model class takes its weight as an input: the second layer is
+    the same inputs as other tensors, so a cache keyed by the weight tensor grows with it."""
+    import torch
+
+    from x_forge.core import executor as ex
+
+    dev = _DeviceBytes()
+    monkeypatch.setattr(ex, "_allocated", lambda device: dev.held)
+    cache = {}
+
+    def kernel(x, w):
+        if keeps and id(w) not in cache:
+            cache[id(w)] = (w, dev.Buffer(w.numel() * w.element_size()))
+        return x + 1
+
+    def plain(x, w):
+        return x + 1
+
+    x, w = torch.ones(4), torch.ones(1 << 20)
+    executor = ex.KernelBenchExecutor(device="cpu")
+    orig = executor._layer_cost(None, None, None, plain, None, [x, w], None)
+    opt = executor._layer_cost(None, None, None, kernel, None, [x, w], None)
+    weight = (1 << 20) * 4 + 16
+    assert orig[1] == weight and opt[1] == weight
+    problem = ex.retained_problem(orig[0], opt[0], orig[1])
+    assert (problem is not None) == keeps, problem
+
+
+def test_the_layer_check_is_skipped_where_the_device_counts_no_memory():
     """On a CPU there is no allocator count: nothing is measured and nothing fails."""
     from x_forge.core import executor as ex
 
     calls = []
-    assert ex.retained_bytes(lambda: calls.append(1), (), "cpu") is None and not calls
+    assert ex.layer_cost(lambda: calls.append(1), lambda: calls.append(2), "cpu") is None and not calls
     assert ex.retained_problem(None, None) is None
-    assert ex.retained_problem(0, ex.RETAINED_SLACK_BYTES) is None  # allocator rounding
-    assert ex.retained_problem(5 << 20, 5 << 20) is None  # the baseline keeps as much
-    assert "MEMORY" in ex.retained_problem(0, 8 << 20)
+    assert ex.retained_problem(5 << 20, 5 << 20, 100 << 20) is None  # the baseline pays as much
+    assert ex.retained_problem(0, 4 << 20, 100 << 20) is None  # within 5% of the weights
+    assert "MEMORY" in ex.retained_problem(0, 8 << 20, 100 << 20)
+    assert "MEMORY" in ex.retained_problem(0, 1 << 20, 0)  # tiny weights: a small floor
 
 
 @pytest.mark.parametrize("dsl", ["sycl", "triton"])
@@ -1294,7 +1357,7 @@ def test_the_optimizer_and_the_port_convert_a_weight_once_at_load_and_replace_it
     assert "in `Model.__init__` here, which is the load step" in claude_md
     assert "`process_weights_after_loading`" in claude_md
     assert "convert it at each call instead" in claude_md
-    assert "fails a trial that keeps more than the baseline (`MEMORY:`)" in claude_md
+    assert "one more layer costs more device memory than it costs the baseline (`MEMORY:`)" in claude_md
     port_back = " ".join((ws / ".claude" / "agents" / "port-back.md").read_text().split())
     assert "## A weight the winner converts" in port_back
     assert "never a cache keyed by the tensor" in port_back

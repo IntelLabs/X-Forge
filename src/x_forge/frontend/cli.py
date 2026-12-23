@@ -712,7 +712,7 @@ def capture(
                 return 1, python
         check = ["patch", "check", str(work), "--repos", str(repos), "--framework-python",
                  python, "--model", a.model, "--batch", str(a.batch),
-                 "--missing", got["unsupported"]]  # fmt: skip
+                 "--missing", check_missing(got["unsupported"])]  # fmt: skip
         if a.workload == "text":
             check += ["--input-len", str(a.input_len)]
         # An image or a video has no token to teacher-force, but it still has a reference:
@@ -875,7 +875,12 @@ def _port_rounds(a, python: str, work: Path, vctx: dict, check: list, problems: 
                       "diagnosis", file=sys.stderr)  # fmt: skip
             return code
         if n > rounds:
-            break
+            # --port-rounds 0: no diagnosis and no judge round. The check's own verdict
+            # stands -- a warn it passed is accepted, a failure stays one.
+            print("port: --port-rounds 0, so the check's verdict stands: "
+                  + ("passed with a gap no diagnosis looked at" if code == 0 else "failed"),
+                  file=sys.stderr if code else sys.stdout, flush=True)  # fmt: skip
+            return code
         got, ddir = None, None
         if rec.get("diagnosable"):
             diagnosed += 1
@@ -888,11 +893,13 @@ def _port_rounds(a, python: str, work: Path, vctx: dict, check: list, problems: 
                    "reference_arm": (rec.get("official") or {}).get("arm")}  # fmt: skip
             print(f"port: the check leaves a gap no baseline excuses; a diagnose session "
                   f"measures its cause (round {n} of {rounds}, {ddir})", flush=True)  # fmt: skip
+            started = time.time()
             got = _agent("port-diagnose", "frontend-port-diagnose.md.j2", ctx, ddir,
                          "diagnosis.json", python, turns)  # fmt: skip
             refused = ["the diagnose session gave no answer"] if got is None else (
                 diagnosis_problems(got, [ddir, work], _json_or_empty(
-                    Path(ctx["inspect"]) / "summary.json") if ctx["inspect"] else {}))  # fmt: skip
+                    Path(ctx["inspect"]) / "summary.json") if ctx["inspect"] else {},
+                    since=started))  # fmt: skip
             verdict = "fail" if refused else got["verdict"]
             (ddir / "verdict.json").write_text(json.dumps(
                 {"verdict": verdict, "refused": refused, "check_problems": problems},
@@ -952,7 +959,10 @@ def _time_accepted(a, work: Path, rec: dict, python: str, vctx: dict) -> None:
     args = SimpleNamespace(timed_steps=a.steps, timed_repeat=2,
                            reference_arm=(rec.get("official") or {}).get("arm"),
                            baseline_mode=list(vctx.get("baseline_modes") or []),
-                           framework_python=getattr(a, "framework_python", None))  # fmt: skip
+                           # The stack before the port, as the check ran the served mode on:
+                           # --framework-python may be unset (a venv the run built) or older
+                           # than the stack earlier patches of this run left.
+                           framework_python=python)  # fmt: skip
     port_python = _json_or_empty(work / "patch.json").get("python") or python
     print(f"port: timing the accepted port at {a.steps} step(s)", flush=True)
     patch_skill._timing(args, work, port_python, rec)
@@ -966,6 +976,16 @@ def _check_gaps(rec: dict) -> list[str]:
         for s in stages
         if s.get("verdict") in ("warn", "fail", "inconclusive")
     ] or ["see check.json"]
+
+
+def check_missing(kind) -> str:
+    """The ``patch check --missing`` value for what the capture reported missing.
+
+    The check accepts model, op and ability. A capture can report other kinds -- a number
+    format on a framework with no upstream is patched too -- and those are judged like a
+    missing op, as they were before the flag existed; passing them through verbatim makes
+    the check refuse its own arguments on every round."""
+    return kind if kind in ("model", "op", "ability") else "op"
 
 
 def _note_missing(work: Path, kind, what, reason) -> None:
@@ -994,7 +1014,7 @@ def _list_modes(run_dir: Path, answer: dict, fit: list[dict], given, wanted) -> 
     return text
 
 
-def swept_abilities(a, run_dir: Path, turns: int) -> int:
+def swept_abilities(a, run_dir: Path, turns: int, framework_python: str | None = None) -> int:
     """0, having set ``a.abilities`` when a sweep was wanted and is now on disk.
 
     Default for a vision run that names the framework's source: what the framework serves of
@@ -1012,6 +1032,8 @@ def swept_abilities(a, run_dir: Path, turns: int) -> int:
         return 0
     from x_forge.frontend.abilities import cache_path
 
+    # The interpreter the run resolved: --framework-python, or the venv the run built.
+    framework_python = framework_python or a.framework_python
     reference = getattr(a, "reference", None)
     reference_repo = getattr(a, "reference_repo", None)
     cached = cache_path(CACHE, a.model, a.framework, a.target, reference or "")
@@ -1021,7 +1043,7 @@ def swept_abilities(a, run_dir: Path, turns: int) -> int:
 
         roots = _sweep_roots(cached.parent / cached.stem, reference, Path("repos"), a.target)
         bad = name_problems(json.loads(cached.read_text()),
-                            name_roots(roots, a.framework_python))  # fmt: skip
+                            name_roots(roots, framework_python))  # fmt: skip
         if bad:
             # Written before mode names were entry points: names nobody can name ahead.
             stale = cached.with_suffix(".unnamed.json")
@@ -1032,7 +1054,7 @@ def swept_abilities(a, run_dir: Path, turns: int) -> int:
         print(f"run: the ability sweep is cached -- {cached}", flush=True)
     else:
         sweep = ["abilities", "-o", str(cached.parent / cached.stem), "--model", a.model,
-                 "--framework", a.framework, "--framework-python", a.framework_python,
+                 "--framework", a.framework, "--framework-python", framework_python,
                  "--target", a.target, "--max-turns", str(turns)]  # fmt: skip
         if reference:
             sweep += ["--reference", reference]
@@ -1078,6 +1100,15 @@ def port(a, python: str, run_dir: Path, turns: int, repos: Path) -> tuple[int, s
     wrote = _json_or_empty(work / "patched.json")
     split_pending = wrote.get("phase") == "write" and not (work / "validated.json").is_file()
     recheck = False
+    # A port folder holds one mode's port. Resumed with another --mode, the paths below would
+    # hand the capture (or the judge) the earlier mode's patch under the new mode's name.
+    earlier = _json_or_empty(work / "missing.json")
+    if (getattr(a, "ability", None) and earlier.get("kind") == "mode" and earlier.get("what")
+            and str(earlier["what"]) != str(a.ability).strip()
+            and ((work / "patch.json").is_file() or (work / "patched.json").is_file())):
+        print(f"port: {work} holds the port of {earlier['what']!r}, not {a.ability!r}: use "
+              "another run directory for another mode", file=sys.stderr)  # fmt: skip
+        return 1, python
     if (work / "patch.json").is_file() and not split_pending:
         # Already ported in an earlier run of this directory: one session, or both halves.
         # The step count it was ported for still holds, or the capture runs another workload.
@@ -1202,7 +1233,20 @@ def port(a, python: str, run_dir: Path, turns: int, repos: Path) -> tuple[int, s
     patch = _json_or_empty(work / "patch.json")
     from x_forge.frontend.abilities import checked_outputs
 
+    # What the run's check is told beyond the arms: the prompt, the precision and the
+    # settings the user gave. The judge runs the same flags, or it passes a check that the
+    # run's then fails on a setting it was never shown -- an exact failure no round fixes.
+    settings: list[str] = []
+    if "prompts" in context["inputs"]:
+        settings += ["--prompt-file", context["inputs"]["prompts"]["file"]]
+    if str(context["precision"]).startswith(("float", "bfloat")):
+        settings += ["--precision", context["precision"]]
+    if a.workload == "vision":
+        for name in ("frames", "height", "width"):
+            if getattr(a, name, None):
+                settings += [f"--{name}", str(getattr(a, name))]
     vctx = {**context, "handoff": json.dumps(wrote.get("handoff") or {}, indent=1),
+            "check_settings": shlex.join(settings),
             "outputs": checked_outputs(a),
             "baseline_mode": baselines[0] if baselines else None,
             "baseline_modes": baselines,
@@ -1231,10 +1275,7 @@ def port(a, python: str, run_dir: Path, turns: int, repos: Path) -> tuple[int, s
     # Not --no-reference: an ability has no arm that could run it before, but it does have a
     # gate -- `patch check --missing ability` runs generate.sh with X_FORGE_CONDITION=0, the
     # same workload without the new input, and fails a patch whose output does not change.
-    if "prompts" in context["inputs"]:
-        check += ["--prompt-file", context["inputs"]["prompts"]["file"]]
-    if str(context["precision"]).startswith(("float", "bfloat")):
-        check += ["--precision", context["precision"]]
+    check += settings
     # The agent says when nothing on this card could judge its patch, and why. The flow goes
     # on -- an unjudgeable ability is still worth having -- but the record carries the reason
     # and validated=false, so it cannot later be read as a patch that passed.
@@ -1257,12 +1298,9 @@ def port(a, python: str, run_dir: Path, turns: int, repos: Path) -> tuple[int, s
     # (the check runs are 1 step and load-dominated). Report only, recorded in check.json.
     if a.workload == "vision" and getattr(a, "steps", None):
         check += ["--timed-steps", str(a.steps)]
-    # The settings the user gave, checked on the port's own output: a mode that takes the
-    # frame count but is not given it derives one, and the capture refuses that hours later.
-    if a.workload == "vision":
-        for name in ("frames", "height", "width"):
-            if getattr(a, name, None):
-                check += [f"--{name}", str(getattr(a, name))]
+    # The settings the user gave (in ``settings``, above) are checked on the port's own
+    # output: a mode that takes the frame count but is not given it derives one, and the
+    # capture refuses that hours later.
     problems: list = []
     code = _tool(python, *check, problems=problems)
     if _port_rounds(a, python, work, vctx, check, problems, turns, code) != 0:
@@ -2483,7 +2521,7 @@ def _main(argv: list[str]) -> int:
         if not prompts.is_file() or prompts.read_bytes() != Path(a.prompt_file).read_bytes():
             shutil.copyfile(a.prompt_file, prompts)
         a.inputs = {"prompts": {"file": str(prompts), "sha256": _sha256(prompts)}}
-    code = swept_abilities(a, run_dir, turns)
+    code = swept_abilities(a, run_dir, turns, framework_python)
     if code:
         return code
     if (getattr(a, "ability", None) or getattr(a, "abilities", None)) and not (

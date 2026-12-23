@@ -487,7 +487,8 @@ def cache_path(cache, model: str, framework: str, target: str, reference: str) -
     return Path(cache) / "abilities" / f"{name}.json"
 
 
-def diagnosis_problems(d: dict, roots, inspected: dict | None = None) -> list[str]:
+def diagnosis_problems(d: dict, roots, inspected: dict | None = None,
+                       since: float | None = None) -> list[str]:  # fmt: skip
     """Why a diagnose answer cannot be acted on; empty when it can.
 
     Its verdict is "pass", "unproven" or "fail", with a cause 1-5 that fits it: "pass" only
@@ -498,6 +499,11 @@ def diagnosis_problems(d: dict, roots, inspected: dict | None = None) -> list[st
     saved results may be among its tests, but the judge is what is being checked. And
     "unproven" stands only where ``inspected`` (inspect/summary.json) found no structure in
     the gap: a shift, an offset or a gap in one place is a lead, not a look-alike.
+
+    ``since``: when the diagnose session started. Given, the deciding test's output must have
+    been written after it -- a file the judge or the check left in the port's folder exists
+    too, and is the judge's result, not a test the diagnosis ran. An output outside
+    ``roots`` never counts.
     """
     from pathlib import Path
 
@@ -517,6 +523,12 @@ def diagnosis_problems(d: dict, roots, inspected: dict | None = None) -> list[st
     if verdict == "unproven" and (inspected or {}).get("structured"):
         out.append("unproven needs a gap with no structure, and inspect/summary.json found "
                    f"some: {'; '.join(_structure(inspected))}")  # fmt: skip
+    unread = sorted(n for n, o in ((inspected or {}).get("outputs") or {}).items()
+                    if isinstance(o, dict) and "uninspected" in o)  # fmt: skip
+    if verdict == "unproven" and unread:
+        # "No structure" over outputs inspect could not read is no finding at all.
+        out.append(f"unproven needs a gap with no structure, and inspect/summary.json could "
+                   f"not look at {', '.join(unread)}")  # fmt: skip
     tests = [t for t in d.get("tests") or [] if isinstance(t, dict)]
     deciding = [t for t in tests if t.get("id") == d.get("deciding_test")]
     if not deciding:
@@ -528,12 +540,23 @@ def diagnosis_problems(d: dict, roots, inspected: dict | None = None) -> list[st
     if not isinstance(t.get("numbers"), dict) or not t["numbers"]:
         out.append(f"the deciding test {t['id']!r} records no measured numbers")
     where = str(t.get("output") or "")
-    found = (where and any((Path(r) / where).exists() for r in roots)) or (
-        where and Path(where).is_absolute() and Path(where).exists()
-    )
-    if not found:
-        out.append(f"the deciding test's output {where!r} does not exist")
+    bases = [Path(r).resolve() for r in roots]
+    hits = [p for p in ((b / where).resolve() for b in bases) if where and p.exists()
+            and any(p == b or b in p.parents for b in bases)]  # fmt: skip
+    if not hits:
+        out.append(f"the deciding test's output {where!r} does not exist under "
+                   f"{', '.join(map(str, roots))}")  # fmt: skip
+    elif since is not None and not any(_written_since(p, since) for p in hits):
+        out.append(f"the deciding test's output {where!r} was written before this diagnosis "
+                   "started: it is an earlier result, not a test the diagnosis ran")  # fmt: skip
     return out
+
+
+def _written_since(p, since: float, slack: float = 2.0) -> bool:
+    """Whether ``p`` (a file, or any file in a folder) was modified at or after ``since``,
+    allowing ``slack`` seconds for a file system's coarse timestamps."""
+    files = [p] if p.is_file() else [f for f in p.rglob("*") if f.is_file()]
+    return any(f.stat().st_mtime >= since - slack for f in files)
 
 
 def _structure(inspected: dict) -> list[str]:

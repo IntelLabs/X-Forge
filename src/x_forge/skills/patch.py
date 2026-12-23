@@ -468,6 +468,26 @@ def _baseline(args, work: Path, python: str, port_vs_ref: dict, record: dict) ->
     return worse
 
 
+def _excusable(judged: dict | None, compared: dict) -> bool:
+    """Whether a baseline that ran no worse may excuse what the strong check flagged.
+
+    Only a distance the compare measured, in a stage the baseline compared too: not a stage
+    the baseline has no value for (its served mode saved no such output), not one with no
+    number to hold against the framework's (another shape, a NaN), and not a strong check
+    that never compared (a run that failed, nothing saved)."""
+    flagged = [
+        s for s in (judged or {}).get("stages") or []
+        if s.get("role") != "record" and (s.get("catastrophe") or (
+            "gate" in str(s.get("role")) and s.get("verdict") in ("fail", "inconclusive", "warn")))
+    ]  # fmt: skip
+
+    def measured(stage) -> bool:
+        port = (compared.get(stage) or {}).get("port")
+        return isinstance(port, (int, float)) and not math.isnan(port)
+
+    return bool(flagged) and all(measured(s.get("stage")) for s in flagged)
+
+
 def _timed(work: Path, py: str, steps: int, repeat: int, **arm_env) -> dict:
     """One arm's speed run (generate.sh with X_FORGE_TIMED=1): its timing.json, or why not."""
     import statistics
@@ -577,6 +597,9 @@ def _ability(args, work: Path, python: str, out: Path, cond: Path, record: dict)
     if not arm:
         if getattr(args, "reference_unavailable", None):
             _unvalidated(args, record, "no arm could run this mode")
+        # The weak check shows the input is read, never that it is read correctly: with no
+        # arm to compare against, nothing validated the port, reason given or not.
+        record["validated"] = False
         if not problems:
             _timing(args, work, python, record)  # the port alone, and the served mode if any
         return problems
@@ -594,9 +617,17 @@ def _ability(args, work: Path, python: str, out: Path, cond: Path, record: dict)
     # than the framework) is the one the numbers alone cannot judge: rounding or a defect.
     # The run hands that to the diagnose step ("diagnosable").
     worse = _baseline(args, work, python, strong.get("quality") or {}, record)
-    if found and record.get("baseline", {}).get("ran") and not worse:
+    base = record.get("baseline") or {}
+    excusable = base.get("ran") and not worse and _excusable(strong.get("quality"),
+                                                              base.get("stages") or {})
+    if found and excusable:
         record["baseline"]["excused"] = found
         found = []
+    elif found and base.get("ran") and not worse:
+        record["baseline"]["not_excused"] = (
+            "the baseline did not measure what the strong check flagged (a stage it has no "
+            "value for, another shape or a NaN, or a run that failed)"
+        )
     elif found:
         found = found + worse
     elif worse:
@@ -606,12 +637,15 @@ def _ability(args, work: Path, python: str, out: Path, cond: Path, record: dict)
     # The diagnose step takes what the fixed limits cannot settle: a strong failure, or a
     # warn, that no baseline excuses. Not a reference that did not run (no distance: the
     # judge fixes the arm), not an exact failure (an output missing, a setting ignored).
-    warned = (strong.get("quality") or {}).get("verdict") == "warn"
-    excused = bool(record.get("baseline", {}).get("excused")) or (
-        warned and record.get("baseline", {}).get("ran") and not worse)  # fmt: skip
+    verdict = (strong.get("quality") or {}).get("verdict")
+    warned = verdict == "warn"
+    excused = bool(record.get("baseline", {}).get("excused")) or (warned and excusable)
     record["reference_failed"] = bool(strong.get("reference_failed"))
+    # Only a distance the compare measured is diagnosed: a run that failed (a repeat of the
+    # port) or saved nothing comparable has no gap to find the cause of.
+    measured = verdict in ("fail", "inconclusive", "warn")
     record["diagnosable"] = (bool(found) or (warned and not excused)) and not problems and (
-        not record["reference_failed"])  # fmt: skip
+        not record["reference_failed"]) and measured  # fmt: skip
     record["needs_diagnosis"] = record["diagnosable"] and not found
     record["official"] = {
         "arm": arm, "verdict": (strong.get("quality") or {}).get("verdict"),

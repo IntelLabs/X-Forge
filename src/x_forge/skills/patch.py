@@ -618,8 +618,11 @@ def _ability(args, work: Path, python: str, out: Path, cond: Path, record: dict)
     # The run hands that to the diagnose step ("diagnosable").
     worse = _baseline(args, work, python, strong.get("quality") or {}, record)
     base = record.get("baseline") or {}
-    excusable = base.get("ran") and not worse and _excusable(strong.get("quality"),
-                                                              base.get("stages") or {})
+    excusable = (
+        base.get("ran")
+        and not worse
+        and _excusable(strong.get("quality"), base.get("stages") or {})
+    )
     if found and excusable:
         record["baseline"]["excused"] = found
         found = []

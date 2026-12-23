@@ -47,8 +47,10 @@ def test_a_sound_gate_does_not_stop_the_picture_being_promoted(tmp_path):
         _wav(tmp_path / arm / "output.wav", tone)
         (tmp_path / arm / "frames").mkdir(parents=True)
         for i in range(2):
-            np.save(tmp_path / arm / "frames" / f"f{i:04d}.npy",
-                    frame + noise * rng.standard_normal(frame.shape))
+            np.save(
+                tmp_path / arm / "frames" / f"f{i:04d}.npy",
+                frame + noise * rng.standard_normal(frame.shape),
+            )
     got = quality.quality(tmp_path, {"A": [tmp_path / "a"], "B": [tmp_path / "b"]})
     stages = {s["stage"]: s for s in got["stages"]}
     assert stages["audio_mel"]["verdict"] == "identical"
@@ -92,11 +94,19 @@ def _check_ability(work, **kw):
     cond.mkdir()
     env = {**patch._env(), "FRAMEWORK_PYTHON": sys.executable, "OUT": str(out)}
     subprocess.run(["bash", str(work / "generate.sh")], cwd=work, env=env, check=True)
-    args = SimpleNamespace(**{"dir": str(work), "missing": "ability", "outputs": ["video"],
-                              "reference_arm": "the model's own code",
-                              "reference_unavailable": None, "no_reference": False,
-                              "baseline_mode": ["served"], "framework_python": sys.executable,
-                              **kw})
+    args = SimpleNamespace(
+        **{
+            "dir": str(work),
+            "missing": "ability",
+            "outputs": ["video"],
+            "reference_arm": "the model's own code",
+            "reference_unavailable": None,
+            "no_reference": False,
+            "baseline_mode": ["served"],
+            "framework_python": sys.executable,
+            **kw,
+        }
+    )
     record: dict = {}
     return patch._ability(args, work, sys.executable, out, cond, record), record
 
@@ -107,12 +117,15 @@ def test_a_baseline_cannot_excuse_a_stage_it_never_measured(tmp_path):
     the strong failure stands and goes to the diagnosis."""
     work = tmp_path / "w"
     work.mkdir()
-    _generate(work, (
-        "v = 5.0 if not cond else 1.0 if (native or base) else 1.5\n"
-        "np.save(out / 'frames' / 'f0000.npy', np.full((8, 8, 3), 0.1 if cond else 0.5, np.float32))\n"
-        "if not base:\n"
-        "    np.save(out / 'latent_step1.npy', np.full((4, 8), v, np.float32))\n"
-    ))
+    _generate(
+        work,
+        (
+            "v = 5.0 if not cond else 1.0 if (native or base) else 1.5\n"
+            "np.save(out / 'frames' / 'f0000.npy', np.full((8, 8, 3), 0.1 if cond else 0.5, np.float32))\n"
+            "if not base:\n"
+            "    np.save(out / 'latent_step1.npy', np.full((4, 8), v, np.float32))\n"
+        ),
+    )
     found, record = _check_ability(work)
     assert record["baseline"]["ran"] is True
     assert "step1" not in record["baseline"]["stages"]
@@ -126,17 +139,20 @@ def test_a_failed_port_repeat_is_neither_excused_nor_diagnosed(tmp_path):
     excuse it and there is no gap for a diagnosis to find the cause of."""
     work = tmp_path / "w"
     work.mkdir()
-    _generate(work, (
-        "runs = Path(__file__).parent / 'port-runs'\n"
-        "if not native and not base and cond:\n"
-        "    n = int(runs.read_text()) + 1 if runs.exists() else 1\n"
-        "    runs.write_text(str(n))\n"
-        "    if n > 1:\n"
-        "        raise SystemExit('the port crashed')\n"
-        "v = 1.0 if cond else 5.0\n"
-        "np.save(out / 'latent_step1.npy', np.full((4, 8), v, np.float32))\n"
-        "np.save(out / 'frames' / 'f0000.npy', np.full((8, 8, 3), v / 10, np.float32))\n"
-    ))
+    _generate(
+        work,
+        (
+            "runs = Path(__file__).parent / 'port-runs'\n"
+            "if not native and not base and cond:\n"
+            "    n = int(runs.read_text()) + 1 if runs.exists() else 1\n"
+            "    runs.write_text(str(n))\n"
+            "    if n > 1:\n"
+            "        raise SystemExit('the port crashed')\n"
+            "v = 1.0 if cond else 5.0\n"
+            "np.save(out / 'latent_step1.npy', np.full((4, 8), v, np.float32))\n"
+            "np.save(out / 'frames' / 'f0000.npy', np.full((8, 8, 3), v / 10, np.float32))\n"
+        ),
+    )
     found, record = _check_ability(work, check_repeat=2)
     assert found == ["repeat 2 of the port run failed: the port crashed"], found
     assert not record["baseline"].get("excused")
@@ -151,11 +167,14 @@ def test_a_port_checked_only_by_the_weak_check_is_not_validated(tmp_path):
 
     work = tmp_path / "w"
     work.mkdir()
-    _generate(work, (
-        "v = 1.0 if cond else 5.0\n"
-        "np.save(out / 'latent_step1.npy', np.full((4, 8), v, np.float32))\n"
-        "np.save(out / 'frames' / 'f0000.npy', np.full((8, 8, 3), v / 10, np.float32))\n"
-    ))
+    _generate(
+        work,
+        (
+            "v = 1.0 if cond else 5.0\n"
+            "np.save(out / 'latent_step1.npy', np.full((4, 8), v, np.float32))\n"
+            "np.save(out / 'frames' / 'f0000.npy', np.full((8, 8, 3), v / 10, np.float32))\n"
+        ),
+    )
     found, record = _check_ability(work, check_repeat=1, reference_arm=None)
     assert found == []
     assert record["validated"] is False
@@ -177,9 +196,15 @@ def _port_rounds(tmp_path, monkeypatch, rec, a, code, python="stack-before-port"
 
     def agent(name, template, ctx, wd, answer, py, turns):
         calls.append(name)
-        got = {"verdict": "pass", "cause": "1", "where": "w", "seen": "s", "why": "y",
-               "deciding_test": "t", "tests": [{"id": "t", "by": "diagnosis",
-                                                "numbers": {"x": 1}, "output": "out.json"}]}
+        got = {
+            "verdict": "pass",
+            "cause": "1",
+            "where": "w",
+            "seen": "s",
+            "why": "y",
+            "deciding_test": "t",
+            "tests": [{"id": "t", "by": "diagnosis", "numbers": {"x": 1}, "output": "out.json"}],
+        }
         (wd / "out.json").write_text("{}")
         (wd / answer).write_text(json.dumps(got))
         return got
@@ -199,17 +224,18 @@ def test_port_rounds_zero_keeps_a_check_that_passed_with_a_warn(tmp_path, monkey
     from types import SimpleNamespace
 
     rec = {"pass": True, "diagnosable": True, "official": {"arm": "ref"}}
-    got, calls, _ = _port_rounds(tmp_path / "ok", monkeypatch, rec,
-                                 SimpleNamespace(port_rounds=0), code=0)
+    got, calls, _ = _port_rounds(
+        tmp_path / "ok", monkeypatch, rec, SimpleNamespace(port_rounds=0), code=0
+    )
     assert got == 0 and calls == []
     rec = {"pass": False, "diagnosable": True, "official": {"arm": "ref"}}
-    got, calls, _ = _port_rounds(tmp_path / "bad", monkeypatch, rec,
-                                 SimpleNamespace(port_rounds=0), code=1)
+    got, calls, _ = _port_rounds(
+        tmp_path / "bad", monkeypatch, rec, SimpleNamespace(port_rounds=0), code=1
+    )
     assert got == 1 and calls == []
 
 
-def test_an_accepted_port_times_the_served_mode_on_the_stack_before_the_port(tmp_path,
-                                                                            monkeypatch):
+def test_an_accepted_port_times_the_served_mode_on_the_stack_before_the_port(tmp_path, monkeypatch):
     """The check runs the served mode on the interpreter the port started from; timing a
     port the diagnosis accepted must use the same one, not --framework-python (unset when
     the run built its venv, and older than a stack earlier patches left)."""
@@ -240,8 +266,14 @@ def test_the_sweep_gets_the_interpreter_the_run_resolved(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "main", fake_main)
     monkeypatch.setattr(cli, "CACHE", tmp_path / "cache")
     (tmp_path / "tree").mkdir()
-    a = SimpleNamespace(workload="vision", model="M", framework="FW", framework_python=None,
-                        target=str(tmp_path / "tree"), abilities=None)
+    a = SimpleNamespace(
+        workload="vision",
+        model="M",
+        framework="FW",
+        framework_python=None,
+        target=str(tmp_path / "tree"),
+        abilities=None,
+    )
     assert cli.swept_abilities(a, tmp_path / "run", 10, "/built/venv/python") == 0
     argv = seen[0]
     assert argv[argv.index("--framework-python") + 1] == "/built/venv/python"
@@ -249,9 +281,15 @@ def test_the_sweep_gets_the_interpreter_the_run_resolved(tmp_path, monkeypatch):
 
 
 def _diag(output="fp32.json", verdict="pass", cause="1"):
-    return {"verdict": verdict, "cause": cause, "where": "w", "seen": "s", "why": "y",
-            "deciding_test": "t", "tests": [{"id": "t", "by": "diagnosis", "numbers": {"x": 1},
-                                             "output": output}]}
+    return {
+        "verdict": verdict,
+        "cause": cause,
+        "where": "w",
+        "seen": "s",
+        "why": "y",
+        "deciding_test": "t",
+        "tests": [{"id": "t", "by": "diagnosis", "numbers": {"x": 1}, "output": output}],
+    }
 
 
 def test_a_diagnosis_cannot_rest_on_a_file_written_before_it_started(tmp_path):
@@ -308,9 +346,22 @@ def test_the_judge_runs_the_check_with_the_settings_the_run_checks(tmp_path, mon
     from x_forge.claude.render import render
 
     answer = tmp_path / "abilities.json"
-    answer.write_text(json.dumps({"abilities": [
-        {"name": "Mode", "state": "absent", "kind": "mode", "inputs": ["audio"],
-         "required_inputs": ["audio"], "outputs": ["video"]}]}))
+    answer.write_text(
+        json.dumps(
+            {
+                "abilities": [
+                    {
+                        "name": "Mode",
+                        "state": "absent",
+                        "kind": "mode",
+                        "inputs": ["audio"],
+                        "required_inputs": ["audio"],
+                        "outputs": ["video"],
+                    }
+                ]
+            }
+        )
+    )
     prompts = tmp_path / "prompts.txt"
     prompts.write_text("p\n")
     contexts = {}
@@ -318,8 +369,11 @@ def test_the_judge_runs_the_check_with_the_settings_the_run_checks(tmp_path, mon
     def fake_agent(step, template, context, cwd, ans, python, turns):
         cwd.mkdir(parents=True, exist_ok=True)
         contexts[ans] = context
-        got = ({"phase": "write", "handoff": {}} if ans == "patched.json"
-               else {"reference_arm": "the model's own code"})
+        got = (
+            {"phase": "write", "handoff": {}}
+            if ans == "patched.json"
+            else {"reference_arm": "the model's own code"}
+        )
         (cwd / ans).write_text(json.dumps(got))
         (cwd / "patch.json").write_text(json.dumps({"python": "/patched/python"}))
         return got
@@ -327,18 +381,35 @@ def test_the_judge_runs_the_check_with_the_settings_the_run_checks(tmp_path, mon
     calls = []
     monkeypatch.setattr(cli, "_agent", fake_agent)
     monkeypatch.setattr(cli, "_tool", lambda *a, **k: calls.append(a) or 0)
-    a = SimpleNamespace(ability="Mode", abilities=answer, model="M", framework="FW",
-                        workload="vision", batch=1, steps=4, height=480, width=832, frames=17,
-                        input_image=[], input_audio=["a.wav"], input_video=[], prompt="p",
-                        negative_prompt=None, precision="bfloat16", quantization="auto",
-                        kv_cache="auto", framework_note=[],
-                        inputs={"prompts": {"file": str(prompts)}})
+    a = SimpleNamespace(
+        ability="Mode",
+        abilities=answer,
+        model="M",
+        framework="FW",
+        workload="vision",
+        batch=1,
+        steps=4,
+        height=480,
+        width=832,
+        frames=17,
+        input_image=[],
+        input_audio=["a.wav"],
+        input_video=[],
+        prompt="p",
+        negative_prompt=None,
+        precision="bfloat16",
+        quantization="auto",
+        kv_cache="auto",
+        framework_note=[],
+        inputs={"prompts": {"file": str(prompts)}},
+    )
     code, _ = cli.port(a, "py", tmp_path / "run", 10, tmp_path / "repos")
     assert code == 0
-    argv = [list(c) for c in calls if "check" in c][0]
+    argv = next(list(c) for c in calls if "check" in c)
     ctx = contexts["validated.json"]
-    judge = render("frontend-port-validate.md.j2", **{**ctx, "python": "py",
-                                                      "answer": "validated.json"})
+    judge = render(
+        "frontend-port-validate.md.j2", **{**ctx, "python": "py", "answer": "validated.json"}
+    )
     told = shlex.split(ctx["check_settings"])
     for flag in ("--frames", "--height", "--width", "--prompt-file", "--precision"):
         assert flag in argv and flag in told, flag
@@ -356,8 +427,9 @@ def test_a_port_folder_is_not_resumed_under_another_mode(tmp_path, monkeypatch):
     (work / "missing.json").write_text(json.dumps({"kind": "mode", "what": "pkg.a:ModeA"}))
     (work / "patch.json").write_text(json.dumps({"python": "/patched/python"}))
     (work / "check.json").write_text(json.dumps({"pass": True}))
-    (run / "stack.json").write_text(json.dumps({"python": "/patched/python",
-                                                 "patches": [str(work)]}))
+    (run / "stack.json").write_text(
+        json.dumps({"python": "/patched/python", "patches": [str(work)]})
+    )
     monkeypatch.setattr(cli, "_agent", lambda *a, **k: (_ for _ in ()).throw(AssertionError))
     a = SimpleNamespace(ability="pkg.b:ModeB", abilities=None, workload="vision", steps=4)
     code, python = cli.port(a, "py", run, 10, tmp_path / "repos")

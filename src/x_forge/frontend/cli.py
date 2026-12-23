@@ -1103,9 +1103,13 @@ def port(a, python: str, run_dir: Path, turns: int, repos: Path) -> tuple[int, s
     # A port folder holds one mode's port. Resumed with another --mode, the paths below would
     # hand the capture (or the judge) the earlier mode's patch under the new mode's name.
     earlier = _json_or_empty(work / "missing.json")
-    if (getattr(a, "ability", None) and earlier.get("kind") == "mode" and earlier.get("what")
-            and str(earlier["what"]) != str(a.ability).strip()
-            and ((work / "patch.json").is_file() or (work / "patched.json").is_file())):
+    if (
+        getattr(a, "ability", None)
+        and earlier.get("kind") == "mode"
+        and earlier.get("what")
+        and str(earlier["what"]) != str(a.ability).strip()
+        and ((work / "patch.json").is_file() or (work / "patched.json").is_file())
+    ):
         print(f"port: {work} holds the port of {earlier['what']!r}, not {a.ability!r}: use "
               "another run directory for another mode", file=sys.stderr)  # fmt: skip
         return 1, python

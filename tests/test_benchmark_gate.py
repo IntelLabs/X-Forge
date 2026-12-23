@@ -1274,7 +1274,11 @@ def test_what_one_more_layer_costs_the_trial_decides_the_memory_check(monkeypatc
             def forward(self, values):
                 if code == "trial" and how == "at_each_call":
                     scratch = dev.Buffer(64 << 20)  # noqa: F841 -- freed when the call returns
-                if code == "trial" and how == "kept_beside_at_first_call" and not hasattr(self, "packed"):
+                if (
+                    code == "trial"
+                    and how == "kept_beside_at_first_call"
+                    and not hasattr(self, "packed")
+                ):
                     self.packed = dev.Buffer(64 << 20)
                 if code == "trial" and how == "shared_scratch" and "scratch" not in shared:
                     shared["scratch"] = dev.Buffer(256 << 20)  # one for every layer
@@ -1289,7 +1293,9 @@ def test_what_one_more_layer_costs_the_trial_decides_the_memory_check(monkeypatc
     if fails:
         assert result.optimized_correct is False and result.speedup == 0.0
         msg = result.feedback_message
-        assert msg.startswith("MEMORY: one more layer costs the optimized kernel 64.0 MiB more"), msg
+        assert msg.startswith("MEMORY: one more layer costs the optimized kernel 64.0 MiB more"), (
+            msg
+        )
         assert "Convert once in Model.__init__" in msg and "split-K scratch" in msg
     else:
         assert result.optimized_correct is not False, result.feedback_message
@@ -1331,7 +1337,9 @@ def test_the_layer_check_is_skipped_where_the_device_counts_no_memory():
     from x_forge.core import executor as ex
 
     calls = []
-    assert ex.layer_cost(lambda: calls.append(1), lambda: calls.append(2), "cpu") is None and not calls
+    assert (
+        ex.layer_cost(lambda: calls.append(1), lambda: calls.append(2), "cpu") is None and not calls
+    )
     assert ex.retained_problem(None, None) is None
     assert ex.retained_problem(5 << 20, 5 << 20, 100 << 20) is None  # the baseline pays as much
     assert ex.retained_problem(0, 4 << 20, 100 << 20) is None  # within 5% of the weights
@@ -1357,7 +1365,10 @@ def test_the_optimizer_and_the_port_convert_a_weight_once_at_load_and_replace_it
     assert "in `Model.__init__` here, which is the load step" in claude_md
     assert "`process_weights_after_loading`" in claude_md
     assert "convert it at each call instead" in claude_md
-    assert "one more layer costs more device memory than it costs the baseline (`MEMORY:`)" in claude_md
+    assert (
+        "one more layer costs more device memory than it costs the baseline (`MEMORY:`)"
+        in claude_md
+    )
     port_back = " ".join((ws / ".claude" / "agents" / "port-back.md").read_text().split())
     assert "## A weight the winner converts" in port_back
     assert "never a cache keyed by the tensor" in port_back

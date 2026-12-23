@@ -6,10 +6,9 @@ and set_all_seeds utilities (shared with the benchmark harness).
 """
 
 import logging
-from copy import deepcopy
-import os
 import tempfile
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -134,7 +133,9 @@ def layer_cost(first: Callable, second: Callable, device: str, calls: int = 3) -
     return max(0, held[1] - held[0])
 
 
-def retained_problem(original: int | None, optimized: int | None, weight_bytes: int = 0) -> str | None:
+def retained_problem(
+    original: int | None, optimized: int | None, weight_bytes: int = 0
+) -> str | None:
     """Why the optimized arm costs more per layer than the original, or None. *original* and
     *optimized* are each arm's ``layer_cost``; *weight_bytes* one layer's weights."""
     if optimized is None or original is None:
@@ -681,7 +682,9 @@ class KernelBenchExecutor:
 
                 def second():
                     if "copies" not in built:  # the same inputs, their own tensors
-                        built["copies"] = [t.clone() if isinstance(t, torch.Tensor) else t for t in inputs]
+                        built["copies"] = [
+                            t.clone() if isinstance(t, torch.Tensor) else t for t in inputs
+                        ]
                     return fn(*built["copies"])
 
             try:
@@ -1101,7 +1104,9 @@ class KernelBenchExecutor:
                         return later["call"](*later["call"].inputs)
 
                     try:
-                        kept[arm] = layer_cost(lambda: call(*call.inputs), second, self.device)
+                        kept[arm] = layer_cost(
+                            lambda call=call: call(*call.inputs), second, self.device
+                        )
                     finally:
                         call.reset()  # validate compares the initial buffers
                         model.cpu()

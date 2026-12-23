@@ -8,6 +8,7 @@ and set_all_seeds utilities (shared with the benchmark harness).
 import logging
 import tempfile
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,81 @@ def _host_call(fn: Callable, model, inputs) -> PreparedCall:
         buffers = {name: b.detach().clone() for name, b in model.named_buffers()}
         return PreparedCall(model, list(inputs), buffers)
     return PreparedCall(fn, list(inputs))
+
+
+# What one more layer may cost the optimized arm beyond the original's and still count as
+# the same: allocator rounding, relative to the layer's weights, with a floor for tiny ones.
+LAYER_SLACK_SHARE = 0.05
+LAYER_SLACK_MIN_BYTES = 64 << 10
+
+
+def _allocated(device: str) -> int | None:
+    """Bytes the framework's allocator holds in live tensors on *device*, or None (CPU)."""
+    kind = torch.device(device).type
+    backend = getattr(torch, kind, None)
+    if kind not in ("xpu", "cuda") or backend is None or not hasattr(backend, "memory_allocated"):
+        return None
+    backend.synchronize()
+    return int(backend.memory_allocated())
+
+
+def tensor_bytes(*things) -> int:
+    """Bytes of the tensors in *things*: modules' parameters and buffers, tensors, lists."""
+    total = 0
+    for t in things:
+        if isinstance(t, torch.nn.Module):
+            total += sum(x.numel() * x.element_size() for x in (*t.parameters(), *t.buffers()))
+        elif isinstance(t, torch.Tensor):
+            total += t.numel() * t.element_size()
+        elif isinstance(t, (list, tuple)):
+            total += tensor_bytes(*t)
+    return total
+
+
+def layer_cost(first: Callable, second: Callable, device: str, calls: int = 3) -> int | None:
+    """What one more layer costs on the device: *first* and *second* each build (or take) one
+    instance of the kernel with its own weights and call it; the memory held after *calls*
+    calls of the second, beyond what was held after the first's, outputs freed.
+
+    What belongs to a layer (its weight, or a copy of it kept by the kernel) is paid again
+    for every layer; a buffer the kernel shares between calls (a split-K scratch, a library
+    workspace) is paid once, with the first. A model with weight offload frees a layer's
+    weights after it runs, but not a copy a kernel kept on the side: that copy is what fills
+    the card, layer after layer. None where the device has no allocator count (CPU)."""
+    import gc
+
+    if _allocated(device) is None:
+        return None
+    held = []
+    for run in (first, second):
+        for _ in range(calls):
+            out = run()
+            del out
+        gc.collect()
+        held.append(_allocated(device))
+    return max(0, held[1] - held[0])
+
+
+def retained_problem(
+    original: int | None, optimized: int | None, weight_bytes: int = 0
+) -> str | None:
+    """Why the optimized arm costs more per layer than the original, or None. *original* and
+    *optimized* are each arm's ``layer_cost``; *weight_bytes* one layer's weights."""
+    if optimized is None or original is None:
+        return None
+    slack = max(LAYER_SLACK_MIN_BYTES, LAYER_SLACK_SHARE * weight_bytes)
+    extra = optimized - original
+    if extra <= slack:
+        return None
+    return (
+        f"MEMORY: one more layer costs the optimized kernel {extra / 2**20:.1f} MiB more on the "
+        f"device than the baseline ({optimized / 2**20:.1f} MiB against {original / 2**20:.1f} MiB "
+        f"a layer, its weights {weight_bytes / 2**20:.1f} MiB, outputs freed). Something kept for "
+        "each weight -- a converted copy beside the original, filled at the first call or at "
+        "load -- is paid again for every layer of the model, and weight offload never frees it. "
+        "Convert once in Model.__init__ (the load step) and replace the original, or convert at "
+        "each call. A buffer shared by every call (a split-K scratch, a workspace) is fine."
+    )
 
 
 @dataclass
@@ -521,8 +597,11 @@ class KernelBenchExecutor:
                 _host_call(fn, _model, inputs) if torch.device(self.device).type == "cpu" else None
             )
 
-            # Run once to check for errors
+            # Run once to check for errors, measuring what one more layer costs.
             try:
+                retained, weight_bytes = self._layer_cost(
+                    module, kernel_name, init_args, fn, _model, inputs, dtype
+                )
                 output = fn(*inputs)
             except Exception as e:
                 return ExecutionResult(
@@ -566,6 +645,8 @@ class KernelBenchExecutor:
                 execution_time_ms=time_us / 1000,  # Convert to ms
                 tflops=tflops,
                 output_correct=output_correct,
+                retained_bytes=retained,
+                layer_weight_bytes=weight_bytes,
             )
 
         except Exception as e:
@@ -576,6 +657,44 @@ class KernelBenchExecutor:
                 error_message=str(e),
                 error_traceback=traceback.format_exc(),
             )
+
+    def _layer_cost(self, module, kernel_name, init_args, fn, model, inputs, dtype):
+        """``layer_cost`` of this arm and one layer's weight bytes, or (None, 0): the arm as
+        prepared is the first layer; the second is the same Model class built again with
+        another seed (its own weights), or, for a plain function, the same inputs copied."""
+        if _allocated(self.device) is None:
+            return None, 0
+        with torch.no_grad():
+            if model is not None:
+                built = {}  # the second layer is built inside its own measurement
+
+                def second():
+                    if "model" not in built:
+                        set_all_seeds(7)
+                        _, again = self._get_callable(module, kernel_name, init_args=init_args)
+                        again = again.to(torch.device(self.device))
+                        built["model"] = (again.to(dtype) if dtype is not None else again).eval()
+                        built["bytes"] = tensor_bytes(built["model"])
+                    return built["model"].forward(*inputs)
+
+            else:
+                built = {"bytes": tensor_bytes(list(inputs))}
+
+                def second():
+                    if "copies" not in built:  # the same inputs, their own tensors
+                        built["copies"] = [
+                            t.clone() if isinstance(t, torch.Tensor) else t for t in inputs
+                        ]
+                    return fn(*built["copies"])
+
+            try:
+                cost = layer_cost(lambda: fn(*inputs), second, self.device)
+            except Exception as e:  # the second build is the check's: the arm is judged by its run
+                logger.warning(f"Could not measure what one more layer costs: {e}")
+                return None, 0
+            weights = built.get("bytes", 0)
+            built.clear()
+            return cost, weights
 
     def prepare_workload(
         self,
@@ -819,6 +938,17 @@ class KernelBenchExecutor:
                 feedback_message=f"FAILURE: Optimized kernel failed: {optimized_result.error_message}",
             )
 
+        problem = retained_problem(original_result.retained_bytes, optimized_result.retained_bytes,
+                                   original_result.layer_weight_bytes or 0)  # fmt: skip
+        if problem:
+            return ComparisonResult(
+                original_time_us=original_result.execution_time_ms * 1000,
+                optimized_time_us=0.0,
+                speedup=0.0,
+                optimized_correct=False,
+                feedback_message=problem,
+            )
+
         # Calculate times and speedup
         original_time_us = original_result.execution_time_ms * 1000
         optimized_time_us = optimized_result.execution_time_ms * 1000
@@ -958,6 +1088,39 @@ class KernelBenchExecutor:
                     self.atol,
                     spec_workload,
                 )
+                # Before validate: its calls would fill a cache, and a full cache keeps nothing
+                # new. What one more layer costs each arm: its model, then a copy of it built
+                # before any call (its own weight tensors) as the second layer.
+                kept, weights = {}, 0
+                for arm in ("original", "optimized") if _allocated(self.device) is not None else ():
+                    model = getattr(workload, arm)
+                    again = deepcopy(model)
+                    weights = weights or tensor_bytes(model)
+                    call, later = workload.prepare_call(model), {}
+
+                    def second(again=again, later=later):
+                        if "call" not in later:  # on the device inside its own measurement
+                            later["call"] = workload.prepare_call(again)
+                        return later["call"](*later["call"].inputs)
+
+                    try:
+                        kept[arm] = layer_cost(
+                            lambda call=call: call(*call.inputs), second, self.device
+                        )
+                    finally:
+                        call.reset()  # validate compares the initial buffers
+                        model.cpu()
+                        again.cpu()
+                    del call, again
+                problem = retained_problem(kept.get("original"), kept.get("optimized"), weights)
+                if problem:
+                    return ComparisonResult(
+                        original_time_us=0.0,
+                        optimized_time_us=0.0,
+                        speedup=0.0,
+                        optimized_correct=False,
+                        feedback_message=problem,
+                    )
                 workload.validate()
                 verdict, note = None, ""
                 interleaved = torch.device(self.device).type in ("xpu", "cuda", "cpu")

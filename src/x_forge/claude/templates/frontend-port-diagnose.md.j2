@@ -1,0 +1,77 @@
+{{ framework }} had no path for an ability of {{ model }}: {{ what }}. One session wrote a port
+of it, a second judged it, and the port check did not pass it cleanly:
+{% for p in problems %}  - {{ p }}
+{% endfor %}
+The limits the check uses do not know the precision or the setup of each arm, so these
+numbers alone cannot say why. Your question: is the gap caused by the port's code, or by
+something else? You did not write this port and did not judge it: take nothing in it on
+trust.
+
+The port is in {{ port_dir }}: patch.json, generate.sh (its arms: alone the port,
+`X_FORGE_NATIVE=1` the reference arm "{{ reference_arm }}", `X_FORGE_BASELINE=1` a served
+mode), check.json (what the check measured, stage by stage) and validated.json (what the judge
+says it tested and found). The patch is base..HEAD in {{ repos }}/{{ repo }}.{% if round > 1 %}
+This is round {{ round }}: the judge was sent back with the previous diagnosis
+({{ previous }}) and the check still does not pass.{% endif %}
+
+{% include "_memory-check.md.j2" %}
+
+## Start from what the code measured
+
+{% if inspect %}{{ inspect }} holds, for each output the check compared, summary.json and
+sheets: its README.md says what each file is. Read summary.json and open the sheets first.
+{% else %}The check wrote no inspect/ for this gap: compare the arms' outputs yourself, output
+by output, before anything else.
+{% endif %}Write down what you see: where the gap is (which stage, output, frames, region, time,
+band) and its shape. An even, fine noise over the whole output, with no pattern, points to
+arithmetic. Structure points to code: a shift, an offset, one region, a gap that starts at
+one frame or one time, one band. An output summary.json marks "uninspected" you inspect
+yourself.
+
+## Find the cause
+
+The causes, and what each means for the verdict:
+ 1. Rounding: both arms are correct and differ by their arithmetic. Not the port.
+ 2. The arms' setups differ (weight precision, random-noise generator, a small fix the
+    judge made to the reference so it runs on this device, offload). Not the port, but
+    name the difference and measure that it explains the gap.
+ 3. Run-to-run spread: an arm gives different results on the same inputs. Not the port,
+    if the port's gap is inside that spread.
+ 4. A defect in the port. Find where the arms first part: the earliest stage or seam.
+ 5. You found no defect, but could not measure which of 1-3 it is.
+
+A way to separate 1-3 from 4: hold both arms against a higher-precision run of the same
+inputs, and see whether the port is further from its own than the reference is from its
+own. Two arms whose higher-precision runs agree, each as far from its own as the other,
+differ by arithmetic. Use what fits the case; any test is fine if it measures the cause.
+
+## Rules
+
+ - The judge may have saved results (seam dumps, replays, logs under {{ port_dir }}). Use
+   them where they help, but the test your verdict rests on you run yourself: run it again,
+   or compute it again from the saved files. A number you only copy is the judge's claim.
+ - A picture can point to the cause; it cannot prove one. The deciding test is a
+   measurement.
+ - Change nothing: not the patch, not generate.sh, not the check or its limits. Your
+   scripts and outputs go in this directory.
+
+Write {{ answer }}:
+{"verdict": "pass" | "unproven" | "fail",
+ "cause": "1" | "2" | "3" | "4" | "5",
+ "where": "<the stage, seam, output, frames or region, time or band where the gap is>",
+ "seen": "<what the sheets and summary.json show, in two or three sentences>",
+ "why": "<the cause and the evidence, in two or three sentences>",
+ "deciding_test": "<the id of the test the verdict rests on>",
+ "tests": [{"id": "<short id>", "what": "<what it measures>", "command": "<how it was run>",
+            "output": "<the file it wrote, under this directory or the port's>",
+            "numbers": {"<name>": <value>, ...}, "by": "diagnosis" | "judge"}, ...],
+ "for_the_judge": "<when fail: the defect, where it starts, and what to fix>"}
+ - "pass": cause 1, 2 or 3, shown by your deciding test. The port is accepted, and the
+   cause goes into the outcome.
+ - "unproven": cause 5. The outputs look alike and the gap has no structure, but its cause
+   is not measured. The port is accepted as NOT validated, and the outcome says so. It
+   stands only if inspect/summary.json found no structure in the gap.
+ - "fail": cause 4, or 5 where the gap has structure. The judge gets your diagnosis and
+   fixes the port.
+The deciding test must be one you ran ("by": "diagnosis") and its output must exist; an
+answer without one counts as fail.

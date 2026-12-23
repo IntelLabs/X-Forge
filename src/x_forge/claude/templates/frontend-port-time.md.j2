@@ -1,0 +1,28 @@
+A port in `{{ work }}` was written and checked earlier, but it was never timed: its check
+ran one short correctness pass, mostly the model load, which says nothing about speed. Your
+only job is to make its `generate.sh` able to time each arm, so the tool can measure how fast
+the port runs the mode. You change no framework code, no patch and no comparison.
+
+{{ framework }} serves {{ model }}. `generate.sh` already runs these arms:
+ - the port: `generate.sh` alone, interpreter `FRAMEWORK_PYTHON` (default in the script);
+ - the reference arm: `X_FORGE_NATIVE=1`{% if reference_arm %} -- {{ reference_arm }}{% endif %};
+{%- if baseline_mode %}
+ - the served mode it extends, {{ baseline_mode }}: `X_FORGE_BASELINE=1`;
+{%- endif %}
+{%- for name, py in arms %}
+ - **{{ name }}**: `generate.sh` alone with `FRAMEWORK_PYTHON={{ py }}` -- the same port with
+   another build of a package under it. Make sure this interpreter runs generate.sh's port
+   path as the default one does (the same environment variables and library path its
+   wrapper sets); if it needs a wrapper, write one beside generate.sh and say so.
+{%- endfor %}
+
+Read `generate.sh` and the scripts it calls, then:
+ - Make generate.sh honour **`X_FORGE_TIMED=1`** in every arm above.
+{% include '_timed-run.md.j2' %}
+ - Keep every other behaviour of generate.sh exactly as it is: the check runs it again later
+   and must get the same outputs. Keep a copy of the original as `generate.sh.orig`.
+
+{% include '_memory-check.md.j2' %}
+Write {{ answer }}: {"notes": "<what you changed, and the settings of each arm>",
+"wrappers": {"<arm name>": "<interpreter to pass as FRAMEWORK_PYTHON>"}}, listing every arm
+above that needs one; or {"error": "<why>"}.

@@ -1,0 +1,10 @@
+{#- The settings the user gave. Included by the port, judge and capture prompts. -#}
+{%- if workload | default("") == "vision" and width | default(none) and height | default(none) %}
+The settings the user gave: {% if frames | default(1) > 1 %}{{ frames }} frames, {% endif %}{{ width }}x{{ height }}.
+Pass each one to the mode when the mode takes it -- in generate.sh and in the launcher alike.
+Do not leave a setting to the mode's default, and do not let the mode derive it from an
+input, such as the frame count from the length of a sound file: the check reads the frames
+and the size of the port's output and fails a run that does not have them. A difference
+below the model's grid step (LTX rounds frames to 8k+1) is a rounding, not a defect. A
+mode that has no argument for a setting at all is the only exception: say so in "notes".
+{% endif %}

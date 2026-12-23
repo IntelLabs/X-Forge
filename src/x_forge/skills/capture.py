@@ -850,8 +850,22 @@ def _precision_problems(run: dict, named: bool = False, ops: list = ()) -> list[
         w_bytes = _mean_bytes((b * us, us) for k, (b, us) in seen["gemm_w_bytes"].items()
                               if k not in kept)  # fmt: skip
     if named and w_dtype and seen["w_bytes"] is None:
-        problems.append(f"declared weights {w_dtype}, but no GEMM's weight was captured: "
-                        f"the launcher must record each node's weights among its args")  # fmt: skip
+        # No GEMM at all is a real shape of model, not a gap in the launcher: a mode can be
+        # entirely convolutional -- a VAE encode, a latent upsampler, a VAE decode -- and
+        # then nothing carries a ``gemm`` spec, ``w_bytes`` is None, and this refused a
+        # capture whose weights were recorded all along (355 conv3d calls, each with its
+        # filter in the declared dtype). Naming a conv a GEMM to satisfy it would be false:
+        # ``_one_gemm`` reads K from the activation's last dimension -- the width -- not the
+        # filter's Cin*kD*kH*kW. So the declaration is checked against the weights the trace
+        # does carry, which is what the check was always for.
+        weights = [a.dtype for o in ops for i, a in enumerate(o.args)
+                   if a is not None and "weight" in canonical.arg_label(o, i)]  # fmt: skip
+        if not weights:
+            problems.append(f"declared weights {w_dtype}, but no weight was captured at all: "
+                            f"the launcher must record each node's weights among its args")  # fmt: skip
+        elif w_dtype not in set(weights):
+            problems.append(f"declared weights {w_dtype}, but every captured weight is "
+                            f"{sorted(set(weights))} -- no node reads what was declared")  # fmt: skip
     elif named and w_dtype and w_bytes is None:
         problems.append(f"declared weights {w_dtype}, but every GEMM is kept wide "
                         f"({', '.join(kept)}): none reads them")  # fmt: skip

@@ -651,6 +651,23 @@ This step runs even when the run went badly. A run that stops early and records 
 worth more to the next one than a run that finished and said nothing.
 {% endif %}
 
+## WEIGHTS IN ANOTHER LAYOUT — convert once, at load, and replace
+
+A kernel that wants its weights in another layout or dtype (pre-packed, transposed, decoded
+from fp8) converts them **once, at load, and replaces the original** — in `Model.__init__`
+here, which is the load step; the port then does it in the framework's own load hook
+(`process_weights_after_loading` of the layer's method in vLLM or SGLang, or the
+framework's equivalent). Never keep the converted copy beside the original, filled at the
+first call: every later call is faster, and the model holds a second copy of its weights.
+The model runs with its weights offloaded, layer by layer, when they do not fit the card,
+and a kept copy is never offloaded; twice a winner like this filled the card in the whole
+model (26.4 GB and 20.3 GB) after it had won here. Where the weight cannot be replaced —
+another reader needs the original layout, or the framework has no load hook for this
+layer — convert it at each call instead. `benchmark` builds each arm twice, as two layers
+with their own weights, and fails a trial for which one more layer costs more device memory
+than it costs the baseline (`MEMORY:`); a buffer shared by every call (a split-K scratch, a
+workspace) is paid once and passes.
+
 ## CRITICAL CORRECTNESS CONSTRAINTS
 {% if dsl in ("triton", "gluon") %}
 - NO default values for `@triton.autotune` meta-parameters in kernel signature

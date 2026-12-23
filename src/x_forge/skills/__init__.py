@@ -16,6 +16,8 @@ Usage:
 import argparse
 import os
 
+from x_forge.frontend.abilities import KINDS
+
 
 def _patch_scoring_args(pc) -> None:
     """The arguments ``patch check`` and ``patch score`` share."""
@@ -40,6 +42,16 @@ def _patch_scoring_args(pc) -> None:
     pc.add_argument("--tolerance", type=float, default=0.3,
                     help="nat a token may fall below transformers' best")  # fmt: skip
     pc.add_argument("--trust-remote-code", action="store_true")
+    pc.add_argument(
+        "--missing", choices=("model", "op", "ability"), default="op",
+        help="what the capture found missing, which is what X_FORGE_NATIVE=1 runs: an "
+        "architecture is referenced against the framework's generic diffusers backend, one "
+        "op against the framework's own plain-torch path for it. Only the record's wording "
+        "depends on those -- generate.sh builds the arm. `ability` is the one that changes "
+        "the gate: a mode the framework never served has no path that could run it before, "
+        "so there is nothing to compare against and X_FORGE_CONDITION=0 is judged instead "
+        "-- the same run with the new input withheld, which must change the output",
+    )  # fmt: skip
     pc.add_argument("--prompt-file", help="the run's prompt text (x-forge run --prompt-file)")
     pc.add_argument("--precision", default="bfloat16",
                     help="the float dtype scored first: the run's declared compute")  # fmt: skip
@@ -59,6 +71,61 @@ def _patch_scoring_args(pc) -> None:
                     "model holding the weights generate.sh's quantized run decodes to "
                     "($OUT/dequantized.json), scored in float32, rather than only reporting "
                     "them; for a framework that quantizes the weights itself")  # fmt: skip
+    pc.add_argument(
+        "--outputs", nargs="*", default=[], choices=KINDS,
+        help="the output kinds the run asked for [--missing ability]: each must leave its "
+        "artifact in $OUT (output.png, frames/ or output.mp4, output.wav, output.txt, mask.png "
+        "or mask/), or the check fails. "
+        "The comparisons skip a stage whose artifact is absent, so a port asked for sound "
+        "that writes only frames would otherwise pass",
+    )  # fmt: skip
+    pc.add_argument(
+        "--reference-arm", metavar="WHAT",
+        help="[--missing ability] what generate.sh runs under X_FORGE_NATIVE=1 -- the model's "
+        "own implementation or the framework's fallback, as the port found it. Given, the "
+        "check also compares against it and records that as the strong check beside the "
+        "weak one; not given, only the weak check runs",
+    )  # fmt: skip
+    pc.add_argument(
+        "--baseline-mode", metavar="MODE", action="append", default=[],
+        help="[--missing ability, with --reference-arm] a mode the framework already served, "
+        "which this ability extends. Repeatable, best first: the check runs each in turn "
+        "(generate.sh with X_FORGE_BASELINE=1 X_FORGE_BASELINE_MODE=<mode>) and takes the "
+        "first that runs on both arms. The framework before the port (--framework-python) "
+        "and the reference both run it, and the port may sit no further from the reference "
+        "than the framework already does. None runs: the fixed limits alone decide",
+    )  # fmt: skip
+    pc.add_argument(
+        "--timed-steps", type=int, metavar="N",
+        help="[--missing ability] after both checks pass, time the port against the reference "
+        "arm (and the served mode it extends, under the framework before the port): generate.sh "
+        "with X_FORGE_TIMED=1 at N denoising steps -- the mode's own count -- the model loaded "
+        "once, one warm-up and --timed-repeat timed requests. Recorded as check.json timing, "
+        "not a gate. Not given: no timing",
+    )  # fmt: skip
+    pc.add_argument(
+        "--check-repeat", type=int, default=3, metavar="N",
+        help="[--missing ability] run the port, the reference and the baseline arms N times "
+        "each: the spread of a reference's own runs is the run-to-run noise, which the compare "
+        "and the baseline rule allow on top of the margin (default 3; 1: no repeats)",
+    )  # fmt: skip
+    for name in ("frames", "height", "width"):
+        pc.add_argument(
+            f"--{name}", type=int, metavar="N",
+            help=f"[--missing ability] the {name} the user asked for: the port's output must "
+            "have it (a difference below the model's grid step is a rounding). Not given: not "
+            "checked",
+        )  # fmt: skip
+    pc.add_argument("--timed-repeat", type=int, default=2, metavar="N",
+                    help="timed requests per arm after the warm-up (default 2)")  # fmt: skip
+    pc.add_argument(
+        "--reference-unavailable", metavar="WHY",
+        help="why nothing could judge this patch, when nothing could: the number that "
+        "stopped it (the memory the reference needs against the card's, the weight that is "
+        "not published). Recorded with validated=false, so an unjudged patch cannot be read "
+        "later as one that passed. A run that skips its reference without this says only "
+        "that it was skipped",
+    )  # fmt: skip
     pc.add_argument("--no-reference", action="store_true",
                     help="skip only the transformers comparison, keeping every other check: "
                     "the patch is a real diff that applies to a fresh clone, the patched "
@@ -409,6 +476,15 @@ def main():
     ps.add_argument("--out", required=True, help="where the record is written")
     for sub in (pc, ps):
         _patch_scoring_args(sub)
+    pi = patch_sub.add_parser(
+        "inspect", help="where two arms' saved outputs differ, and whether it has a shape"
+    )
+    pi.add_argument("--port", action="append", required=True,
+                    help="the port's output folder ($OUT); repeat for repeats, first compared")  # fmt: skip
+    pi.add_argument("--reference", action="append", required=True,
+                    help="the reference arm's output folder; repeatable like --port")  # fmt: skip
+    pi.add_argument("-o", "--out", required=True, help="the folder summary.json and sheets go to")
+    pi.add_argument("--check", help="a check.json whose stage verdicts are copied beside")
 
     # -- inmodel --
     p_in = subparsers.add_parser(
@@ -462,6 +538,15 @@ def main():
     rc.add_argument("--ref", help="tag, branch or commit (default: the default branch)")
     rc.add_argument("--name", help="directory name (default: the repository's)")
 
+    # -- abilities --
+    p_ab = subparsers.add_parser("abilities", help="Gate the mode names of a sweep answer")
+    ab_sub = p_ab.add_subparsers(dest="abilities_command", required=True)
+    abc = ab_sub.add_parser("check", help="each mode named <module>:<Symbol>[arg=value], in code")
+    abc.add_argument("answer", help="abilities.json")
+    abc.add_argument("--root", action="append", default=[],
+                     help="a tree the modules are in (reference, target). Repeatable")  # fmt: skip
+    abc.add_argument("--python", help="the framework's interpreter: its site-packages is a root")
+
     # -- fuse --
     p_fuse = subparsers.add_parser("fuse", help="Gate the fusions proposed after optimizing")
     fuse_sub = p_fuse.add_subparsers(dest="fuse_command", required=True)
@@ -497,6 +582,8 @@ def main():
         from x_forge.skills.capture import run
     elif args.skill == "bound":
         from x_forge.skills.bound import run
+    elif args.skill == "patch" and getattr(args, "patch_command", None) == "inspect":
+        from x_forge.frontend.inspect_arms import run
     elif args.skill == "patch":
         from x_forge.skills.patch import run
     elif args.skill == "inputs":
@@ -507,6 +594,8 @@ def main():
         from x_forge.skills.fuse import run
     elif args.skill == "inmodel":
         from x_forge.frontend.inmodel import run
+    elif args.skill == "abilities":
+        from x_forge.skills.abilities import run
 
     # A tool's verdict is its exit code: a failed check must not exit 0.
     return run(args)

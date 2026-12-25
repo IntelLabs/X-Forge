@@ -389,7 +389,10 @@ Bedrock credentials (`AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` +
 | `X_FORGE_BENCHMARK_TIMEOUT` | `EXTERNAL_TIMEOUT` | Seconds per shape before `benchmark`, or the host command it runs, gives up on a hang | `benchmark` |
 | `MAX_ATTEMPTS_PER_STAGE` | 3 | Read but unused | `x-forge` |
 | `VALIDATE_EACH_STAGE` | true | Read but unused | `x-forge` |
-| `TARGET_SPEEDUP` | 2.0 | Read but unused | `x-forge` |
+| `TARGET_SPEEDUP` | 2.0 | The speedup below which the stage loop does not stop without being challenged (see `PLATEAU_CHALLENGES`) | `x-forge` |
+| `PLATEAU_STAGES` | 3 | Stages over which too small a gain is a plateau: the planner then answers a fixed bank of questions, each with a measurement, and reorders or adds stages | `x-forge` |
+| `PLATEAU_GAIN` | 0.02 | Relative rise of the speedup over `PLATEAU_STAGES` stages below which they are a plateau; 0 = never ask | `x-forge` |
+| `PLATEAU_CHALLENGES` | 2 | Times a stop below `TARGET_SPEEDUP` is answered with the questions before it is accepted; it ends earlier only at a limit that names a measured stage of the run; 0 = off | `x-forge` |
 
 ### Host integration
 

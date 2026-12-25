@@ -95,6 +95,13 @@ class OptimizationConfig:
     correctness_atol: float = 1e-5  # Absolute tolerance for correctness check
 
     target_speedup: float = 2.0  # Minimum acceptable speedup
+
+    # Plateau: questions are asked when the speedup rose by less than plateau_gain of
+    # itself over plateau_stages stages; a stop below target_speedup is challenged up to
+    # plateau_challenges times unless a measurement shows a limit.
+    plateau_stages: int = 3
+    plateau_gain: float = 0.02
+    plateau_challenges: int = 2
     target_dtype: str | None = None  # "float16", "bfloat16", etc.
 
 
@@ -327,6 +334,11 @@ class ConfigManager:
             correctness_rtol=self._get_env("CORRECTNESS_RTOL", 1e-2, float),
             correctness_atol=self._get_env("CORRECTNESS_ATOL", 1e-5, float),
             target_speedup=self._get_env("TARGET_SPEEDUP", 2.0, float),
+            plateau_stages=self._get_env("PLATEAU_STAGES", OptimizationConfig.plateau_stages, int),
+            plateau_gain=self._get_env("PLATEAU_GAIN", OptimizationConfig.plateau_gain, float),
+            plateau_challenges=self._get_env(
+                "PLATEAU_CHALLENGES", OptimizationConfig.plateau_challenges, int
+            ),
             target_dtype=self._get_env("TARGET_DTYPE", None),
         )
 

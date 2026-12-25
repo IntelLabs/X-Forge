@@ -195,6 +195,10 @@ def _build_performance_context(perf_context: dict | None) -> str:
             f"Best achieved this stage so far: {stage_best:.3f}x — "
             f"your next attempt must beat this to be accepted."
         )
+    plateau_notes = perf_context.get("plateau_notes")
+    if plateau_notes:
+        lines.append("The planner's answers at the last plateau:")
+        lines.append(plateau_notes)
     return "\n".join(lines)
 
 

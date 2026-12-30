@@ -126,6 +126,14 @@ class PlateauSignature(dspy.Signature):
         "speedup (over the original, after the stage), ms (after the stage), the changes "
         "the stage made and its error, if any."
     )
+    original_ms: str = dspy.InputField(
+        desc="Time of the original kernel in ms, against which each speedup is taken; empty "
+        "when it was not timed."
+    )
+    earlier_rounds: str = dspy.InputField(
+        desc="JSON list of the earlier rounds of these questions in this run: why they were "
+        "asked, the answers, any limit claimed and why it was refused. Empty list at the first."
+    )
     remaining_stages: str = dspy.InputField(desc="JSON list of the stages still to apply.")
     available_stages: str = dspy.InputField(
         desc="JSON object mapping stage_name → [issue_type, ...] for stages that may be "
@@ -241,6 +249,8 @@ class PlannerAgent:
         code: str = "",
         reference_code: str = "",
         profile: str = "",
+        original_ms: float | None = None,
+        earlier: list[dict] | None = None,
     ) -> dict | None:
         """
         Ask PLATEAU_QUESTIONS about the run so far.
@@ -261,6 +271,8 @@ class PlannerAgent:
                 because=because,
                 questions="\n".join(f"{i}. {q}" for i, q in enumerate(PLATEAU_QUESTIONS, 1)),
                 history=json.dumps(history, indent=2),
+                original_ms="" if original_ms is None else f"{original_ms:.4g}",
+                earlier_rounds=json.dumps(earlier or [], indent=2, default=str),
                 remaining_stages=json.dumps([s.value for s in remaining]),
                 available_stages=_format_available(available),
                 issue_summary=_format_issue_summary(analysis),
@@ -296,8 +308,10 @@ class PlateauBreaker:
         plateau_stages: int = OptimizationConfig.plateau_stages,
         plateau_gain: float = OptimizationConfig.plateau_gain,
         challenges: int = OptimizationConfig.plateau_challenges,
+        original_ms: float | None = None,
     ) -> None:
         self.planner = planner
+        self.original_ms = original_ms
         self.target = target
         self.plateau_stages = max(1, int(plateau_stages))
         self.plateau_gain = plateau_gain
@@ -310,7 +324,10 @@ class PlateauBreaker:
 
     def record(self, stage: OptimizationStage, result: StageResult, speedup: float | None) -> None:
         """Record a stage that ran; ``speedup`` is the total over the original so far."""
-        ms = (result.metrics_after or {}).get("execution_time_ms")
+        after = result.metrics_after or {}
+        ms = after.get("execution_time_ms")
+        if ms is None and after.get("time_us") is not None:  # what the optimizers report
+            ms = after["time_us"] / 1000.0
         timed = result.speedup or ms
         entry = {
             "id": f"{len(self.history) + 1}:{stage.value}",
@@ -375,11 +392,14 @@ class PlateauBreaker:
         speedup = self.history[-1]["speedup"] if self.history else None
         if speedup is None or speedup >= self.target:
             return []
-        if self.challenged >= self.challenges or self.limit:
-            return []
-        # One ask per stop: asking again with nothing new would repeat the same prompt.
-        self.challenged += 1
-        return self.ask(_STOP_BELOW_TARGET, [], available, analysis, retry=True, **context)
+        # Asked again until a stage is proposed, a limit is shown or the challenges are
+        # spent; each ask sees the earlier rounds, a refused limit with its reason included.
+        while self.challenged < self.challenges and not self.limit:
+            self.challenged += 1
+            queue = self.ask(_STOP_BELOW_TARGET, [], available, analysis, retry=True, **context)
+            if queue:
+                return queue
+        return []
 
     def ask(
         self,
@@ -404,6 +424,8 @@ class PlateauBreaker:
         logger.info("Asking the plateau questions (%s)", because)
         got = self.planner.rethink(
             because=because,
+            original_ms=self.original_ms,
+            earlier=list(self.rounds),
             history=self.history,
             remaining=queue,
             available=allowed,

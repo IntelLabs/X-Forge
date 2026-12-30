@@ -461,6 +461,7 @@ class XForgePipeline:
                             plateau_stages=self.config.optimization.plateau_stages,
                             plateau_gain=self.config.optimization.plateau_gain,
                             challenges=self.config.optimization.plateau_challenges,
+                            original_ms=val_orig_ms,
                         )
 
                         def _may_apply(an) -> dict[OptimizationStage, list[str]]:

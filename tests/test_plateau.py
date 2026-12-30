@@ -106,12 +106,13 @@ def test_a_stop_below_the_target_is_challenged_and_an_unshown_limit_is_refused()
     breaker = PlateauBreaker(planner, target=2.0, challenges=2)
     _run(breaker, [S.ALGORITHMIC], 1.1)
 
-    # one ask per stop: asking again at once would send the same prompt
+    # a refused limit does not end the challenges: the stop stands once they are spent
     assert breaker.challenge({S.ALGORITHMIC: ["x"]}, ANALYSIS) == []
-    assert len(planner.calls) == 1 and breaker.limit is None
-    # a later stop is challenged again, up to ``challenges``
-    assert breaker.challenge({S.ALGORITHMIC: ["x"]}, ANALYSIS) == [] and len(planner.calls) == 2
+    assert len(planner.calls) == 2 and breaker.limit is None
     assert all(r.get("limit_refused") for r in breaker.rounds)
+    # the second ask is not the first again: it sees the refusal and why
+    assert planner.calls[0]["earlier"] == []
+    assert planner.calls[1]["earlier"][0]["limit_refused"]
     assert breaker.challenge({S.ALGORITHMIC: ["x"]}, ANALYSIS) == [] and len(planner.calls) == 2
 
 
@@ -169,6 +170,13 @@ def test_the_history_carries_each_stage_s_time_changes_and_error():
     assert first["ms"] == 4.0 and first["changes"] == ["fused the epilogue"] and first["measured"]
     assert "error" not in first and second["error"] == "did not compile"
 
+    # the optimizers report microseconds
+    timed = StageResult(
+        stage=S.FUSION, success=True, input_code="a", metrics_after={"time_us": 2500.0}
+    )
+    breaker.record(S.FUSION, timed, 4.0)
+    assert breaker.history[-1]["ms"] == 2.5 and breaker.history[-1]["measured"]
+
 
 def test_a_stage_that_failed_or_was_not_timed_shows_no_limit():
     breaker = PlateauBreaker(StubPlanner(), target=2.0)
@@ -208,11 +216,21 @@ def test_the_planner_gets_every_question_numbered(monkeypatch):
     assert seen["questions"].count("\n") == len(PLATEAU_QUESTIONS) - 1
     assert seen["questions"].startswith("1. ") and seen["remaining_stages"] == '["fusion"]'
     assert seen["current_code"] == seen["reference_code"] == seen["profile"] == ""
+    assert seen["original_ms"] == "" and seen["earlier_rounds"] == "[]"
 
     # the evidence the questions ask about reaches the predictor
     planner.rethink(
-        "why", [], [], {}, ANALYSIS, code="k()", reference_code="ref()", profile="hot: k"
+        "why",
+        [],
+        [],
+        {},
+        ANALYSIS,
+        code="k()",
+        reference_code="ref()",
+        profile="hot: k",
+        original_ms=10.0,
     )
+    assert seen["original_ms"] == "10"
     assert (seen["current_code"], seen["reference_code"], seen["profile"]) == (
         "k()",
         "ref()",
@@ -390,6 +408,7 @@ def test_the_loop_stops_at_a_limit_shown_at_a_plateau(loop):
     # fusion was left in the plan, but the limit says no stage can gain
     assert pipeline.optimizer.ran == [S.ALGORITHMIC] and len(planner.calls) == 1
     assert planner.calls[0]["code"].startswith("def kernel()")
+    assert planner.calls[0]["original_ms"] == 10.0
 
 
 def test_the_loop_asks_at_a_plateau_with_stages_left(loop):

@@ -598,13 +598,19 @@ def run_capture(args) -> int:
     return 0
 
 
-def _ops_summary(ops_map: dict, window: list, by_launch: bool, who: str = "unitrace"):
+def _ops_summary(ops_map: dict, window: list, by_launch: bool, who: str = "unitrace",
+                 short: bool = False):  # fmt: skip
     """An agent's op map over ``window`` ([kernel, us, calls] per launch, or per kernel name
     without a timeline), timed by unitrace; problems where it does not hold.
 
     An op claims every item whose kernel matches one of its ``kernels`` patterns, or, given
     ``launches`` ([[start, end], ...] into the timeline), exactly those launches -- each of
     which must then match one of its patterns, when it gives any.
+
+    ``short``: the timed window is a shorter run than the workload (X_FORGE_TRACE_STEPS), while
+    an op's ``calls`` count the whole workload. An op traced on fewer calls than it declares
+    then has its times scaled up to its declared calls, so time and calls describe the same
+    run and their ratio stays the time per call; the totals follow.
     """
     from x_forge.frontend.ir import CapturedOp, TensorArg
     from x_forge.frontend.torch_trace import TraceSummary
@@ -670,7 +676,14 @@ def _ops_summary(ops_map: dict, window: list, by_launch: bool, who: str = "unitr
             first[(fop, len(arg_list))] = (None, n0)  # once per type
         op = CapturedOp(id="", framework_op=e.get("framework_op") or key, args=args,
                         call_site=e.get("call_site") or "", framework_meta=meta)  # fmt: skip
-        op.calls = int(e.get("calls") or max(counts.values(), default=0))
+        declared = int(e.get("calls") or 0)
+        traced = (len(ranges) if isinstance(ranges, list) and ranges and by_launch
+                  else max(counts.values(), default=0))  # fmt: skip
+        op.calls = declared or traced
+        if short and 0 < traced < declared:
+            scale = declared / traced
+            symbols = {k: round(us * scale, 3) for k, us in symbols.items()}
+            meta["traced_calls"] = traced
         op.kernel_symbols = dict(sorted(symbols.items()))
         op.device_us = round(sum(symbols.values()), 3)
         ops.append(op)
@@ -680,9 +693,11 @@ def _ops_summary(ops_map: dict, window: list, by_launch: bool, who: str = "unitr
     kernels: dict = {}
     for name, us, _ in window:
         kernels[name] = round(kernels.get(name, 0.0) + us, 3)
-    summary = TraceSummary(ops=ops, total_us=sum(item[1] for item in window),
-                           attributed_us=sum(window[i][1] for i in owner), kernels=kernels,
-                           launches=sum(item[2] for item in window))  # fmt: skip
+    # Launches no op claimed keep their traced time; claimed ones count as their ops do.
+    unclaimed = sum(item[1] for i, item in enumerate(window) if i not in owner)
+    attributed = sum(op.device_us for op in ops)
+    summary = TraceSummary(ops=ops, total_us=unclaimed + attributed, attributed_us=attributed,
+                           kernels=kernels, launches=sum(item[2] for item in window))  # fmt: skip
     for name, key in unknown.items():
         problems.append(f"dtype {name!r} (first at {key}) is not one of {', '.join(STORAGE_BYTES)}: "
                         "the bounds size tensors by torch's names")  # fmt: skip
@@ -743,7 +758,9 @@ def parse_capture(args) -> int:
     summary = None
     if (raw / "ops.json").is_file():
         ops_map = json.loads((raw / "ops.json").read_text())
-        summary, more = _ops_summary(ops_map, window, by_launch, who)
+        meta_f = raw / "run.json"
+        short = meta_f.is_file() and bool(json.loads(meta_f.read_text()).get("trace_steps"))
+        summary, more = _ops_summary(ops_map, window, by_launch, who, short)
         problems += more
     elif not list(raw.glob("trace*.json*")):
         print("capture parse: raw/ has neither a torch trace nor ops.json")

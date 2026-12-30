@@ -7263,3 +7263,17 @@ def test_ops_traced_on_a_short_run_keep_their_time_per_call(short):
         assert decode.device_us == 9.0
         assert summary.total_us == pytest.approx(914.0)
     assert summary.attributed_us == pytest.approx(prefill.device_us + decode.device_us)
+
+
+def test_ops_traced_on_a_short_run_without_launches_count_calls_by_their_rarest_kernel():
+    """Without launch ranges an op is counted by the kernel it launches least often: one that
+    launches a kernel twice a call and another once, traced on 2 of 10 calls, scales by 5."""
+    from x_forge.skills.capture import _ops_summary
+
+    ops = {"decode_mlp": {"framework_op": "MLP", "kernels": ["^gemm$", "^act$"], "calls": 10}}
+    window = [["gemm", 3.0, 1], ["gemm", 3.0, 1], ["act", 1.0, 1]] * 2
+    summary, problems = _ops_summary(ops, window, False, short=True)
+    assert not problems, problems
+    (op,) = summary.ops
+    assert op.calls == 10 and op.framework_meta["traced_calls"] == 2
+    assert op.device_us / op.calls == pytest.approx(7.0)

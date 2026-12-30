@@ -677,8 +677,11 @@ def _ops_summary(ops_map: dict, window: list, by_launch: bool, who: str = "unitr
         op = CapturedOp(id="", framework_op=e.get("framework_op") or key, args=args,
                         call_site=e.get("call_site") or "", framework_meta=meta)  # fmt: skip
         declared = int(e.get("calls") or 0)
+        # Calls traced: one per launch range; without ranges, the kernel the op launches
+        # least often (an op that launches one kernel twice a call and another once is
+        # traced as often as the second).
         traced = (len(ranges) if isinstance(ranges, list) and ranges and by_launch
-                  else max(counts.values(), default=0))  # fmt: skip
+                  else min(counts.values(), default=0))  # fmt: skip
         op.calls = declared or traced
         if short and 0 < traced < declared:
             scale = declared / traced

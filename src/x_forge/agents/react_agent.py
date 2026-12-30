@@ -25,6 +25,7 @@ try:
     from x_forge.knowledge.loader import KnowledgeBase
 except ImportError:
     KnowledgeBase = None
+from x_forge.agents.optimizer_agent import _build_performance_context
 from x_forge.models import (
     DSL,
     DetectedIssue,
@@ -49,6 +50,9 @@ class OptimizationReActSignature(dspy.Signature):
         desc="Optimization stage to apply (e.g., dtype_fix, tensor_descriptors, device_specific)"
     )
     issues: list[DetectedIssue] = dspy.InputField(desc="Specific issues to fix in this stage")
+    performance_context: str = dspy.InputField(
+        desc="Timings so far and the planner's answers at the last plateau; empty when none"
+    )
     knowledge_patterns: str = dspy.InputField(
         desc="Optimization patterns and examples to follow - APPLY THESE"
     )
@@ -68,6 +72,9 @@ class SyclOptimizationReActSignature(dspy.Signature):
     current_code: dspy.Code[cpp] = dspy.InputField(desc="Current SYCL C++ kernel code to optimize")
     stage: str = dspy.InputField(desc="Optimization stage to apply")
     issues: list[DetectedIssue] = dspy.InputField(desc="Specific issues to fix in this stage")
+    performance_context: str = dspy.InputField(
+        desc="Timings so far and the planner's answers at the last plateau; empty when none"
+    )
     knowledge_patterns: str = dspy.InputField(desc="Optimization patterns and examples to follow")
     xpu_config: str = dspy.InputField(desc="Intel XPU configuration parameters")
 
@@ -293,6 +300,7 @@ class OptimizerReActAgent(Optimizer):
                 issues=stage_issues,
                 knowledge_patterns=knowledge_patterns,
                 xpu_config=xpu_config_text,
+                performance_context=_build_performance_context(perf_context),
             )
 
             # Log termination reason when using ReActV2

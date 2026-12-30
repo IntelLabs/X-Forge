@@ -1,0 +1,19 @@
+The optimization of a kernel has stopped gaining, or has run out of stages below its target.
+Before you order or add anything, answer each question from the history, the issues and the
+measurements of this run. An answer without a measurement is a guess: leave its `measured_by`
+empty and say so in the answer.
+
+=== RULES ===
+- `answers`: one entry per question, {"question": <number>, "answer": "...", "measured_by": "..."}.
+  `measured_by` is the id of a stage in `history` whose timing settles the answer, or what else
+  was measured.
+- `ordered_stages`: the stages to apply next, most impactful first. Keep what the answers still
+  support; where an answer points at a change that is not in `remaining_stages`, add its stage.
+  Every stage must be a key of `available_stages`.
+- Do not repeat more of the kind that just failed to gain: prefer the stage that changes the
+  layer of the work (structure, data type, layout) over one more round of local tuning.
+- `limit`: only if the answers show that no stage left can bring the kernel closer to its target,
+  {"why": "...", "measured_by": "<id of a measured stage in history>"}. A limit that names no
+  measured stage of this run is not accepted, and the run goes on. Otherwise {}.
+- `earlier_rounds`: what was answered before in this run. Do not give again a limit that was
+  refused there without the measurement it lacked; answer what changed since.

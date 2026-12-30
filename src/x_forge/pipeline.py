@@ -16,7 +16,7 @@ from x_forge.models import (
     OptimizationStage,
 )
 from x_forge.planner import DEFAULT_STAGE_ORDER as PLANNER_DEFAULT_STAGE_ORDER
-from x_forge.planner import PlannerAgent
+from x_forge.planner import PlannerAgent, PlateauBreaker
 from x_forge.prompts.device_prompts import PromptLibrary
 
 logger = logging.getLogger(__name__)
@@ -402,17 +402,19 @@ class XForgePipeline:
                     candidates.append(result)
                 else:
                     logger.info("=" * 60 + "\nSTAGE: PLANNING\n" + "=" * 60)
+                    from x_forge.dsl_registry import get_stages_for_dsl
                     from x_forge.knowledge.patterns import get_stage_for_issue
 
-                    stages_needed: dict[OptimizationStage, list[str]] = {}
-                    for iss in analysis.detected_issues:
-                        st = get_stage_for_issue(iss.issue_type)
-                        stages_needed.setdefault(st, []).append(iss.issue_type.value)
-
-                    from x_forge.dsl_registry import get_stages_for_dsl
-
                     _supported = set(get_stages_for_dsl(self.config.device_config.dsl))
-                    stages_needed = {s: v for s, v in stages_needed.items() if s in _supported}
+
+                    def _stages_with_issues(an) -> dict[OptimizationStage, list[str]]:
+                        needed: dict[OptimizationStage, list[str]] = {}
+                        for iss in an.detected_issues:
+                            st = get_stage_for_issue(iss.issue_type)
+                            needed.setdefault(st, []).append(iss.issue_type.value)
+                        return {s: v for s, v in needed.items() if s in _supported}
+
+                    stages_needed = _stages_with_issues(analysis)
 
                     if stages:
                         stages_to_apply = [
@@ -453,7 +455,43 @@ class XForgePipeline:
                         vtune_report = ""
                         last_trial_id: str | None = None
 
-                        for stage_idx, stage in enumerate(stages_to_apply):
+                        breaker = PlateauBreaker(
+                            self.planner,
+                            target=self.config.optimization.target_speedup,
+                            plateau_stages=self.config.optimization.plateau_stages,
+                            plateau_gain=self.config.optimization.plateau_gain,
+                            challenges=self.config.optimization.plateau_challenges,
+                            original_ms=val_orig_ms,
+                        )
+
+                        def _may_apply(an) -> dict[OptimizationStage, list[str]]:
+                            needed = _stages_with_issues(an)
+                            needed.pop(OptimizationStage.ANALYSIS, None)
+                            if stages:  # a manual override also bounds what may be added
+                                needed = {s: v for s, v in needed.items() if s in stages}
+                            return needed
+
+                        queue = list(stages_to_apply)
+                        stage_idx = -1
+                        while True:
+                            if not queue:
+                                # A stop below the target is challenged before it stands
+                                queue = breaker.challenge(
+                                    _may_apply(analysis),
+                                    analysis,
+                                    input_shapes=input_shapes,
+                                    flop=flop,
+                                    code=current_code,
+                                    reference_code=reference_code or "",
+                                    profile=vtune_report,
+                                )
+                                if not queue:
+                                    if breaker.limit:
+                                        logger.info(f"Stopping at a limit: {breaker.limit['why']}")
+                                    break
+                                stages_needed = _may_apply(analysis)
+                            stage = queue.pop(0)
+                            stage_idx += 1
                             logger.info("=" * 60 + f"\nSTAGE: {stage.value.upper()}\n" + "=" * 60)
                             logger.info(f"Issues: {', '.join(stages_needed.get(stage, []))}")
 
@@ -479,6 +517,7 @@ class XForgePipeline:
                                         if val_orig_ms and current_ms and current_ms > 0
                                         else None
                                     ),
+                                    "plateau_notes": breaker.notes,
                                 },
                                 input_dtypes=input_dtypes,
                             )
@@ -601,6 +640,25 @@ class XForgePipeline:
                                 flop,
                                 target_dtype=etd,
                             )
+
+                            breaker.record(
+                                stage,
+                                stage_result,
+                                val_orig_ms / current_ms
+                                if val_orig_ms and current_ms and current_ms > 0
+                                else None,
+                            )
+                            queue = breaker.after_stage(
+                                queue,
+                                _may_apply(analysis),
+                                analysis,
+                                input_shapes=input_shapes,
+                                flop=flop,
+                                code=current_code,
+                                reference_code=reference_code or "",
+                                profile=vtune_report,
+                            )
+                            stages_needed = _may_apply(analysis)
 
                         if (
                             self.executor

@@ -7235,3 +7235,45 @@ def test_a_port_the_diagnosis_accepts_is_timed_too(tmp_path, monkeypatch):
     rec = json.loads((work / "check.json").read_text())
     assert code == 0 and timed == [(30, "ref", ["T2V"])]
     assert rec["timing"]["port_vs_reference"] == 1.2
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_ops_traced_on_a_short_run_keep_their_time_per_call(short):
+    """A shortened instrumented pass traces one decode call of a node the workload calls 127
+    times: its time is scaled to the 127 calls, so time over calls is one call's time."""
+    from x_forge.skills.capture import _ops_summary
+
+    ops = {
+        "prefill_mul": {"framework_op": "Mul", "kernels": ["^mul$"], "launches": [[0, 1]],
+                        "calls": 1},
+        "decode_mul": {"framework_op": "Mul", "kernels": ["^mul$"], "launches": [[1, 2]],
+                       "calls": 127},
+    }  # fmt: skip
+    window = [["mul", 900.0, 1], ["mul", 9.0, 1], ["other", 5.0, 1]]
+    summary, problems = _ops_summary(ops, window, True, short=short)
+    assert not problems, problems
+    decode = next(o for o in summary.ops if o.calls == 127)
+    prefill = next(o for o in summary.ops if o.calls == 1)
+    assert prefill.device_us == 900.0
+    if short:
+        assert decode.device_us / decode.calls == pytest.approx(9.0)
+        assert decode.framework_meta["traced_calls"] == 1
+        assert summary.total_us == pytest.approx(900.0 + 9.0 * 127 + 5.0)
+    else:  # a full pass: what was traced is the workload, nothing is scaled
+        assert decode.device_us == 9.0
+        assert summary.total_us == pytest.approx(914.0)
+    assert summary.attributed_us == pytest.approx(prefill.device_us + decode.device_us)
+
+
+def test_ops_traced_on_a_short_run_without_launches_count_calls_by_their_rarest_kernel():
+    """Without launch ranges an op is counted by the kernel it launches least often: one that
+    launches a kernel twice a call and another once, traced on 2 of 10 calls, scales by 5."""
+    from x_forge.skills.capture import _ops_summary
+
+    ops = {"decode_mlp": {"framework_op": "MLP", "kernels": ["^gemm$", "^act$"], "calls": 10}}
+    window = [["gemm", 3.0, 1], ["gemm", 3.0, 1], ["act", 1.0, 1]] * 2
+    summary, problems = _ops_summary(ops, window, False, short=True)
+    assert not problems, problems
+    (op,) = summary.ops
+    assert op.calls == 10 and op.framework_meta["traced_calls"] == 2
+    assert op.device_us / op.calls == pytest.approx(7.0)

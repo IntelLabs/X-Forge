@@ -106,9 +106,11 @@ def test_a_stop_below_the_target_is_challenged_and_an_unshown_limit_is_refused()
     breaker = PlateauBreaker(planner, target=2.0, challenges=2)
     _run(breaker, [S.ALGORITHMIC], 1.1)
 
+    # one ask per stop: asking again at once would send the same prompt
     assert breaker.challenge({S.ALGORITHMIC: ["x"]}, ANALYSIS) == []
-    # the stop stands only after every challenge was asked
-    assert len(planner.calls) == 2 and breaker.limit is None
+    assert len(planner.calls) == 1 and breaker.limit is None
+    # a later stop is challenged again, up to ``challenges``
+    assert breaker.challenge({S.ALGORITHMIC: ["x"]}, ANALYSIS) == [] and len(planner.calls) == 2
     assert all(r.get("limit_refused") for r in breaker.rounds)
     assert breaker.challenge({S.ALGORITHMIC: ["x"]}, ANALYSIS) == [] and len(planner.calls) == 2
 
@@ -132,6 +134,40 @@ def test_a_limit_named_by_a_measured_stage_ends_the_run():
 
     assert breaker.challenge({S.ALGORITHMIC: ["x"]}, ANALYSIS) == []
     assert breaker.limit["shown_by"] == "1:algorithmic" and len(planner.calls) == 1
+
+
+def test_a_limit_shown_at_a_plateau_schedules_no_more_stages():
+    planner = StubPlanner(
+        lambda **kw: {
+            "ordered_stages": ["fusion"],
+            "limit": {"why": "the bytes it must read", "measured_by": "1:algorithmic"},
+        }
+    )
+    breaker = PlateauBreaker(planner, target=2.0, plateau_stages=1)
+    _run(breaker, [S.ALGORITHMIC], 1.0)
+
+    assert breaker.after_stage([S.FUSION], {S.FUSION: ["x"]}, ANALYSIS) == []
+    assert breaker.limit["shown_by"] == "1:algorithmic"
+
+
+def test_the_history_carries_each_stage_s_time_changes_and_error():
+    breaker = PlateauBreaker(StubPlanner(), target=2.0)
+    done = StageResult(
+        stage=S.FUSION,
+        success=True,
+        input_code="a",
+        metrics_after={"execution_time_ms": 4.0},
+        changes_made=["fused the epilogue"],
+    )
+    failed = StageResult(
+        stage=S.AUTOTUNING, success=False, input_code="a", error_message="did not compile"
+    )
+    breaker.record(S.FUSION, done, 2.5)
+    breaker.record(S.AUTOTUNING, failed, 2.5)
+
+    first, second = breaker.history
+    assert first["ms"] == 4.0 and first["changes"] == ["fused the epilogue"] and first["measured"]
+    assert "error" not in first and second["error"] == "did not compile"
 
 
 def test_a_stage_that_failed_or_was_not_timed_shows_no_limit():
@@ -171,6 +207,17 @@ def test_the_planner_gets_every_question_numbered(monkeypatch):
     assert got == {"answers": [], "ordered_stages": ["fusion"], "limit": {}, "rationale": "r"}
     assert seen["questions"].count("\n") == len(PLATEAU_QUESTIONS) - 1
     assert seen["questions"].startswith("1. ") and seen["remaining_stages"] == '["fusion"]'
+    assert seen["current_code"] == seen["reference_code"] == seen["profile"] == ""
+
+    # the evidence the questions ask about reaches the predictor
+    planner.rethink(
+        "why", [], [], {}, ANALYSIS, code="k()", reference_code="ref()", profile="hot: k"
+    )
+    assert (seen["current_code"], seen["reference_code"], seen["profile"]) == (
+        "k()",
+        "ref()",
+        "hot: k",
+    )
 
     def broken(**kw):
         raise RuntimeError("no answer")
@@ -333,6 +380,18 @@ def test_the_loop_ends_at_a_shown_limit_without_a_second_challenge(loop):
     assert pipeline.optimizer.ran == [S.ALGORITHMIC, S.FUSION] and len(planner.calls) == 1
 
 
+def test_the_loop_stops_at_a_limit_shown_at_a_plateau(loop):
+    planner = LoopPlanner(
+        lambda **kw: {"limit": {"why": "its bytes", "measured_by": "1:algorithmic"}}
+    )
+    pipeline = loop(planner, speedup=1.0, plateau_stages=1)
+    _optimize(pipeline)
+
+    # fusion was left in the plan, but the limit says no stage can gain
+    assert pipeline.optimizer.ran == [S.ALGORITHMIC] and len(planner.calls) == 1
+    assert planner.calls[0]["code"].startswith("def kernel()")
+
+
 def test_the_loop_asks_at_a_plateau_with_stages_left(loop):
     planner = LoopPlanner(lambda **kw: {"ordered_stages": ["fusion"]})
     pipeline = loop(planner, speedup=1.0, plateau_stages=1, plateau_challenges=0)
@@ -341,3 +400,38 @@ def test_the_loop_asks_at_a_plateau_with_stages_left(loop):
     assert pipeline.optimizer.ran == [S.ALGORITHMIC, S.FUSION]
     assert len(planner.calls) == 1 and planner.calls[0]["because"].startswith("a plateau")
     assert planner.calls[0]["remaining"] == [S.FUSION]
+
+
+def test_the_react_optimizer_gets_the_performance_context(monkeypatch):
+    from x_forge.agents import react_agent
+
+    seen = {}
+
+    class Agent:
+        def __init__(self, **kw):
+            pass
+
+        def __call__(self, **kw):
+            seen.update(kw)
+            raise RuntimeError("stop after the prompt")
+
+    monkeypatch.setattr(react_agent.dspy, "ReActV2", Agent)
+    agent = object.__new__(react_agent.OptimizerReActAgent)
+    agent.dsl = DSL.TRITON
+    agent.extra_instructions = ""
+    agent.max_iterations = 1
+    agent._get_stage_issues = lambda analysis, stage: [_issue(next(iter(IssueType)))]
+    agent._get_stage_patterns = lambda stage: ""
+    agent._create_verify_tool = lambda **kw: lambda code: ""
+    monkeypatch.setattr(
+        "x_forge.core.device_query.format_device_config_for_llm", lambda *a, **kw: ""
+    )
+
+    agent.optimize_stage(
+        code="k()",
+        stage=S.FUSION,
+        analysis=ANALYSIS,
+        xpu_config={},
+        perf_context={"original_ms": 10.0, "plateau_notes": "- launches (measured by: 1:x)"},
+    )
+    assert "- launches (measured by: 1:x)" in seen["performance_context"]

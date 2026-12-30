@@ -480,6 +480,9 @@ class XForgePipeline:
                                     analysis,
                                     input_shapes=input_shapes,
                                     flop=flop,
+                                    code=current_code,
+                                    reference_code=reference_code or "",
+                                    profile=vtune_report,
                                 )
                                 if not queue:
                                     if breaker.limit:
@@ -650,7 +653,11 @@ class XForgePipeline:
                                 analysis,
                                 input_shapes=input_shapes,
                                 flop=flop,
+                                code=current_code,
+                                reference_code=reference_code or "",
+                                profile=vtune_report,
                             )
+                            stages_needed = _may_apply(analysis)
 
                         if (
                             self.executor

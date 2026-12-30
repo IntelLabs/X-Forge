@@ -123,7 +123,8 @@ class PlateauSignature(dspy.Signature):
     questions: str = dspy.InputField(desc="Numbered questions to answer, one answer each.")
     history: str = dspy.InputField(
         desc="JSON list of the stages run so far: id, stage, success, measured, "
-        "speedup (over the original, after the stage)."
+        "speedup (over the original, after the stage), ms (after the stage), the changes "
+        "the stage made and its error, if any."
     )
     remaining_stages: str = dspy.InputField(desc="JSON list of the stages still to apply.")
     available_stages: str = dspy.InputField(
@@ -133,6 +134,13 @@ class PlateauSignature(dspy.Signature):
     issue_summary: str = dspy.InputField(desc="Summary of the issues detected in the current code.")
     kernel_context: str = dspy.InputField(
         desc="Brief description of what the kernel does, input shapes, and compute characteristics."
+    )
+    current_code: str = dspy.InputField(desc="The kernel code as it stands now.")
+    reference_code: str = dspy.InputField(
+        desc="The reference implementation the kernel is checked against; empty when none."
+    )
+    profile: str = dspy.InputField(
+        desc="The latest profiler report of the current code; empty when none was taken."
     )
 
     answers: list[dict] = dspy.OutputField(
@@ -230,6 +238,9 @@ class PlannerAgent:
         analysis: KernelAnalysis,
         input_shapes: list | None = None,
         flop: float | None = None,
+        code: str = "",
+        reference_code: str = "",
+        profile: str = "",
     ) -> dict | None:
         """
         Ask PLATEAU_QUESTIONS about the run so far.
@@ -254,6 +265,9 @@ class PlannerAgent:
                 available_stages=_format_available(available),
                 issue_summary=_format_issue_summary(analysis),
                 kernel_context=_format_kernel_context(analysis, input_shapes, flop),
+                current_code=code,
+                reference_code=reference_code,
+                profile=profile,
             )
             logger.info("Planner rationale: %s", result.rationale[:300] if result.rationale else "")
             return {
@@ -296,16 +310,20 @@ class PlateauBreaker:
 
     def record(self, stage: OptimizationStage, result: StageResult, speedup: float | None) -> None:
         """Record a stage that ran; ``speedup`` is the total over the original so far."""
-        timed = result.speedup or (result.metrics_after or {}).get("execution_time_ms")
-        self.history.append(
-            {
-                "id": f"{len(self.history) + 1}:{stage.value}",
-                "stage": stage.value,
-                "success": result.success,
-                "measured": bool(result.success and timed),
-                "speedup": speedup,
-            }
-        )
+        ms = (result.metrics_after or {}).get("execution_time_ms")
+        timed = result.speedup or ms
+        entry = {
+            "id": f"{len(self.history) + 1}:{stage.value}",
+            "stage": stage.value,
+            "success": result.success,
+            "measured": bool(result.success and timed),
+            "speedup": speedup,
+            "ms": ms,
+            "changes": list(result.changes_made or []),
+        }
+        if result.error_message:
+            entry["error"] = result.error_message
+        self.history.append(entry)
 
     def plateaued(self) -> str | None:
         """
@@ -357,12 +375,11 @@ class PlateauBreaker:
         speedup = self.history[-1]["speedup"] if self.history else None
         if speedup is None or speedup >= self.target:
             return []
-        while self.challenged < self.challenges and not self.limit:
-            self.challenged += 1
-            queue = self.ask(_STOP_BELOW_TARGET, [], available, analysis, retry=True, **context)
-            if queue:
-                return queue
-        return []
+        if self.challenged >= self.challenges or self.limit:
+            return []
+        # One ask per stop: asking again with nothing new would repeat the same prompt.
+        self.challenged += 1
+        return self.ask(_STOP_BELOW_TARGET, [], available, analysis, retry=True, **context)
 
     def ask(
         self,
@@ -414,6 +431,8 @@ class PlateauBreaker:
                 entry["limit_refused"] = "measured_by names no measured stage of this run"
                 logger.info("Limit refused (%s): %s", entry["limit_refused"], limit["why"])
         self.rounds.append(entry)
+        if self.limit:  # shown: no stage left can gain, so none is scheduled
+            return []
         logger.info(
             "Plateau questions: %s",
             f"next stages {[s.value for s in new_queue]}" if entry["changed"] else "no change",
